@@ -1,0 +1,8 @@
+---- MODULE T ----
+EXTENDS Integers, Sequences, TLC, FiniteSets
+VARIABLE x
+Init == x \in [a : 0..1]
+Next == x' = x
+Spec == Init /\ [][Next]_x
+Inv == x[9] = 1
+====

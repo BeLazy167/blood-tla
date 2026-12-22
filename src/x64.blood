@@ -1,0 +1,719 @@
+// Operations to x86-64 machine code. One pass from the end finds the last use of each value, one from the
+// start gives it a register or a word of the frame, one writes the code. Needs BMI1, BMI2 and POPCNT.
+
+mod mem;
+mod ctx;
+mod tape;
+use mem.{ld, st, ldb, stb, pages};
+use tape.{what, oa, ob, oc, uses_a, uses_b};
+
+// Values live in rdx rsi rdi r8 to r11, which a call destroys, and in r13 to r15, which it keeps.
+// rax and rcx serve inside one operation, so a value is never in them between two.
+const RAX: i64 = 0; const RCX: i64 = 1; const RDX: i64 = 2; const RSP: i64 = 4; const RSI: i64 = 6; const RDI: i64 = 7;
+const KEPT: i64 = 13;           // the first of the registers that a call keeps
+const NOWHERE: i64 = 0;
+const SPACE: i64 = 16777216;    // bytes of code
+
+static mut LAST: i64 = 0;       // by value: the last operation that needs it, 0 when none does
+static mut WORTH: i64 = 0;      // by value: its uses, each inside a loop counted eight times
+static mut WHERE: i64 = 0;      // by value: register + 1, or -1 - word of the frame, or NOWHERE
+static mut INSIDE: i64 = 0;     // by value: 1 when the operations that use it as an address work it out themselves, 2 when a comparison with 0 does
+static mut DEAD: i64 = 0;       // by operation: 1 when control-flow simplification removed it
+static mut FOLLOW: i64 = 0;     // by operation: the first emitted operation reached from here
+static mut DEST: i64 = 0;       // by operation: threaded target label for JUMP and BR
+static mut REACHED: i64 = 0;    // by label: 1 when a live jump leads to it
+static mut CALLS: i64 = 0;      // by operation: calls before it
+static mut HOLDS: i64 = 0;      // by register: the value in it
+static mut LOOPS: i64 = 0;      // [first operation, last operation] of the loops around the present one, outermost first
+static mut START: i64 = 0;      // by label: its operation, later its address
+static mut JUMPS: i64 = 0;      // [address of a distance, label] to fill in at the end
+static mut JUMP_COUNT: i64 = 0;
+static mut ARGS: i64 = 0;       // by argument: the value for the next call
+static mut CODE: i64 = 0;
+static mut P: i64 = 0;          // where the next byte goes
+static mut FRAME: i64 = 0;      // words of the frame that hold values
+static mut FRAME_BYTES: i64 = 0;
+static mut SLOT_END: i64 = 0;   // by frame word: the latest LAST of any value placed there
+pub static mut SPILLS: i64 = 0;         // values that found no register, over all functions
+pub static mut CHECK_STACK: bool = false;   // stop at a call when the stack is not a multiple of 16
+
+pub fn setup() {
+    @unsafe {
+        let by_operation: i64 = tape.LIMIT * 8;
+        LAST = pages(by_operation); WORTH = pages(by_operation); WHERE = pages(by_operation); INSIDE = pages(by_operation); CALLS = pages(by_operation);
+        DEAD = pages(tape.LIMIT); FOLLOW = pages((tape.LIMIT + 1) * 8); DEST = pages(by_operation); REACHED = pages(tape.LABELS);
+        SLOT_END = pages(by_operation);
+        LOOPS = pages(tape.LABELS * 16); START = pages(tape.LABELS * 8); JUMPS = pages(tape.LIMIT * 16);
+        HOLDS = mem.grab(16); ARGS = mem.grab(6);
+        CODE = pages(SPACE);
+        P = CODE;
+    }
+}
+
+pub fn written() -> i64 { @unsafe { P - CODE } }
+// Code is written between unseal and seal, and runs after seal. rewind forgets it all.
+pub fn seal() { @unsafe { mem.runnable(CODE, SPACE, true); OPEN = false; } }
+pub fn unseal() { @unsafe { mem.runnable(CODE, SPACE, false); OPEN = true; } }
+pub fn rewind() { @unsafe { P = CODE; ROUND = ROUND + 1; } }
+pub static mut OPEN: bool = false;  // whether code can be written now
+pub static mut ROUND: i64 = 1;      // a number for all code between two rewinds
+
+// Moves the newest function to pages of its own, where seal, unseal and rewind do not reach it.
+pub fn move_out(code: i64) -> i64 {
+    @unsafe {
+        let bytes: i64 = (P - code + 4095) / 4096 * 4096;
+        let to: i64 = pages(bytes);
+        let mut i: i64 = 0;
+        while code + i < P { stb(to + i, mem.ldb(code + i)); i = i + 1; }
+        mem.runnable(to, bytes, true);
+        P = code;
+        to
+    }
+}
+
+// ---------- last uses ----------
+
+// A value made before a loop and needed inside it must stay until the loop ends.
+fn need(v: i64, i: i64, loops: i64) {
+    @unsafe {
+        let mut e: i64 = i;
+        let mut k: i64 = 0;
+        while k < loops {
+            if v < ld(LOOPS + k * 16) { e = ld(LOOPS + k * 16 + 8); k = loops; }
+            k = k + 1;
+        }
+        if ld(LAST + v * 8) < e { st(LAST + v * 8, e); }
+        st(WORTH + v * 8, ld(WORTH + v * 8) + (1 << (4 * (if loops > 10 { 10 } else { loops }))));
+    }
+}
+
+// An address x + y or x + y * 8 that serves only as an address becomes part of the operations that use it.
+// Not with a cell in it, which may have changed by then.
+fn address(i: i64, k: i64, loops: i64) -> bool {
+    @unsafe {
+        if k != tape.AT && k != tape.PUT && k != tape.PUT4 && k != tape.FETCH { return false; }
+        let j: i64 = oa(i);
+        if what(j) != tape.ADD || ld(LAST + j * 8) != 0 || what(ob(j)) == tape.CONST { return false; }
+        if what(oa(j)) == tape.CELL || what(ob(j)) == tape.CELL { return false; }
+        st(INSIDE + j * 8, 1);
+        need(oa(j), i, loops);
+        let y: i64 = ob(j);
+        if what(y) == tape.SHL && what(ob(y)) == tape.CONST && oc(ob(y)) == 3 && ld(LAST + y * 8) == 0 && what(oa(y)) != tape.CELL {
+            st(INSIDE + y * 8, 1);
+            need(oa(y), i, loops);
+        } else { need(y, i, loops); }
+        true
+    }
+}
+
+// A bitwise AND compared with 0 by EQ or NE becomes a TEST instruction at the comparison.
+fn tested_and(i: i64, k: i64, loops: i64) -> bool {
+    @unsafe {
+        if k != tape.BR && k != tape.TEST { return false; }
+        let cond: i64 = if k == tape.BR { oc(i) & 255 } else { oc(i) };
+        if cond != tape.EQ && cond != tape.NE { return false; }
+        if what(ob(i)) != tape.CONST || oc(ob(i)) != 0 { return false; }
+        let j: i64 = oa(i);
+        if what(j) != tape.AND || ld(LAST + j * 8) != 0 { return false; }
+        let a: i64 = oa(j); let b: i64 = ob(j);
+        if what(a) == tape.CELL || what(b) == tape.CELL { return false; }
+        if what(b) == tape.CONST && (oc(b) < 0 || oc(b) > 2147483647) { return false; }
+        // Not 1, which stands for a part of an address. The same value can also be used in other ways before.
+        st(INSIDE + j * 8, 2);
+        need(a, i, loops);
+        need(b, i, loops);
+        true
+    }
+}
+
+fn last_uses() {
+    @unsafe {
+        let n: i64 = tape.N;
+        let mut i: i64 = 0;
+        while i < n {
+            st(LAST + i * 8, 0); st(WHERE + i * 8, NOWHERE); st(WORTH + i * 8, 0); st(INSIDE + i * 8, 0);
+            i = i + 1;
+        }
+        let mut loops: i64 = 0;
+        i = n - 1;
+        while i > 0 {
+            while loops > 0 && ld(LOOPS + loops * 16 - 16) > i { loops = loops - 1; }
+            if ldb(DEAD + i) == 0 {
+                let k: i64 = what(i);
+                if k == tape.JUMP || k == tape.BR {
+                    let to: i64 = ld(START + ld(DEST + i * 8) * 8);
+                    if to == 0 { mem.say("Error: the generated code jumps to a label that is nowhere.\n"); mem.quit(1); }
+                    if to < i && (loops == 0 || ld(LOOPS + loops * 16 - 16) != to) && loops < tape.LABELS {
+                        st(LOOPS + loops * 16, to); st(LOOPS + loops * 16 + 8, i); loops = loops + 1;
+                    }
+                }
+                if k > tape.BASE || ld(LAST + i * 8) != 0 {
+                    if ld(LAST + i * 8) != 0 { st(WORTH + i * 8, ld(WORTH + i * 8) + (1 << (4 * (if loops > 10 { 10 } else { loops })))); }
+                    if uses_a(k) && !address(i, k, loops) && !tested_and(i, k, loops) { need(oa(i), i, loops); }
+                    if uses_b(k) { need(ob(i), i, loops); }
+                    if k == tape.PICK { need(oc(i), i, loops); }
+                }
+            }
+            i = i - 1;
+        }
+    }
+}
+
+fn transparent(i: i64) -> bool {
+    @unsafe {
+        if ldb(DEAD + i) != 0 { return true; }
+        let k: i64 = what(i);
+        k == tape.LABEL || k == tape.CONST || (k <= tape.BASE || k == tape.CELL) && ld(LAST + i * 8) == 0
+    }
+}
+
+fn chase_label(start_l: i64, n: i64) -> i64 {
+    @unsafe {
+        let mut l: i64 = start_l;
+        let mut hops: i64 = 0;
+        while hops < 16 {
+            let p: i64 = ld(FOLLOW + ld(START + l * 8) * 8);
+            if p < n && ldb(DEAD + p) == 0 && what(p) == tape.JUMP {
+                let next_l: i64 = ld(DEST + p * 8);
+                if next_l == l { break; }
+                l = next_l;
+                hops = hops + 1;
+            } else { break; }
+        }
+        l
+    }
+}
+
+fn chase(from: i64, n: i64) -> i64 {
+    @unsafe {
+        let mut p: i64 = from;
+        let mut hops: i64 = 0;
+        while hops < 16 && p < n {
+            p = ld(FOLLOW + p * 8);
+            if p < n && ldb(DEAD + p) == 0 && what(p) == tape.JUMP {
+                p = ld(START + ld(DEST + p * 8) * 8);
+                hops = hops + 1;
+            } else { break; }
+        }
+        p
+    }
+}
+
+// Removes jumps to the next emitted operation, branches whose two ways lead to the same place,
+// and unreachable operations, then repeats last_uses so pure operations that only prepared them go too.
+fn simplify() {
+    @unsafe {
+        let n: i64 = tape.N;
+        let max_l: i64 = tape.labels();
+        let mut i: i64 = 0;
+        while i <= max_l { st(START + i * 8, 0); i = i + 1; }
+        i = 0;
+        while i < n {
+            stb(DEAD + i, 0);
+            let k: i64 = what(i);
+            if k == tape.LABEL { st(START + oc(i) * 8, i); }
+            else if k == tape.JUMP { st(DEST + i * 8, oc(i)); }
+            else if k == tape.BR { st(DEST + i * 8, oc(i) >> 8); }
+            i = i + 1;
+        }
+        let mut rounds: i64 = 0;
+        loop {
+            last_uses();
+            if rounds >= 16 { break; }
+            rounds = rounds + 1;
+            st(FOLLOW + n * 8, n);
+            i = n - 1;
+            while i > 0 {
+                st(FOLLOW + i * 8, if transparent(i) { ld(FOLLOW + (i + 1) * 8) } else { i });
+                i = i - 1;
+            }
+            let mut changed: bool = false;
+            i = n - 1;
+            while i > 0 {
+                if ldb(DEAD + i) == 0 {
+                    let k: i64 = what(i);
+                    if k == tape.JUMP || k == tape.BR {
+                        let old_l: i64 = ld(DEST + i * 8);
+                        let l: i64 = chase_label(old_l, n);
+                        if l != old_l { st(DEST + i * 8, l); changed = true; }
+                        let dest_op: i64 = ld(FOLLOW + ld(START + l * 8) * 8);
+                        let fall_op: i64 = chase(i + 1, n);
+                        if dest_op == fall_op {
+                            stb(DEAD + i, 1);
+                            st(FOLLOW + i * 8, ld(FOLLOW + (i + 1) * 8));
+                            changed = true;
+                        }
+                    }
+                }
+                i = i - 1;
+            }
+            // Drop unreachable operations after JUMP or LEAVE up to the next label that a live jump targets.
+            i = 0;
+            while i <= max_l { stb(REACHED + i, 0); i = i + 1; }
+            i = 1;
+            while i < n {
+                if ldb(DEAD + i) == 0 {
+                    let k: i64 = what(i);
+                    if k == tape.JUMP || k == tape.BR { stb(REACHED + ld(DEST + i * 8), 1); }
+                }
+                i = i + 1;
+            }
+            let mut live: bool = true;
+            i = 1;
+            while i < n {
+                if ldb(DEAD + i) == 0 {
+                    let k: i64 = what(i);
+                    if k == tape.LABEL { if ldb(REACHED + oc(i)) != 0 { live = true; } }
+                    else if !live { stb(DEAD + i, 1); changed = true; }
+                    else if k == tape.JUMP || k == tape.LEAVE { live = false; }
+                }
+                i = i + 1;
+            }
+            if !changed { break; }
+        }
+    }
+}
+
+// ---------- registers ----------
+
+fn new_word(v: i64) -> i64 {
+    @unsafe {
+        SPILLS = SPILLS + 1;
+        let last: i64 = ld(LAST + v * 8);
+        let limit: i64 = if FRAME < 256 { FRAME } else { 256 };
+        let mut s: i64 = 0;
+        while s < limit {
+            if ld(SLOT_END + s * 8) < v { st(SLOT_END + s * 8, last); return -1 - s; }
+            s = s + 1;
+        }
+        st(SLOT_END + FRAME * 8, last);
+        FRAME = FRAME + 1;
+        0 - FRAME
+    }
+}
+
+fn score(v: i64) -> i64 {
+    @unsafe {
+        let span: i64 = ld(LAST + v * 8) - v + 1;
+        let w: i64 = ld(WORTH + v * 8);
+        if w > 9007199254740991 { w / span } else { (w << 10) / span }
+    }
+}
+
+// Gives a value the register, if the one in it is no longer needed.
+fn try_register(r: i64, i: i64) -> bool {
+    @unsafe {
+        let v: i64 = ld(HOLDS + r * 8);
+        if v != 0 && ld(LAST + v * 8) > i { return false; }
+        st(HOLDS + r * 8, i);
+        st(WHERE + i * 8, r + 1);
+        true
+    }
+}
+
+fn registers() {
+    @unsafe {
+        let n: i64 = tape.N;
+        let mut calls: i64 = 0;
+        let mut i: i64 = 0;
+        while i < n { st(CALLS + i * 8, calls); if ldb(DEAD + i) == 0 && (what(i) == tape.CALL || what(i) == tape.CODE_CALL) { calls = calls + 1; } i = i + 1; }
+        i = 0;
+        while i < 16 { st(HOLDS + i * 8, 0); i = i + 1; }
+        FRAME = 0;
+        i = 1;
+        while i < n {
+            if ldb(DEAD + i) == 0 && ld(LAST + i * 8) != 0 && what(i) != tape.CONST { find_place(i, what(i), ld(LAST + i * 8)); }
+            i = i + 1;
+        }
+    }
+}
+
+fn find_place(i: i64, k: i64, last: i64) {
+    @unsafe {
+        // The new value of a cell is made in the cell's own place when nothing else needs it.
+        if i + 1 < tape.N && ldb(DEAD + i + 1) == 0 && what(i + 1) == tape.SET && ob(i + 1) == i && last == i + 1 && ld(WHERE + oa(i + 1) * 8) > 0 {
+            st(WHERE + i * 8, ld(WHERE + oa(i + 1) * 8));
+            return;
+        }
+        let across: bool = ld(CALLS + last * 8) > ld(CALLS + i * 8) + (if k == tape.CALL || k == tape.CODE_CALL { 1 } else { 0 });
+        let mut r: i64 = 15;
+        if !across {
+            if k == tape.PICK {
+                let wc: i64 = ld(WHERE + oc(i) * 8);
+                if wc > 0 && ld(LAST + oc(i) * 8) == i && (what(ob(i)) == tape.CONST || ld(WHERE + ob(i) * 8) != wc) && try_register(wc - 1, i) { return; }
+            }
+            if uses_a(k) {
+                let w: i64 = ld(WHERE + oa(i) * 8);
+                if w > 0 && ld(LAST + oa(i) * 8) == i && try_register(w - 1, i) { return; }
+            }
+            r = 11;
+            while r >= RSI { if try_register(r, i) { return; } r = r - 1; }
+            if try_register(RDX, i) { return; }
+            r = 15;
+        }
+        while r >= KEPT { if try_register(r, i) { return; } r = r - 1; }
+        // None is free: the value worth least for the span it occupies goes to the frame, for its whole life.
+        let mut least: i64 = i;
+        let mut least_score: i64 = score(i);
+        r = if across { KEPT } else { RDX };
+        while r <= 15 {
+            let v: i64 = ld(HOLDS + r * 8);
+            if v != 0 && ld(WHERE + v * 8) == r + 1 {
+                let s: i64 = score(v);
+                if s < least_score { least = v; least_score = s; }
+            }
+            r = r + 1;
+        }
+        let w: i64 = ld(WHERE + least * 8);
+        st(WHERE + least * 8, new_word(least));
+        if least != i { st(WHERE + i * 8, w); st(HOLDS + (w - 1) * 8, i); }
+    }
+}
+
+// ---------- bytes ----------
+
+fn b1(x: i64) { @unsafe { stb(P, x); P = P + 1; } }
+fn b4(x: i64) { @unsafe { *(P as usize as *mut i32) = x as i32; P = P + 4; } }
+fn b8(x: i64) { @unsafe { st(P, x); P = P + 8; } }
+fn small(x: i64) -> bool { x >= -2147483648 && x <= 2147483647 }
+
+// In what follows o is an opcode, reg the register in the middle of the ModRM byte and rm the one at its end.
+fn rex(reg: i64, rm: i64) { b1(72 + (reg >> 3) * 4 + (rm >> 3)); }
+fn modrm(mode: i64, reg: i64, rm: i64) { b1(mode * 64 + (reg & 7) * 8 + (rm & 7)); }
+fn regs(o: i64, reg: i64, rm: i64) { rex(reg, rm); b1(o); modrm(3, reg, rm); }
+fn regs_0f(o: i64, reg: i64, rm: i64) { rex(reg, rm); b1(15); b1(o); modrm(3, reg, rm); }
+fn near(off: i64) -> bool { off >= -128 && off <= 127 }
+fn offset(off: i64) { if near(off) { b1(off); } else { b4(off); } }
+fn at_base(reg: i64, base: i64, off: i64) {
+    modrm(if near(off) { 1 } else { 2 }, reg, base);
+    if (base & 7) == RSP { b1(36); }
+    offset(off);
+}
+fn memory(o: i64, reg: i64, base: i64, off: i64) { rex(reg, base); b1(o); at_base(reg, base, off); }
+fn move_to(to: i64, from: i64) { if to != from { regs(139, to, from); } }
+
+// A constant, without a change of the flags.
+fn constant(r: i64, x: i64) {
+    if x >= 0 && x <= 4294967295 { if r >= 8 { b1(65); } b1(184 + (r & 7)); b4(x); }
+    else if small(x) { rex(0, r); b1(199); modrm(3, 0, r); b4(x); }
+    else { rex(0, r); b1(184 + (r & 7)); b8(x); }
+}
+
+const G_ADD: i64 = 0; const G_OR: i64 = 1; const G_AND: i64 = 4; const G_SUB: i64 = 5; const G_XOR: i64 = 6; const G_CMP: i64 = 7;
+fn with_constant(g: i64, r: i64, x: i64) { rex(0, r); b1(if near(x) { 131 } else { 129 }); modrm(3, g, r); offset(x); }
+
+// The three-operand instructions of BMI: reg = rm (o) v, with prefix 0 none, 1 66, 2 F3, 3 F2.
+fn vex(o: i64, prefix: i64, reg: i64, v: i64, rm: i64) {
+    b1(196);
+    b1((1 - (reg >> 3)) * 128 + 64 + (1 - (rm >> 3)) * 32 + 2);
+    b1(128 + (15 - v) * 8 + prefix);
+    b1(o);
+    modrm(3, reg, rm);
+}
+
+fn jump_to(l: i64) { @unsafe { st(JUMPS + JUMP_COUNT * 16, P); st(JUMPS + JUMP_COUNT * 16 + 8, l); JUMP_COUNT = JUMP_COUNT + 1; } b4(0); }
+
+// ---------- operations ----------
+
+fn place(v: i64) -> i64 { @unsafe { ld(WHERE + v * 8) } }
+fn word(w: i64) -> i64 { (-1 - w) * 8 }
+
+// A register that holds v: its own, or t after loading it there.
+fn get(v: i64, t: i64) -> i64 {
+    if what(v) == tape.CONST { constant(t, oc(v)); return t; }
+    let w: i64 = place(v);
+    if w > 0 { return w - 1; }
+    memory(139, t, RSP, word(w));
+    t
+}
+// The register to make value i in. made puts it where it lives.
+fn goal(i: i64) -> i64 { if place(i) > 0 { place(i) - 1 } else { RAX } }
+fn made(i: i64, r: i64) { if place(i) > 0 { move_to(place(i) - 1, r); } else { memory(137, r, RSP, word(place(i))); } }
+
+fn compare(a: i64, b: i64, cond: i64) {
+    if (cond == tape.EQ || cond == tape.NE) && what(b) == tape.CONST && oc(b) == 0 && @unsafe { ld(INSIDE + a * 8) == 2 } {
+        let ra: i64 = get(oa(a), RAX);
+        if what(ob(a)) == tape.CONST { rex(0, ra); b1(247); modrm(3, 0, ra); b4(oc(ob(a))); }
+        else { regs(133, get(ob(a), RCX), ra); }
+        return;
+    }
+    let ra: i64 = get(a, RAX);
+    if what(b) == tape.CONST && small(oc(b)) {
+        if oc(b) == 0 { regs(133, ra, ra); } else { with_constant(G_CMP, ra, oc(b)); }
+    } else { regs(59, ra, get(b, RCX)); }
+}
+
+// opcode reg, [address of operation i], for an address that is worked out here.
+fn at_address(o: i64, reg: i64, i: i64) {
+    let j: i64 = oa(i);
+    let y: i64 = ob(j);
+    let scaled: bool = @unsafe { ld(INSIDE + y * 8) } == 1;
+    let base: i64 = get(oa(j), RAX);
+    let index: i64 = get(if scaled { oa(y) } else { y }, RCX);
+    b1((if o == 137 && what(i) == tape.PUT4 { 64 } else { 72 }) + (reg >> 3) * 4 + (index >> 3) * 2 + (base >> 3));
+    if what(i) == tape.FETCH { b1(15); }
+    b1(o);
+    let off: i64 = if what(i) == tape.FETCH { 0 } else { oc(i) };
+    modrm(if near(off) { 1 } else { 2 }, reg, RSP);
+    b1((if scaled { 192 } else { 0 }) + (index & 7) * 8 + (base & 7));
+    offset(off);
+}
+fn has_address(i: i64) -> bool { @unsafe { ld(INSIDE + oa(i) * 8) == 1 } }
+
+fn arithmetic(i: i64, k: i64) {
+    let a: i64 = oa(i);
+    let b: i64 = ob(i);
+    let d: i64 = goal(i);
+    let by: i64 = oc(b);
+    let fixed: bool = what(b) == tape.CONST;
+    if k == tape.SHL || k == tape.SHR {
+        if fixed {
+            move_to(d, get(a, d));
+            rex(0, d); b1(193); modrm(3, if k == tape.SHL { 4 } else { 5 }, d); b1(by);
+        } else {
+            let ra: i64 = get(a, RAX);
+            vex(247, if k == tape.SHL { 1 } else { 3 }, d, get(b, RCX), ra);
+        }
+    } else if k == tape.ANDN {
+        let ra: i64 = get(a, RAX);
+        vex(242, 0, d, get(b, RCX), ra);
+    } else if fixed && k == tape.MUL && small(by) {
+        let ra: i64 = get(a, RAX);
+        rex(d, ra); b1(105); modrm(3, d, ra); b4(by);
+    } else if fixed && k == tape.AND && by > 0 && by <= 4294967295 {
+        // The 32-bit form, which clears the upper half.
+        let ra: i64 = get(a, d);
+        if d != ra { if d >= 8 || ra >= 8 { b1(64 + (d >> 3) * 4 + (ra >> 3)); } b1(139); modrm(3, d, ra); }
+        if d >= 8 { b1(65); }
+        b1(129); modrm(3, G_AND, d); b4(by);
+    } else if fixed && k != tape.MUL && small(by) {
+        let ra: i64 = get(a, d);
+        if k == tape.ADD && d != ra { memory(141, d, ra, by); }
+        else { move_to(d, ra); with_constant(if k == tape.ADD { G_ADD } else if k == tape.SUB { G_SUB } else if k == tape.AND { G_AND } else if k == tape.OR { G_OR } else { G_XOR }, d, by); }
+    } else {
+        let mut rb: i64 = get(b, RCX);
+        let mut ra: i64 = get(a, RAX);
+        if d == rb && k != tape.SUB { rb = ra; ra = d; }
+        // The register of the result may still hold b.
+        let t: i64 = if d == rb && d != ra { RAX } else { d };
+        move_to(t, ra);
+        if k == tape.MUL { regs_0f(175, t, rb); }
+        else { regs(if k == tape.ADD { 3 } else if k == tape.SUB { 43 } else if k == tape.AND { 35 } else if k == tape.OR { 11 } else { 51 }, t, rb); }
+        made(i, t);
+        return;
+    }
+    made(i, d);
+}
+
+fn write_value(i: i64, k: i64) {
+    let d: i64 = goal(i);
+    if k >= tape.ADD && k <= tape.SHR { arithmetic(i, k); return; }
+    if k == tape.LD { memory(139, d, oa(i), oc(i)); }
+    else if k == tape.LD4 { b1(64 + (d >> 3) * 4 + (oa(i) >> 3)); b1(139); at_base(d, oa(i), oc(i)); }
+    else if k == tape.AT { if has_address(i) { at_address(139, d, i); } else { memory(139, d, get(oa(i), RAX), oc(i)); } }
+    else if k == tape.LOW || k == tape.COUNT { let a: i64 = get(oa(i), RAX); b1(243); regs_0f(if k == tape.LOW { 188 } else { 184 }, d, a); }
+    else if k == tape.REST { let a: i64 = get(oa(i), RAX); vex(243, 0, 1, d, a); }
+    else if k == tape.PICK {
+        // Loading the two values must leave the flags of the test alone.
+        let a: i64 = get(oa(i), RAX);
+        regs(133, a, a);
+        let t: i64 = if d != RAX && (what(ob(i)) == tape.CONST || place(ob(i)) != d + 1) { d } else { RCX };
+        move_to(t, get(oc(i), t));
+        regs_0f(69, t, get(ob(i), RAX));
+        made(i, t);
+        return;
+    }
+    else if k == tape.TEST {
+        compare(oa(i), ob(i), oc(i));
+        b1(15); b1(144 + oc(i)); modrm(3, 0, RAX);      // the low byte of rax by the condition
+        regs_0f(182, d, RAX);                           // and zeros above it
+        made(i, d);
+        return;
+    }
+    else { move_to(d, oa(i)); }
+    made(i, d);
+}
+
+// Writes through an address. Up to three registers are needed, and only two are free here.
+fn write_through(i: i64) {
+    let b: i64 = ob(i);
+    if has_address(i) {
+        if what(b) != tape.CONST && place(b) > 0 { at_address(137, place(b) - 1, i); return; }
+        at_address(141, RAX, i);
+        store(what(i), get(b, RCX), RAX, 0);
+        return;
+    }
+    let a: i64 = get(oa(i), RAX);
+    store(what(i), get(b, RCX), a, oc(i));
+}
+fn store(k: i64, r: i64, base: i64, off: i64) {
+    if k == tape.PUT { memory(137, r, base, off); return; }
+    b1(64 + (r >> 3) * 4 + (base >> 3)); b1(137); at_base(r, base, off);
+}
+
+// ---------- calls ----------
+
+fn argument_register(k: i64) -> i64 { if k == 1 { RSI } else if k == 2 { RDX } else if k == 3 { RCX } else { k + 4 } }
+
+fn is_constant(k: i64) -> bool { @unsafe { ld(ARGS + k * 8) != 0 && what(ld(ARGS + k * 8)) == tape.CONST } }
+fn is_value(k: i64) -> bool { @unsafe { ld(ARGS + k * 8) != 0 && what(ld(ARGS + k * 8)) != tape.CONST } }
+
+// Several values go through the five words at the top of the frame, so that none overwrites another.
+fn arguments() {
+    @unsafe {
+        let mut values: i64 = 0;
+        let mut k: i64 = 1;
+        while k <= 5 { if is_value(k) { values = values + 1; } k = k + 1; }
+        k = 1;
+        while k <= 5 {
+            if is_value(k) {
+                let r: i64 = get(ld(ARGS + k * 8), RAX);
+                if values == 1 { move_to(argument_register(k), r); } else { memory(137, r, RSP, FRAME_BYTES - 48 + k * 8); }
+            }
+            k = k + 1;
+        }
+        k = 1;
+        while k <= 5 {
+            if is_value(k) && values > 1 { memory(139, argument_register(k), RSP, FRAME_BYTES - 48 + k * 8); }
+            k = k + 1;
+        }
+        k = 1;
+        while k <= 5 { if is_constant(k) { constant(argument_register(k), oc(ld(ARGS + k * 8))); } st(ARGS + k * 8, 0); k = k + 1; }
+    }
+}
+
+fn call(target: i64) {
+    // test spl, 15; jump over the next two bytes when it is 0; an instruction that stops the program
+    if @unsafe { CHECK_STACK } { b1(64); b1(246); b1(196); b1(15); b1(116); b1(2); b1(15); b1(11); }
+    constant(RAX, target);
+    b1(255); b1(208);
+}
+
+fn push(r: i64) { if r >= 8 { b1(65); } b1(80 + (r & 7)); }
+fn pop(r: i64) { if r >= 8 { b1(65); } b1(88 + (r & 7)); }
+
+fn call_and_keep(target: i64) {
+    push(RDX); push(RSI); push(RDI); push(8); push(9); push(10); push(11);
+    // Seven words, so one more keeps the stack a multiple of 16.
+    with_constant(G_SUB, RSP, 8);
+    memory(137, tape.B_OUT, tape.B_CTX, ctx.OUT); memory(137, tape.B_STATE, tape.B_CTX, ctx.STATE);
+    call(target);
+    memory(139, tape.B_OUT, tape.B_CTX, ctx.OUT); memory(139, tape.B_STATE, tape.B_CTX, ctx.STATE);
+    with_constant(G_ADD, RSP, 8);
+    pop(11); pop(10); pop(9); pop(8); pop(RDI); pop(RSI); pop(RDX);
+}
+
+// Calls a function that assemble has written. It takes the bases from the context block, and a Blood function that it calls may
+// leave it, so afterwards the way out is that of the present function again.
+fn call_code(address: i64) {
+    memory(137, tape.B_OUT, tape.B_CTX, ctx.OUT); memory(137, tape.B_STATE, tape.B_CTX, ctx.STATE);
+    move_to(RDI, tape.B_CTX);
+    constant(RAX, address);
+    memory(139, RAX, RAX, 0);
+    b1(255); b1(208);
+    memory(141, RCX, RSP, @unsafe { FRAME_BYTES });
+    memory(137, RCX, tape.B_CTX, ctx.SP);
+}
+
+fn enter() {
+    @unsafe {
+        push(tape.B_OUT); push(tape.B_STATE); push(tape.B_CTX); push(13); push(14); push(15);
+        // Blood passes the second word of a function value in rdi.
+        move_to(tape.B_CTX, RDI);
+        memory(137, RSP, tape.B_CTX, ctx.SP);
+        // The return address and six registers are 56 bytes, so the frame has an odd number of words.
+        FRAME_BYTES = ((FRAME + 6) | 1) * 8;
+        with_constant(G_SUB, RSP, FRAME_BYTES);
+        memory(139, tape.B_OUT, tape.B_CTX, ctx.OUT);
+        memory(139, tape.B_STATE, tape.B_CTX, ctx.STATE);
+    }
+}
+fn give_back() { pop(15); pop(14); pop(13); pop(tape.B_CTX); pop(tape.B_STATE); pop(tape.B_OUT); b1(195); }
+
+fn write_effect(i: i64, k: i64) {
+    @unsafe {
+        if k == tape.ST { memory(137, get(ob(i), RAX), oa(i), oc(i)); }
+        else if k == tape.PUT || k == tape.PUT4 { write_through(i); }
+        else if k == tape.CELL { if ld(LAST + i * 8) != 0 { made(i, get(oa(i), goal(i))); } }
+        else if k == tape.SET { made(oa(i), get(ob(i), goal(oa(i)))); }
+        else if k == tape.BR { compare(oa(i), ob(i), oc(i) & 255); b1(15); b1(128 + (oc(i) & 255)); jump_to(ld(DEST + i * 8)); }
+        else if k == tape.LABEL { st(START + oc(i) * 8, P); }
+        else if k == tape.JUMP { b1(233); jump_to(ld(DEST + i * 8)); }
+        else if k == tape.FETCH {
+            if has_address(i) { at_address(24, 1, i); }
+            else { let a: i64 = get(oa(i), RAX); if a >= 8 { b1(65); } b1(15); b1(24); at_base(1, a, 0); }
+        }
+        else if k == tape.BUMP { with_constant(G_ADD, oa(i), oc(i)); }
+        else if k == tape.ARG { st(ARGS + oc(i) * 8, oa(i)); }
+        else if k == tape.CALL { arguments(); call(oc(i)); if ld(LAST + i * 8) != 0 { made(i, RAX); } }
+        else if k == tape.CODE_CALL { call_code(oc(i)); if ld(LAST + i * 8) != 0 { made(i, RAX); } }
+        else if k == tape.SLOW { call_and_keep(oc(i)); }
+        else if k == tape.LEAVE {
+            constant(RAX, oc(i));
+            memory(137, tape.B_OUT, tape.B_CTX, ctx.OUT);
+            memory(137, tape.B_STATE, tape.B_CTX, ctx.STATE);
+            with_constant(G_ADD, RSP, FRAME_BYTES);
+            give_back();
+        }
+        else { mem.say("Error: no machine code for operation "); mem.num(k); mem.ch(10); mem.quit(1); }
+    }
+}
+
+// ---------- functions ----------
+
+fn begin() -> i64 { @unsafe { while (P & 15) != 0 { b1(204); } P } }
+
+// Writes the function that the list of operations describes and returns its address, for link.run.
+pub fn assemble() -> i64 {
+    @unsafe {
+        simplify();
+        registers();
+        let start: i64 = begin();
+        JUMP_COUNT = 0;
+        enter();
+        let n: i64 = tape.N;
+        let mut i: i64 = 1;
+        while i < n {
+            // The longest operation is a call with five arguments from the frame, about 150 bytes.
+            if P + 256 > CODE + SPACE { mem.say("Error: the generated code is too long.\n"); mem.quit(1); }
+            if ldb(DEAD + i) == 0 {
+                let k: i64 = what(i);
+                if k > tape.BASE { write_effect(i, k); }
+                else if k != tape.CONST && ld(LAST + i * 8) != 0 { write_value(i, k); }
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < JUMP_COUNT {
+            let p: i64 = ld(JUMPS + i * 16);
+            *(p as usize as *mut i32) = (ld(START + ld(JUMPS + i * 16 + 8) * 8) - p - 4) as i32;
+            i = i + 1;
+        }
+        start
+    }
+}
+
+// Code that leaves the running function from any depth of Blood calls below it, with ASK.
+pub fn assemble_unwind() -> i64 {
+    let start: i64 = begin();
+    memory(139, RSP, RDI, ctx.SP);
+    constant(RAX, ctx.ASK);
+    give_back();
+    start
+}
+
+// Code that returns 1 when the processor has BMI1, BMI2 and POPCNT, else 0.
+pub fn assemble_processor_test() -> i64 {
+    let start: i64 = begin();
+    push(tape.B_OUT);                           // cpuid writes rbx
+    b1(49); b1(192); b1(15); b1(162);           // cpuid 0: the highest question in eax
+    b1(131); b1(248); b1(7); b1(114); b1(46);   // below 7: no
+    constant(RAX, 1); b1(15); b1(162);
+    b1(15); b1(186); b1(225); b1(23); b1(115); b1(33);      // bit 23 of ecx, POPCNT, is 0: no
+    constant(RAX, 7); constant(RCX, 0); b1(15); b1(162);
+    b1(129); b1(227); b4(264); b1(129); b1(251); b4(264);   // bits 3 and 8 of ebx, BMI1 and BMI2
+    b1(117); b1(7);                             // not both: no
+    constant(RAX, 1); pop(tape.B_OUT); b1(195);
+    constant(RAX, 0); pop(tape.B_OUT); b1(195);
+    start
+}

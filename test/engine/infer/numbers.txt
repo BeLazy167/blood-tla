@@ -1,0 +1,10 @@
+guarded: NUM 0..5
+free: NUM 0..255
+signed: NUM -128..127
+typed: NUM 0..1000
+claimed: NUM 0..10
+constrained: NUM 0..7
+remainder: NUM 0..2
+constant: ONE of 1
+1 word, 38 bits
+0 times too small

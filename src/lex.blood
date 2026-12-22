@@ -1,0 +1,518 @@
+// Names and tokens. A name is a number; its rank is the order in which TLC first meets it,
+// because TLC sorts strings and model values by that order and not by spelling.
+
+mod mem;
+use mem.{ld, st, ldb, grab, arr, cnt, at, put, add, keep, say, num, ch, quit};
+
+static mut SYM_P: i64 = 0;
+static mut SYM_N: i64 = 0;
+static mut SYM_RANK: i64 = 0;
+static mut SYM_TAB: i64 = 0;
+static mut SYM_MASK: i64 = 0;
+static mut RANKS: i64 = 0;
+
+fn text_hash(p: i64, n: i64) -> i64 {
+    let mut h: i64 = n;
+    let mut i: i64 = 0;
+    while i < n {
+        h = (h * 31 + ldb(p + i)) & 1152921504606846975;
+        i = i + 1;
+    }
+    h ^ (h >> 17)
+}
+
+fn same_text(p: i64, q: i64, n: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < n {
+        if ldb(p + i) != ldb(q + i) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// The text must stay in memory: the name keeps its address.
+pub fn name_of(p: i64, n: i64) -> i64 {
+    @unsafe {
+        let mut q: i64 = text_hash(p, n) & SYM_MASK;
+        loop {
+            let s: i64 = ld(SYM_TAB + q * 8);
+            if s == 0 { break; }
+            if at(SYM_N, s) == n && same_text(at(SYM_P, s), p, n) { return s; }
+            q = (q + 1) & SYM_MASK;
+        }
+        let id: i64 = cnt(SYM_P);
+        add(SYM_P, p);
+        add(SYM_N, n);
+        add(SYM_RANK, 0);
+        st(SYM_TAB + q * 8, id);
+        if id * 2 > SYM_MASK { grow_names(); }
+        id
+    }
+}
+
+fn grow_names() {
+    @unsafe {
+        let size: i64 = (SYM_MASK + 1) * 4;
+        let old: i64 = SYM_TAB;
+        let old_size: i64 = SYM_MASK + 1;
+        SYM_TAB = mem.pages(size * 8);
+        SYM_MASK = size - 1;
+        let mut i: i64 = 0;
+        while i < old_size {
+            let s: i64 = ld(old + i * 8);
+            i = i + 1;
+            if s == 0 { continue; }
+            let mut q: i64 = text_hash(at(SYM_P, s), at(SYM_N, s)) & SYM_MASK;
+            while ld(SYM_TAB + q * 8) != 0 { q = (q + 1) & SYM_MASK; }
+            st(SYM_TAB + q * 8, s);
+        }
+    }
+}
+
+// A new name that reads like s but equals no other name.
+pub fn fresh(s: i64) -> i64 {
+    @unsafe {
+        add(SYM_P, name_text(s));
+        add(SYM_N, name_len(s));
+        add(SYM_RANK, 0);
+        cnt(SYM_P) - 1
+    }
+}
+
+// The name A!B.
+pub fn joined(a: i64, b: i64) -> i64 {
+    let n: i64 = name_len(a);
+    let k: i64 = name_len(b);
+    let p: i64 = mem.grab((n + k) / 8 + 1);
+    let mut i: i64 = 0;
+    while i < n { mem.stb(p + i, mem.ldb(name_text(a) + i)); i = i + 1; }
+    mem.stb(p + n, 33);
+    i = 0;
+    while i < k { mem.stb(p + n + 1 + i, mem.ldb(name_text(b) + i)); i = i + 1; }
+    name_of(p, n + k + 1)
+}
+
+pub fn name(s: &str) -> i64 { name_of(keep(s), str_len(s)) }
+pub fn name_text(s: i64) -> i64 { @unsafe { at(SYM_P, s) } }
+pub fn name_len(s: i64) -> i64 { @unsafe { at(SYM_N, s) } }
+pub fn rank(s: i64) -> i64 { @unsafe { at(SYM_RANK, s) } }
+pub fn meet(s: i64) {
+    @unsafe {
+        if at(SYM_RANK, s) == 0 {
+            RANKS = RANKS + 1;
+            put(SYM_RANK, s, RANKS);
+        }
+    }
+}
+// How many names have a rank, and taking back the ranks given since there were n.
+pub static mut FORGOT: i64 = 0;
+pub fn ranks() -> i64 { @unsafe { RANKS } }
+pub fn forget_ranks(n: i64) {
+    @unsafe {
+        if RANKS > n { FORGOT = FORGOT + 1; }
+        let mut s: i64 = cnt(SYM_RANK) - 1;
+        while RANKS > n && s > 0 {
+            if at(SYM_RANK, s) > n { put(SYM_RANK, s, 0); }
+            s = s - 1;
+        }
+        RANKS = n;
+    }
+}
+// The name that got rank r.
+pub fn name_met(r: i64) -> i64 {
+    @unsafe {
+        let mut s: i64 = cnt(SYM_RANK) - 1;
+        while s > 0 && at(SYM_RANK, s) != r { s = s - 1; }
+        s
+    }
+}
+
+// Ranks a list of names separated by spaces.
+pub fn meet_all(s: &str) {
+    let p: i64 = keep(s);
+    let n: i64 = str_len(s);
+    let mut i: i64 = 0;
+    while i < n {
+        let b: i64 = i;
+        while i < n && ldb(p + i) != 32 { i = i + 1; }
+        meet(name_of(p + b, i - b));
+        i = i + 1;
+    }
+}
+pub fn say_name(s: i64) {
+    let p: i64 = name_text(s);
+    let n: i64 = name_len(s);
+    let mut i: i64 = 0;
+    while i < n { ch(ldb(p + i)); i = i + 1; }
+}
+
+// ---------- tokens ----------
+
+pub const T_END: i64 = 0;
+pub const T_NAME: i64 = 1;
+pub const T_NUM: i64 = 2;
+pub const T_STR: i64 = 3;
+pub const T_OP: i64 = 4;
+pub const T_DASH: i64 = 5;
+pub const T_CLOSE: i64 = 6;
+pub const T_STEP: i64 = 7;
+
+// One token: [kind, value, line, column, last column, first on its line].
+// The value of a T_DASH is 1 when it includes the word MODULE. The value of a T_STEP is the level
+// of a proof step, or one of the two below.
+pub const SAME_LEVEL: i64 = -1;     // <*>
+pub const NEXT_LEVEL: i64 = -2;     // <+>
+pub const TOK: i64 = 48;
+
+static mut TOKS: i64 = 0;
+// 1 while a module of the specification is read: TLC ranks names and all other tokens as it reads them.
+pub static mut MEETING: i64 = 0;
+fn met(p: i64, n: i64) { @unsafe { if MEETING == 1 { meet(name_of(p, n)); } } }
+static mut OPS: i64 = 0;        // operators of signs
+static mut WORDS: i64 = 0;      // operators that start with a backslash and a letter
+static mut SAME: i64 = 0;       // [spelling, the name we use, 1 when TLC itself uses this spelling]
+static mut FILE: i64 = 0;       // the module, or 0 for the configuration file
+
+pub fn lex_error(line: i64, col: i64) {
+    if @unsafe { FILE } == 0 {
+        say("Error: TLC found an error in the configuration file:\nLexical error at line ");
+        num(line);
+        say(", column ");
+        num(col);
+        ch(10);
+        quit(151);
+    }
+    say("***Parse Error***\nLexical error at line ");
+    num(line);
+    say(", column ");
+    num(col);
+    say(" of ");
+    say_name(@unsafe { FILE });
+    say("\nError: Parsing or semantic analysis failed.\n");
+    quit(150);
+}
+
+fn letter(c: i64) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fn digit(c: i64) -> bool { c >= 48 && c <= 57 }
+
+fn sign(s: &str) {
+    @unsafe { add(OPS, name(s)); }
+}
+fn alias(a: &str, b: &str) { same(a, b, 0); }
+fn same(a: &str, b: &str, theirs: i64) {
+    @unsafe {
+        let x: i64 = name(a);
+        add(SAME, x);
+        add(SAME, name(b));
+        add(SAME, theirs);
+    }
+}
+// Operators with a word for a name, separated by spaces. A longer one stands before its beginning.
+fn words(s: &str) {
+    let p: i64 = keep(s);
+    let n: i64 = str_len(s);
+    let mut i: i64 = 0;
+    while i < n {
+        let b: i64 = i;
+        while i < n && ldb(p + i) != 32 { i = i + 1; }
+        @unsafe { add(WORDS, name_of(p + b, i - b)); }
+        i = i + 1;
+    }
+}
+
+fn plain(s: i64) -> i64 {
+    @unsafe {
+        let n: i64 = cnt(SAME);
+        let mut i: i64 = 0;
+        while i < n {
+            if at(SAME, i) == s { return at(SAME, i + 1); }
+            i = i + 3;
+        }
+    }
+    s
+}
+
+// An operator in the configuration file. TLC compares spellings there, so \leq names the operator
+// of the module and <= names nothing.
+pub fn config_name(s: i64) -> i64 {
+    @unsafe {
+        let n: i64 = cnt(SAME);
+        let mut i: i64 = 0;
+        while i < n {
+            if at(SAME, i) == s { return if at(SAME, i + 2) == 1 { at(SAME, i + 1) } else { fresh(s) }; }
+            if at(SAME, i + 1) == s && at(SAME, i + 2) == 1 { return fresh(s); }
+            i = i + 3;
+        }
+    }
+    s
+}
+
+pub fn setup() {
+    @unsafe {
+        SYM_P = arr(4096);
+        SYM_N = arr(4096);
+        SYM_RANK = arr(4096);
+        add(SYM_P, 0);
+        add(SYM_N, 0);
+        add(SYM_RANK, 0);
+        SYM_MASK = 4095;
+        SYM_TAB = mem.pages(4096 * 8);
+        OPS = arr(0);
+        SAME = arr(0);
+        WORDS = arr(0);
+    }
+    // Longest first, so the first match is the right one.
+    sign("-+->");
+    sign("(\\X)"); sign("<=>"); sign("..."); sign("::="); sign("|->"); sign("(+)"); sign("(-)"); sign("(.)"); sign("(/)");
+    sign(">>_");
+    sign("/\\"); sign("\\/"); sign("=>"); sign("=="); sign("<<"); sign(">>"); sign("<="); sign("=<"); sign(">="); sign("/=");
+    sign("->"); sign("<-"); sign(".."); sign("[]"); sign("<>"); sign("~>"); sign("]_"); sign("||"); sign("|-"); sign("|=");
+    sign("-|"); sign("=|"); sign("<:"); sign(":>"); sign(":="); sign("::"); sign("^+"); sign("^*"); sign("^#"); sign("^^");
+    sign("@@"); sign("!!"); sign("##"); sign("$$"); sign("??"); sign("%%"); sign("&&"); sign("//"); sign("**"); sign("++");
+    sign("--"); sign("-.");
+    sign("+"); sign("-"); sign("*"); sign("/"); sign("="); sign("<"); sign(">"); sign("#"); sign("("); sign(")"); sign("[");
+    sign("]"); sign("{"); sign("}"); sign(","); sign(":"); sign("."); sign("!"); sign("'"); sign("~"); sign("^"); sign("|");
+    sign("&"); sign("$"); sign("%"); sign("@"); sign("\\");
+    words("\\EE \\E \\AA \\A \\X \\exists \\forall \\lnot \\land \\lor \\leq \\ll \\neg \\notin \\intersect \\in");
+    words("\\approx \\asymp \\bigcirc \\bullet \\cap \\cdot \\circ \\cong \\cup \\div \\doteq \\equiv \\geq \\gg");
+    words("\\odot \\ominus \\oplus \\oslash \\otimes \\o \\preceq \\prec \\propto \\simeq \\sim \\sqcap \\sqcup");
+    words("\\sqsubseteq \\sqsubset \\sqsupseteq \\sqsupset \\star \\subseteq \\subset \\succeq \\succ \\supseteq \\supset");
+    words("\\times \\union \\uplus \\wr");
+    // \land and \lor keep names of their own, because only the signs can start a list of bullets.
+    same("\\lnot", "~", 1); same("\\leq", "<=", 1); same("\\geq", ">=", 1); same("\\equiv", "<=>", 1);
+    same("\\intersect", "\\cap", 1); same("\\union", "\\cup", 1); same("\\times", "\\X", 1);
+    alias("\\neg", "~"); alias("=<", "<="); alias("#", "/="); alias("\\circ", "\\o"); alias("(+)", "\\oplus");
+    alias("(-)", "\\ominus"); alias("(.)", "\\odot"); alias("(/)", "\\oslash"); alias("(\\X)", "\\otimes");
+    alias("\\exists", "\\E"); alias("\\forall", "\\A");
+}
+
+fn tok(k: i64, v: i64, line: i64, col: i64, last: i64) {
+    @unsafe {
+        let n: i64 = cnt(TOKS);
+        add(TOKS, k);
+        add(TOKS, v);
+        add(TOKS, line);
+        add(TOKS, col);
+        add(TOKS, last);
+        let mut first: i64 = 1;
+        if n > 0 && at(TOKS, n - 4) == line { first = 0; }
+        add(TOKS, first);
+    }
+}
+
+// The first name of a list that the text starts with.
+fn read_op(list: i64, p: i64, n: i64) -> i64 {
+    let all: i64 = cnt(list);
+    let mut i: i64 = 0;
+    while i < all {
+        let s: i64 = at(list, i);
+        let k: i64 = name_len(s);
+        if k <= n && same_text(name_text(s), p, k) { return s; }
+        i = i + 1;
+    }
+    0
+}
+
+// The length of "\b101", "\o17" or "\hFF" at p, or 0. \o and \b also start operators.
+fn based(p: i64, n: i64) -> i64 {
+    let bits: i64 = base_bits(ldb(p + 1));
+    if bits == 0 { return 0; }
+    let mut i: i64 = 2;
+    while i < n && digit_value(ldb(p + i)) < (1 << bits) { i = i + 1; }
+    if i == 2 { 0 } else { i }
+}
+fn base_bits(c: i64) -> i64 {
+    if c == 98 || c == 66 { 1 } else if c == 111 || c == 79 { 3 } else if c == 104 || c == 72 { 4 } else { 0 }
+}
+fn digit_value(c: i64) -> i64 {
+    if digit(c) { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { 99 }
+}
+
+// A number of n characters. One that TLC refuses, over 32 bits or marked with its base in the
+// configuration file, keeps its spelling instead, for the error message.
+fn number(p: i64, n: i64, line: i64, col: i64, last: i64) {
+    let marked: bool = ldb(p) == 92;
+    let base: i64 = if marked { 1 << base_bits(ldb(p + 1)) } else { 10 };
+    let mut i: i64 = if marked { 2 } else { 0 };
+    let mut v: i64 = if marked && @unsafe { FILE } == 0 { BIG } else { 0 };
+    while i < n && v <= 2147483647 { v = v * base + digit_value(ldb(p + i)); i = i + 1; }
+    tok(T_NUM, if v > 2147483647 { BIG + name_of(p, n) } else { v }, line, col, last);
+}
+pub const BIG: i64 = 4294967296;
+
+// The length of the dashes and the word MODULE at p, or 0 when it is only a line.
+fn module_start(p: i64, n: i64) -> i64 {
+    let mut j: i64 = 0;
+    while j < n && ldb(p + j) == 45 { j = j + 1; }
+    if j < 4 { return 0; }
+    while j < n && ldb(p + j) == 32 { j = j + 1; }
+    if j + 6 <= n && same_text(p + j, keep("MODULE"), 6) { j + 6 } else { 0 }
+}
+
+// The length of a proof step's name at p, such as "<1>2." or "<*>", or 0.
+fn step_length(p: i64, n: i64) -> i64 {
+    let mut i: i64 = 1;
+    if ldb(p + 1) == 42 || ldb(p + 1) == 43 { i = 2; }
+    else { while i < n && digit(ldb(p + i)) { i = i + 1; } }
+    if i == 1 || i >= n || ldb(p + i) != 62 { return 0; }
+    i = i + 1;
+    let b: i64 = i;
+    while i < n && (letter(ldb(p + i)) || digit(ldb(p + i)) || ldb(p + i) == 95) { i = i + 1; }
+    if i == b && i < n && (ldb(p + i) == 42 || ldb(p + i) == 45) { i = i + 1; }
+    while i < n && ldb(p + i) == 46 { i = i + 1; }
+    i
+}
+
+// Text between an escape and its closing quote, as the characters it stands for.
+fn read_string(p: i64, n: i64) -> i64 {
+    let q: i64 = grab(n / 8 + 1);
+    let mut i: i64 = 0;
+    let mut k: i64 = 0;
+    while i < n {
+        let mut c: i64 = ldb(p + i);
+        if c == 92 && i + 1 < n {
+            i = i + 1;
+            c = ldb(p + i);
+            if c == 110 { c = 10; } else if c == 116 { c = 9; } else if c == 114 { c = 13; } else if c == 102 { c = 12; }
+        }
+        mem.stb(q + k, c);
+        k = k + 1;
+        i = i + 1;
+    }
+    name_of(q, k)
+}
+
+fn escape(c: i64) -> bool { c == 110 || c == 116 || c == 114 || c == 102 || c == 92 || c == 34 }
+
+// Reads n bytes at p. With whole_file 0, the text before the first "---- MODULE" is skipped.
+// Returns the address of the first token; the list ends with T_END.
+pub fn lex(p: i64, n: i64, file: i64, whole_file: i64) -> i64 {
+    @unsafe {
+        FILE = if whole_file == 1 { 0 } else { file };
+        TOKS = arr(n * 3 + 64);
+        let mut i: i64 = 0;
+        let mut line: i64 = 1;
+        // The column of byte i is i - bol + 1. TLC counts characters, and a tab as far as the next
+        // multiple of 8, so both change bol.
+        let mut bol: i64 = 0;
+        let mut started: bool = whole_file == 1;
+        let mut depth: i64 = 0;
+        while i < n {
+            let c: i64 = ldb(p + i);
+            let d: i64 = if i + 1 < n { ldb(p + i + 1) } else { 0 };
+            let col: i64 = i - bol + 1;
+            if c == 10 || (c == 13 && d != 10) {
+                i = i + 1;
+                bol = i;
+                line = line + 1;
+            } else if c == 9 {
+                i = i + 1;
+                bol = bol - (7 - (col - 1) % 8);
+            } else if c == 32 || c == 13 {
+                i = i + 1;
+            } else if !started {
+                if c == 45 && module_start(p + i, n - i) > 0 { started = true; } else { i = i + 1; }
+            } else if c == 92 && d == 42 {
+                while i < n && ldb(p + i) != 10 && ldb(p + i) != 13 { i = i + 1; }
+            } else if c == 40 && d == 42 {
+                let mut deep: i64 = 1;
+                i = i + 2;
+                while i < n && deep > 0 {
+                    let x: i64 = ldb(p + i);
+                    let y: i64 = if i + 1 < n { ldb(p + i + 1) } else { 0 };
+                    if x == 40 && y == 42 { deep = deep + 1; i = i + 2; }
+                    else if x == 42 && y == 41 { deep = deep - 1; i = i + 2; }
+                    else {
+                        if x == 10 || (x == 13 && y != 10) { bol = i + 1; line = line + 1; }
+                        else if x == 9 { bol = bol - (7 - (i - bol) % 8); }
+                        else { bol = bol + narrower(x); }
+                        i = i + 1;
+                    }
+                }
+                if deep > 0 { lex_error(line, i - bol + 1); }
+            } else if c == 45 && d == 45 && ldb(p + i + 2) == 45 && ldb(p + i + 3) == 45 {
+                let b0: i64 = i;
+                let k: i64 = module_start(p + i, n - i);
+                if k > 0 { i = i + k; depth = depth + 1; }
+                else { while i < n && ldb(p + i) == 45 { i = i + 1; } }
+                met(p + b0, i - b0);
+                tok(T_DASH, if k > 0 { 1 } else { 0 }, line, col, i - bol);
+            } else if c == 61 && d == 61 && ldb(p + i + 2) == 61 && ldb(p + i + 3) == 61 {
+                let b0: i64 = i;
+                while i < n && ldb(p + i) == 61 { i = i + 1; }
+                met(p + b0, i - b0);
+                tok(T_CLOSE, 0, line, col, i - bol);
+                depth = depth - 1;
+                if depth <= 0 && whole_file == 0 { i = n; }
+            } else if letter(c) || digit(c) || c == 95 {
+                let b: i64 = i;
+                // A run of letters, digits and underscores is a name when it has a letter. Without
+                // one, its digits are a number and each underscore stands alone.
+                let mut has_letter: bool = false;
+                while i < n && (letter(ldb(p + i)) || digit(ldb(p + i)) || ldb(p + i) == 95) {
+                    if letter(ldb(p + i)) { has_letter = true; }
+                    i = i + 1;
+                }
+                if (c == 87 || c == 83) && d == 70 && b + 2 < n && ldb(p + b + 2) == 95 {
+                    // WF_ and SF_ are operators glued to the name of their subscript.
+                    i = b + 3;
+                    met(p + b, 3);
+                    tok(T_OP, name_of(p + b, 3), line, col, i - bol);
+                } else if has_letter {
+                    met(p + b, i - b);
+                    tok(T_NAME, name_of(p + b, i - b), line, col, i - bol);
+                } else if c == 95 {
+                    i = b + 1;
+                    met(p + b, 1);
+                    tok(T_NAME, name_of(p + b, 1), line, col, i - bol);
+                } else {
+                    i = b;
+                    while i < n && digit(ldb(p + i)) { i = i + 1; }
+                    met(p + b, i - b);
+                    number(p + b, i - b, line, col, i - bol);
+                }
+            } else if c == 34 {
+                let b: i64 = i + 1;
+                i = b;
+                while i < n && ldb(p + i) != 34 {
+                    if ldb(p + i) == 10 || ldb(p + i) == 13 { lex_error(line, i - bol + 1); }
+                    if ldb(p + i) == 92 {
+                        i = i + 1;
+                        // TLC refuses every escape in the configuration file.
+                        if i >= n || !escape(ldb(p + i)) || whole_file == 1 { lex_error(line, i - bol + 1); }
+                    }
+                    if ldb(p + i) == 9 { bol = bol - (7 - (i - bol) % 8); } else { bol = bol + narrower(ldb(p + i)); }
+                    i = i + 1;
+                }
+                if i >= n { lex_error(line, col); }
+                i = i + 1;
+                tok(T_STR, read_string(p + b, i - 1 - b), line, col, i - bol);
+            } else if c == 60 && step_length(p + i, n - i) > 0 {
+                let mut v: i64 = if d == 42 { SAME_LEVEL } else if d == 43 { NEXT_LEVEL } else { 0 };
+                let mut j: i64 = i + 1;
+                while digit(ldb(p + j)) && v < 1000000 { v = v * 10 + ldb(p + j) - 48; j = j + 1; }
+                i = i + step_length(p + i, n - i);
+                tok(T_STEP, v, line, col, i - bol);
+            } else if c == 92 && based(p + i, n - i) > 0 {
+                let k: i64 = based(p + i, n - i);
+                i = i + k;
+                met(p + i - k, k);
+                number(p + i - k, k, line, col, i - bol);
+            } else {
+                // The longest operator counts: S\T is a set difference and \Ex is \E x.
+                let mut s: i64 = 0;
+                if c == 92 && letter(d) { s = read_op(WORDS, p + i, n - i); }
+                if s == 0 { s = read_op(OPS, p + i, n - i); }
+                if s == 0 { lex_error(line, col); }
+                i = i + name_len(s);
+                met(name_text(s), name_len(s));
+                tok(T_OP, if whole_file == 1 { s } else { plain(s) }, line, col, i - bol);
+            }
+        }
+        tok(T_END, 0, line + 1, 0, 0);
+        ld(TOKS)
+    }
+}
+
+// How many columns fewer than bytes a byte of UTF-8 text takes. TLC counts a character of four bytes twice.
+fn narrower(c: i64) -> i64 { if c >= 240 { -1 } else if c >= 128 && c < 192 { 1 } else { 0 } }

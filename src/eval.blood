@@ -1,0 +1,2230 @@
+// The reference evaluator. eval gives the value of an expression; step runs an action and
+// reports every successor, one for each way to make it true, in TLC's order.
+
+mod mem;
+mod lex;
+mod parse;
+mod resolve;
+mod value;
+use mem.{ld, st, grab, arr, cnt, at, put, add, say, num, ch, quit};
+use lex.{name, say_name};
+use parse.{kind, na, nb, nc, nn, item, new_node};
+use parse.{N_INT, N_STR, N_CONJ, N_DISJ, N_ALL, N_EX, N_CHOOSE, N_FILTER, N_MAP, N_ENUM, N_FCN, N_FSET};
+use parse.{N_REC, N_RSET, N_TUP, N_PROD, N_EXCEPT, N_AT, N_APPLY, N_DOT, N_IF, N_CASE, N_LET, N_PRIME, N_SQUARE, N_ANGLE, N_LAMBDA};
+use parse.{R_LOCAL, R_VAR, R_CALL, R_LETREF, R_PRIM, R_PARAM, R_OPER, R_MODEL};
+use resolve.{F_NAME, F_PARAMS, F_COUNT, F_OUTER, F_BODY, F_CACHED, F_VALUE};
+use value.{INT, BOOL, STR, MODEL, SET, FCN, TUP, RANGE, POWER, FSET, RSET, PROD, SEQS, CUP, CAP, DIFF, CLOSURE, FILTER, UNIONS};
+use value.{NONE, FALSE, TRUE, NAT, INTS, STRINGS, EMPTY_TUP, EMPTY_FCN, E_SPEC, E_VALUE, E_ASSERT, E_UNSUPPORTED};
+use value.{kind_of, lazy, load, int, bool_of, str_of, held, size, elem, top, drop_to, push_word, make, make1, make2};
+use value.{failing, failed, fail, fail_with, show, show_wide, same, member, plain, whole, elements, loose, reducible, is_set, is_fcn, function, set, position, result, argument, length};
+
+// Bindings: [name, how, x, environment, next, cached value, the state it was worked out in or 0 when it
+// depends on none, the state in which TLC kept a rule for it instead of a full function].
+// A definition made by LET is found by its address instead of a name.
+const H_VALUE: i64 = 0;     // x is the value
+const H_LATER: i64 = 1;     // x is an expression, worked out when first used
+const H_LETDEF: i64 = 2;    // x is a definition
+const H_OPER: i64 = 3;      // x is an R_OPER or N_LAMBDA node
+const BINDING: i64 = 64;
+
+// Bindings, closures and continuations live in one area that empties between states.
+static mut AREA: i64 = 0;
+static mut AREA_END: i64 = 0;
+static mut FREE: i64 = 0;
+
+// Set them with look_at, so that no value kept for one state is used in another.
+pub static mut CUR: i64 = 0;    // values of the variables
+pub static mut NXT: i64 = 0;    // values of the primed variables, NONE while not set
+static mut INITIAL: i64 = 0;    // 1 while CUR itself is being filled in
+// Every state that is looked at gets its own number, and a kept value names the state it was made in. The
+// address of the row would not do: a row is filled again and again.
+static mut STATE: i64 = 0;
+static mut STATES_SEEN: i64 = 0;
+fn new_state() { @unsafe { STATES_SEEN = STATES_SEEN + 1; STATE = STATES_SEEN; } }
+
+// Looks at another state from here on. The only way in from outside, so no kept value can outlive its state.
+pub fn look_at(cur: i64, nxt: i64, initial: i64) {
+    @unsafe { CUR = cur; NXT = nxt; INITIAL = initial; }
+    new_state();
+    @unsafe {
+        if initial == 1 {
+            if FILLING == 0 { FILLING = grab(cnt(resolve.VARS) + 1); }
+            st(FILLING, STATE);
+        }
+    }
+}
+// The same for a while: back_to takes the number state gave before.
+pub fn state() -> i64 { @unsafe { STATE } }
+pub fn back_to(state: i64, cur: i64, nxt: i64, initial: i64) { @unsafe { STATE = state; CUR = cur; NXT = nxt; INITIAL = initial; } }
+pub fn initial() -> i64 { @unsafe { INITIAL } }
+// All of this in PLACE bytes at p, for a run that may be left, and every flag that an evaluation leaves behind.
+pub const PLACE: i64 = 224;
+pub fn save_place(p: i64) {
+    @unsafe {
+        st(p, CUR); st(p + 8, NXT); st(p + 16, STATE); st(p + 24, FILLED);
+        st(p + 32, INITIAL); st(p + 40, PRIMED); st(p + 48, KEEP); st(p + 56, READ); st(p + 64, SEARCHING); st(p + 72, STOP);
+        st(p + 80, APPLIED); st(p + 88, APPLIED_IN); st(p + 96, OTHER); st(p + 104, CRASHED); st(p + 112, IN_UNION); st(p + 120, PRINTED);
+        st(p + 128, value.WITHIN); st(p + 136, value.FAIL_CLASS); st(p + 144, value.UNORDERED); st(p + 152, value.ELEMENT);
+        st(p + 160, value.CLASHED); st(p + 168, value.WRITING); st(p + 176, value.FORCE_ITEM); st(p + 184, value.TRYING);
+        st(p + 192, if ALIKE { 1 } else { 0 });
+        st(p + 200, if value.RULES_WANTED { 1 } else { 0 }); st(p + 208, value.LAST_SET); st(p + 216, value.LAST_RULES);
+    }
+}
+pub fn back_to_place(p: i64) {
+    @unsafe {
+        CUR = ld(p); NXT = ld(p + 8); STATE = ld(p + 16); FILLED = ld(p + 24);
+        INITIAL = ld(p + 32); PRIMED = ld(p + 40); KEEP = ld(p + 48); READ = ld(p + 56); SEARCHING = ld(p + 64); STOP = ld(p + 72);
+        APPLIED = ld(p + 80); APPLIED_IN = ld(p + 88); OTHER = ld(p + 96); CRASHED = ld(p + 104); IN_UNION = ld(p + 112); PRINTED = ld(p + 120);
+        value.WITHIN = ld(p + 128); value.FAIL_CLASS = ld(p + 136); value.UNORDERED = ld(p + 144); value.ELEMENT = ld(p + 152);
+        value.CLASHED = ld(p + 160); value.WRITING = ld(p + 168); value.FORCE_ITEM = ld(p + 176); value.TRYING = ld(p + 184);
+        ALIKE = ld(p + 192) == 1;
+        value.RULES_WANTED = ld(p + 200) == 1; value.LAST_SET = ld(p + 208); value.LAST_RULES = ld(p + 216);
+    }
+}
+// [x \in {} |-> e] equals <<>>, and only an EXCEPT whose argument is no number tells them apart: it leaves the first as
+// it is and refuses the second. An error for an argument also has other words for each. While ALIKE is true, a state may
+// hold <<>> where TLC has the other one. Then such an EXCEPT or error on <<>> calls UNSURE, which does not come back: the search starts again and keeps the two apart.
+pub static mut ALIKE: bool = false;
+pub static mut UNSURE: fn() -> i64 = no_hook;
+// Another next state for the same current one. Nothing that read a next state is ever kept.
+pub fn look_ahead(nxt: i64) { @unsafe { NXT = nxt; INITIAL = 0; } }
+static mut PRIMED: i64 = 0;
+// 1 while the function of an application f[x] is worked out. TLC then leaves [x \in S |-> e] a rule,
+// so only the value that is asked for is worked out. Anywhere else it makes the whole function.
+static mut KEEP: i64 = 0;
+// What the running evaluation has read: 1 a variable, 2 something that changes within a step.
+static mut READ: i64 = 0;
+static mut SEARCHING: i64 = 0;      // 1 inside ENABLED, which stops at the first successor
+// Inside ENABLED: the instance that it stands in, where the names begin that were bound inside, and whether something is worked
+// out that got its name outside. Such a thing knows nothing of the ENABLED. See docs/engine.md, section 14.
+static mut MARK: i64 = 0; static mut MARK_AT: i64 = 0; static mut OUTSIDE: bool = false;
+// Whether variables of instances may be ones of their own here.
+fn marked() -> bool { @unsafe { resolve.ANY_OWN && SEARCHING == 1 && !OUTSIDE } }
+fn own_place(n: i64) -> i64 { if ld(n + parse.OWN) != 0 && marked() { resolve.own_place(n, @unsafe { MARK }) } else { -1 } }
+// Goes to the names around a binding. Returns what step_back needs.
+fn step_out(b: i64) -> bool { @unsafe { let old: bool = OUTSIDE; if SEARCHING == 1 && b < MARK_AT { OUTSIDE = true; } old } }
+static mut STOP: i64 = 0;
+static mut LAST_PART: i64 = 0;
+static mut DEPTH: i64 = 0;          // calls inside calls
+static mut BOOLEANS: i64 = 0;
+static mut ARG_NAMES: i64 = 0;      // names and nodes for calling an operator with values
+static mut ARG_NODES: i64 = 0;
+
+// The expression whose value is looked into, to tell afterwards whether an error came from a value that an
+// expression made. TLC knows no place for one that a constant gave.
+static mut APPLIED: i64 = 0;
+static mut APPLIED_IN: i64 = 0;
+static mut OTHER: i64 = 0;          // the right side of \subseteq, whose elements are compared, or 0
+pub static mut CRASHED: i64 = 0;    // 1 for an error where TLC itself fails
+pub static mut FIRST: i64 = 0;      // the initial predicates, where the variables got their values
+static mut TRACED: i64 = 0;
+static mut IN_UNION: i64 = 0;       // 1 while the operand of a UNION is worked out
+
+// Whether TLC knows where the value of an expression was made: Tool.java marks what it makes itself, but not
+// what comes out of Java operators, EXCEPT, or a function that is worked out as a whole.
+fn sourced(n: i64, e: i64) -> bool {
+    @unsafe {
+        TRACED = TRACED + 1;
+        if TRACED > 200 { return true; }
+        let k: i64 = kind(n);
+        if k == R_CALL || k == R_LETREF && nn(n) > 0 {
+            if ld(na(n) + F_CACHED) == 1 { return false; }
+            let b: i64 = open_call(n, e);
+            return b == 0 || sourced(b, OPENED);
+        }
+        if k == R_LOCAL || k == R_LETREF {
+            let mut b: i64 = e;
+            while b != 0 && ld(b) != na(n) { b = ld(b + 32); }
+            // A name of the set {x : y \in S} that is looked into is bound to a member of S.
+            if b == 0 { let s: i64 = set_of_name(na(n)); return s == 0 || from_set(s, e); }
+            if ld(b + 8) == H_LATER { return sourced(ld(b + 16), ld(b + 24)); }
+            if ld(b + 8) == H_LETDEF { return sourced(ld(ld(b + 16) + F_BODY), ld(b + 24)); }
+            return true;
+        }
+        if k == R_VAR { return first_value(FIRST, na(n), 0) != 2; }
+        if k == N_LET { return sourced(na(n), let_env(n, e, true)); }
+        if k == N_IF { return sourced(nb(n), e); }
+        if k == N_DOT && kind(na(n)) == N_REC {
+            let mut i: i64 = 0;
+            while i < nn(na(n)) { if item(nb(na(n)), 2 * i) == nc(n) { return sourced(item(nb(na(n)), 2 * i + 1), e); } i = i + 1; }
+        }
+        if k == N_APPLY && kind(na(n)) == N_TUP && nn(na(n)) > 0 { return sourced(item(nb(na(n)), 0), e); }
+        if k == N_CHOOSE { return from_set(ld(item(nb(n), 0) + 8), e); }
+        if k == R_PRIM {
+            let p: i64 = na(n);
+            // These two give a value that was there before.
+            if p == resolve.P_HEAD { return kind(item(nb(n), 0)) != N_TUP || sourced(item(nb(item(nb(n), 0)), 0), e); }
+            if p == resolve.P_PRINT { return sourced(item(nb(n), 1), e); }
+            return p < resolve.P_ADD && p != resolve.P_BOOLEAN && p != resolve.P_STRING;
+        }
+        if k == N_EXCEPT { return is_idle(n) && sourced(na(n), e); }
+        if k == N_FCN && value.UNORDERED == 1 { return sourced(ld(item(nb(n), 0) + 8), e); }
+        k != N_FCN && k != N_INT && k != N_STR
+    }
+}
+
+// The same for the elements of a set: those of {a, b} were made one by one.
+fn from_set(n: i64, e: i64) -> bool {
+    @unsafe {
+        TRACED = TRACED + 1;
+        if TRACED > 200 { return true; }
+        let k: i64 = kind(n);
+        if k == R_PRIM && na(n) >= resolve.P_CUP && na(n) <= resolve.P_DIFF { return from_set(item(nb(n), 0), e); }
+        if k == R_PRIM && na(n) == resolve.P_UNION { return from_sets(item(nb(n), 0), e); }
+        if k == N_LET { return from_set(na(n), let_env(n, e, true)); }
+        if k == N_IF { return from_set(nb(n), e) && from_set(nc(n), e); }
+        if k == N_CASE {
+            // The sets behind the arrows, and the one of OTHER.
+            let mut i: i64 = 0;
+            while i < nn(n) { if !from_set(item(nb(n), 2 * i + 1), e) { return false; } i = i + 1; }
+            return nc(n) == 0 || from_set(nc(n), e);
+        }
+        if k == N_CHOOSE { return from_sets(ld(item(nb(n), 0) + 8), e); }
+        if k == N_APPLY && kind(na(n)) == N_TUP && nn(na(n)) > 0 { return from_set(item(nb(na(n)), 0), e); }
+        if k == N_APPLY && kind(na(n)) == N_FCN { return from_set(na(na(n)), e); }
+        if k == N_DOT && kind(na(n)) == N_REC {
+            let mut i: i64 = 0;
+            while i < nn(na(n)) { if item(nb(na(n)), 2 * i) == nc(n) { return from_set(item(nb(na(n)), 2 * i + 1), e); } i = i + 1; }
+        }
+        if k == N_FILTER { return from_set(ld(item(nb(n), 0) + 8), e); }
+        if k == N_MAP { let old: i64 = MAPPED; MAPPED = n; let r: bool = sourced(na(n), e); MAPPED = old; return r; }
+        if (k == R_CALL && ld(na(n) + F_CACHED) != 1 || k == R_LETREF && nn(n) > 0) && ld(na(n) + F_BODY) != 0 { let b: i64 = open_call(n, e); return b != 0 && from_set(b, OPENED); }
+        if k == R_LETREF && nn(n) == 0 || k == R_LOCAL {
+            let mut b: i64 = e;
+            while b != 0 && ld(b) != na(n) { b = ld(b + 32); }
+            if b != 0 && ld(b + 8) == H_LATER { return from_set(ld(b + 16), ld(b + 24)); }
+            if b != 0 && ld(b + 8) == H_LETDEF { return from_set(ld(ld(b + 16) + F_BODY), ld(b + 24)); }
+        }
+        k == R_PRIM && na(n) == resolve.P_DOMAIN || k == N_ENUM && (nn(n) == 0 || sourced(item(nb(n), 0), e))
+    }
+}
+// The same for the elements of the sets in a set.
+fn from_sets(n: i64, e: i64) -> bool {
+    @unsafe {
+        if kind(n) == N_MAP { let old: i64 = MAPPED; MAPPED = n; let r: bool = from_set(na(n), e); MAPPED = old; return r; }
+        let mut some: bool = false;
+        let mut i: i64 = 0;
+        while kind(n) == N_ENUM && i < nn(n) {
+            let s: i64 = item(nb(n), i);
+            if kind(s) != N_ENUM || nn(s) > 0 { if !from_set(s, e) { return false; } some = true; }
+            i = i + 1;
+        }
+        some
+    }
+}
+static mut MAPPED: i64 = 0;         // the {x : y \in S} that is looked into
+fn set_of_name(s: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while MAPPED != 0 && i < nn(MAPPED) {
+            let b: i64 = item(nb(MAPPED), i);
+            if ld(b + 16) == 1 && ld(b + 24) == s { return ld(b + 8); }
+            i = i + 1;
+        }
+        0
+    }
+}
+
+// What an initial predicate gives a variable: 0 nothing, 1 a value that knows where it was made, 2 one that does not.
+fn first_value(list: i64, v: i64, i: i64) -> i64 {
+    if list == 0 || i >= cnt(list) { return 0; }
+    let r: i64 = value_given(at(list, i), v, 0);
+    if r != 0 { r } else { first_value(list, v, i + 1) }
+}
+fn value_given(n: i64, v: i64, e: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(n);
+        TRACED = TRACED + 1;
+        if TRACED > 200 { return 0; }
+        if k == N_CONJ || k == N_DISJ {
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                let r: i64 = value_given(item(nb(n), i), v, e);
+                if r != 0 { return r; }
+                i = i + 1;
+            }
+        }
+        if k == N_LET { return value_given(na(n), v, let_env(n, e, true)); }
+        if k == R_CALL && ld(na(n) + F_BODY) != 0 { let b: i64 = open_call(n, e); return value_given(b, v, OPENED); }
+        if k == R_PRIM && (na(n) == resolve.P_EQ || na(n) == resolve.P_IN) && kind(item(nb(n), 0)) == R_VAR && na(item(nb(n), 0)) == v {
+            let x: i64 = item(nb(n), 1);
+            let made: bool = if na(n) == resolve.P_EQ { sourced(x, e) } else { from_set(x, e) };
+            return if made { 1 } else { 2 };
+        }
+        0
+    }
+}
+
+// Whether the error that is being reported came out of such a value.
+pub fn from_value() -> bool {
+    @unsafe {
+        TRACED = 0;
+        // An element of a new set. For the sets of a UNION TLC loses the place when it puts one in order.
+        if value.ELEMENT == 1 && (value.WITHIN == value.C_NONE || value.WITHIN == value.C_LITERAL) { return IN_UNION == 0 || value.UNORDERED == 0; }
+        if value.WITHIN == value.C_LITERAL { return true; }
+        if value.WITHIN == value.C_DOMAIN { return value.CLASHED == 1 && sourced(APPLIED, APPLIED_IN); }
+        if value.WITHIN != value.C_VALUE && value.WITHIN != value.C_BASE { return false; }
+        if OTHER != 0 && value.CLASHED == 1 { return sourced(OTHER, APPLIED_IN); }
+        if OTHER != 0 && APPLIED == 0 { return false; }
+        APPLIED == 0 || sourced(APPLIED, APPLIED_IN)
+    }
+}
+
+fn no_hook() -> i64 { 0 }
+pub static mut EMIT: fn() -> i64 = no_hook;     // called for every successor
+
+pub fn setup() {
+    @unsafe {
+        AREA = mem.pages(536870912);
+        AREA_END = AREA + 536870912;
+        FREE = AREA;
+        value.SCRATCH = AREA;
+        value.SCRATCH_END = AREA_END;
+        BOOLEANS = make2(SET, FALSE, TRUE);
+        ARG_NAMES = grab(4);
+        ARG_NODES = grab(4);
+        st(ARG_NAMES, name("the first value")); st(ARG_NAMES + 8, name("the second value"));
+        st(ARG_NODES, new_node(R_LOCAL, 0, ld(ARG_NAMES), 0, 0, 0));
+        st(ARG_NODES + 8, new_node(R_LOCAL, 0, ld(ARG_NAMES + 8), 0, 0, 0));
+        value.FORCE_HOOK = force_closure;
+        value.RULE_HOOK = show_rule;
+    }
+}
+
+fn take(bytes: i64) -> i64 {
+    @unsafe {
+        let p: i64 = FREE;
+        FREE = p + bytes;
+        if FREE > AREA_END { mem.no_memory(); }
+        p
+    }
+}
+pub fn area() -> i64 { @unsafe { FREE } }
+// The only place that frees scratch memory. What SCRATCH protects stays.
+pub fn area_back(p: i64) { @unsafe { FREE = if p > value.SCRATCH { p } else { value.SCRATCH }; } }
+
+pub fn bind(s: i64, how: i64, x: i64, env: i64, rest: i64) -> i64 {
+    let b: i64 = take(BINDING);
+    value.use_up(1);
+    st(b, s); st(b + 8, how); st(b + 16, x); st(b + 24, env); st(b + 32, rest); st(b + 40, NONE); st(b + 48, 0); st(b + 56, 0);
+    b
+}
+pub fn bind_value(s: i64, v: i64, rest: i64) -> i64 { bind(s, H_VALUE, v, 0, rest) }
+
+fn find(e: i64, s: i64) -> i64 {
+    let mut b: i64 = e;
+    while b != 0 {
+        if ld(b) == s { return b; }
+        b = ld(b + 32);
+    }
+    failing();
+    say("In evaluation, a bound name has no value: ");
+    if s < 1048576 { say_name(s); }
+    failed(E_SPEC)
+}
+
+// Evaluates the body of a call. Java TLC's stack ends far earlier than this limit.
+fn enter(b: i64, e: i64, n: i64) -> i64 {
+    @unsafe {
+        DEPTH = DEPTH + 1;
+        if DEPTH > 20000 { too_deep(n); }
+        let v: i64 = eval(b, e);
+        DEPTH = DEPTH - 1;
+        v
+    }
+}
+
+fn too_deep(n: i64) {
+    @unsafe { DEPTH = 0; }
+    failing();
+    say("The recursion is deeper than 20000 calls, where Java TLC ends with a StackOverflowError.\n"); say_place(n);
+    failed(value.E_DEEP);
+}
+
+// Forgets an evaluation that an error ended. DEPTH stays, because its calls are still on the stack.
+pub fn abandon(top_of_stack: i64) {
+    @unsafe { PRIMED = 0; KEEP = 0; INITIAL = 0; READ = 0; SEARCHING = 0; OUTSIDE = false; STOP = 0; FILLED = 0; value.FORCE_ITEM = NONE; value.WRITING = 0; value.WITHIN = 0; value.ELEMENT = 0; value.CLASHED = 0; value.UNORDERED = 0; value.TRYING = 0; IN_UNION = 0; }
+    drop_to(top_of_stack);
+}
+
+fn say_place(n: i64) { resolve.say_place(n); }
+
+fn unsupported(n: i64, what: &str) -> i64 {
+    failing();
+    say("unsupported: "); say(what); ch(10); say_place(n);
+    failed(E_UNSUPPORTED)
+}
+
+fn truth(v: i64, n: i64) -> bool {
+    if v == TRUE { return true; }
+    if v == FALSE { return false; }
+    failing();
+    say("TLC expected a boolean value, but did not find one. "); say_place(n);
+    failed(E_SPEC);
+    false
+}
+
+// ---------- closures ----------
+
+// A function or a filter that is worked out later: [expression, environment, domain or base set, CUR, NXT,
+// PRIMED, INITIAL, KEEP, the plain value or NONE, changes by EXCEPT [argument, value, next], STATE].
+// It sees the states as they were when it was made, so the one still being filled in is copied.
+const L_PLAIN: i64 = 64;
+const L_CHANGES: i64 = 72;
+const L_WORDS: i64 = 11;
+fn closure(k: i64, n: i64, e: i64, d: i64) -> i64 {
+    @unsafe {
+        let p: i64 = take(L_WORDS * 8);
+        let vars: i64 = if SEARCHING == 1 { resolve.places() } else { cnt(resolve.VARS) };
+        let copy: i64 = take(vars * 8);
+        let mut i: i64 = 0;
+        while i < vars { st(copy + i * 8, ld(row() + i * 8)); i = i + 1; }
+        st(p, n); st(p + 8, e); st(p + 16, d);
+        st(p + 24, if INITIAL == 1 { copy } else { CUR }); st(p + 32, if INITIAL == 1 { NXT } else { copy });
+        st(p + 40, PRIMED); st(p + 48, INITIAL); st(p + 56, KEEP);
+        st(p + L_PLAIN, NONE); st(p + L_CHANGES, 0); st(p + 80, STATE);
+        held(k, p)
+    }
+}
+
+// Evaluates a part of a closure in the states it was made in.
+fn eval_in(p: i64, n: i64, e: i64, keep: i64) -> i64 {
+    @unsafe {
+        let cur: i64 = CUR; let nxt: i64 = NXT; let was_primed: i64 = PRIMED; let initial: i64 = INITIAL; let kept: i64 = KEEP;
+        let state: i64 = STATE;
+        STATE = ld(p + 80);
+        CUR = ld(p + 24); NXT = ld(p + 32); PRIMED = ld(p + 40); INITIAL = ld(p + 48); KEEP = keep;
+        let v: i64 = enter(n, e, n);
+        CUR = cur; NXT = nxt; PRIMED = was_primed; INITIAL = initial; KEEP = kept; STATE = state;
+        v
+    }
+}
+
+fn domain(f: i64) -> i64 { ld(load(f) + 16) }
+
+// Whether the i-th name has its set in common with the one before it, as in "a, b \in S".
+fn shares(n: i64, i: i64) -> bool { i > 0 && ld(item(nb(n), i) + 8) == ld(item(nb(n), i - 1) + 8) }
+
+fn function_of(n: i64, e: i64) -> i64 {
+    @unsafe {
+        let k: i64 = nn(n);
+        let b: i64 = top();
+        let mut whole: bool = nc(n) != 2;
+        let mut i: i64 = 0;
+        while i < k {
+            let s: i64 = if shares(n, i) { ld(top() - 8) } else { eval(ld(item(nb(n), i) + 8), e) };
+            if !reducible(s) { whole = false; }
+            push_word(s);
+            i = i + 1;
+        }
+        let mut d: i64 = 0;
+        if k == 1 { d = ld(b); drop_to(b); } else { d = make(PROD, b); }
+        if whole && KEEP == 0 { return list_function(n, e, d, 0); }
+        let f: i64 = closure(CLOSURE, n, e, d);
+        // A function that uses itself stays a rule inside its own body too.
+        if nc(n) == 2 { st(load(f) + 56, 1); }
+        f
+    }
+}
+
+// Every value of a function; p is its closure, or 0 when it is made in the present states.
+fn list_function(n: i64, e: i64, d: i64, p: i64) -> i64 {
+    let old: i64 = value.within(value.C_VALUE);
+    let f: i64 = list_values(n, e, d, p);
+    @unsafe { value.WITHIN = old; }
+    f
+}
+
+fn list_values(n: i64, e: i64, d: i64, p: i64) -> i64 {
+    @unsafe {
+        let s: i64 = elements(d, "domain of a function");
+        let k: i64 = size(s);
+        let b: i64 = top();
+        let mut i: i64 = 0;
+        while i < k {
+            let m: i64 = FREE;
+            let a: i64 = plain(elem(s, i));
+            let env: i64 = bind_argument(n, a, e);
+            let v: i64 = if p == 0 { eval(na(n), env) } else { eval_in(p, na(n), env, ld(p + 56)) };
+            push_word(a);
+            push_word(v);
+            if !loose(v) { area_back(m); }
+            i = i + 1;
+        }
+        if p != 0 && ld(p + L_CHANGES) != 0 {
+            i = 0;
+            while i < k {
+                let c: i64 = change(p, ld(b + i * 16));
+                if c != 0 { st(b + i * 16 + 8, ld(c + 8)); }
+                i = i + 1;
+            }
+        }
+        function(b)
+    }
+}
+
+// The change EXCEPT made to a closure for an argument, or 0.
+fn change(p: i64, x: i64) -> i64 {
+    let mut c: i64 = ld(p + L_CHANGES);
+    while c != 0 {
+        if same(ld(c), x) { return c; }
+        c = ld(c + 16);
+    }
+    0
+}
+
+// Binds the names of the bounds of f to the parts of an argument.
+fn bind_argument(n: i64, x: i64, e: i64) -> i64 {
+    let k: i64 = nn(n);
+    if k == 1 { return bind_bound(item(nb(n), 0), x, e); }
+    let mut env: i64 = e;
+    let mut i: i64 = 0;
+    while i < k { env = bind_bound(item(nb(n), i), elem(x, i), env); i = i + 1; }
+    env
+}
+
+fn bind_bound(b: i64, x: i64, e: i64) -> i64 {
+    if ld(b) == 0 { return bind_value(ld(b + 24), x, e); }
+    let v: i64 = plain(x);
+    let k: i64 = ld(b + 16);
+    if kind_of(v) != TUP || size(v) != k { fail_with("A bound tuple of names does not fit the value:\n", v, "", E_SPEC); }
+    let mut env: i64 = e;
+    let mut i: i64 = 0;
+    while i < k { env = bind_value(ld(b + 24 + i * 8), elem(v, i), env); i = i + 1; }
+    env
+}
+
+fn no_argument(f: i64, x: i64) -> i64 {
+    failing();
+    say("Attempted to apply function:\n"); show_wide(f);
+    say("\nto argument "); show_wide(x); say(", which is not in the domain of the function.");
+    failed(E_SPEC)
+}
+
+fn not_a_number(x: i64) -> i64 { fail_with("Attempted to access tuple at a non integral index: ", x, "", E_SPEC) }
+
+fn apply(f: i64, x: i64) -> i64 {
+    if kind_of(f) == CLOSURE {
+        let v: i64 = plain(x);
+        let p: i64 = load(f);
+        // An argument is compared with the domain, so there the source of the domain counts.
+        let old: i64 = value.WITHIN;
+        if old == value.C_NONE && nn(ld(p)) == 1 && ld(p + L_CHANGES) == 0 {
+            @unsafe { APPLIED = ld(item(nb(ld(p)), 0) + 8); APPLIED_IN = ld(p + 8); OTHER = 0; }
+            value.WITHIN = value.C_DOMAIN;
+        }
+        if ld(p + L_PLAIN) != NONE { let y: i64 = apply(ld(p + L_PLAIN), v); value.WITHIN = old; return y; }
+        let c: i64 = change(p, v);
+        let known: bool = c != 0 || member(v, domain(f));
+        value.WITHIN = old;
+        if c != 0 { return ld(c + 8); }
+        if !known { return no_argument(f, v); }
+        return eval_in(p, na(ld(p)), bind_argument(ld(p), v, ld(p + 8)), @unsafe { KEEP });
+    }
+    if !is_fcn(f) { return fail_with("A non-function was applied as a function:\n", f, "", E_SPEC); }
+    let i: i64 = position(f, plain(x));
+    if i < 0 {
+        // TLC's words for an empty function are others than for <<>>. Only an error that ends the run gets behind failing().
+        if kind_of(f) == TUP && size(f) == 0 && @unsafe { ALIKE } { failing(); value.no_message(); let unsure: fn() -> i64 = @unsafe { UNSURE }; unsure(); }
+        if kind_of(f) == TUP && size(f) > 0 && kind_of(x) != INT { return not_a_number(x); }
+        if kind_of(f) == TUP && kind_of(x) == INT {
+            failing();
+            say("Attempted to access index "); show_wide(x); say(" of tuple\n"); show_wide(f); say("\nwhich is out of bounds.");
+            return failed(E_SPEC);
+        }
+        return no_argument(f, x);
+    }
+    result(f, i)
+}
+
+// Works out a closure for the value store: all of it, or whether FORCE_ITEM passes a filter.
+fn force_closure() -> i64 {
+    @unsafe {
+        let f: i64 = value.FORCE_ARG;
+        let x: i64 = value.FORCE_ITEM;
+        value.FORCE_ITEM = NONE;
+        let p: i64 = load(f);
+        if x != NONE {
+            if ld(p + L_PLAIN) != NONE { return bool_of(member(x, ld(p + L_PLAIN))); }
+            if !member(x, domain(f)) { return FALSE; }
+            let old: i64 = value.WITHIN;
+            if old == value.C_NONE || old == value.C_BASE { value.WITHIN = value.C_FILTER; }
+            let v: i64 = eval_in(p, na(ld(p)), bind_bound(item(nb(ld(p)), 0), x, ld(p + 8)), ld(p + 56));
+            value.WITHIN = old;
+            return bool_of(truth(v, na(ld(p))));
+        }
+        if ld(p + L_PLAIN) != NONE { return ld(p + L_PLAIN); }
+        if !value.listable(domain(f)) { return f; }
+        let v: i64 = if kind_of(f) == FILTER { list_filter(ld(p), ld(p + 8), domain(f), p) } else { list_function(ld(p), ld(p + 8), domain(f), p) };
+        value.keep(p + L_PLAIN, v);
+        v
+    }
+}
+
+// ---------- calls ----------
+
+fn bind_args(params: i64, args: i64, n: i64, e: i64, rest: i64) -> i64 {
+    let mut env: i64 = rest;
+    let mut i: i64 = 0;
+    while i < n {
+        let s: i64 = item(params, 2 * i);
+        let a: i64 = item(args, i);
+        let k: i64 = kind(a);
+        if k == N_INT { env = bind_value(s, int(na(a)), env); }
+        else if k == N_STR { env = bind_value(s, str_of(na(a)), env); }
+        else if k == R_OPER || k == N_LAMBDA {
+            if k == R_OPER && na(a) == R_PARAM {
+                let b: i64 = find(e, nb(a));
+                env = bind(s, H_OPER, ld(b + 16), ld(b + 24), env);
+            } else { env = bind(s, H_OPER, a, e, env); }
+        }
+        else if k == R_LOCAL && ld(find(e, na(a)) + 8) == H_VALUE { env = bind_value(s, ld(find(e, na(a)) + 16), env); }
+        else { env = bind(s, H_LATER, a, e, env); }
+        i = i + 1;
+    }
+    env
+}
+
+static mut OPENED: i64 = 0;     // the environment open_call leaves for the body it returns
+
+// The body of a call and, in OPENED, its environment. 0 when a built-in operator was passed in.
+// TLC works out the body of an operator with arguments among the names of its caller. Every name but one means the same there. The
+// @ is that of the innermost EXCEPT around the call, also for a definition of a LET that stands in another EXCEPT, and for an
+// operator that was passed on. A definition of a LET without arguments keeps the @ from where it stands.
+fn at_in(e: i64) -> i64 { let mut b: i64 = e; while b != 0 && ld(b) != 0 { b = ld(b + 32); } b }
+fn with_at(e: i64, rest: i64) -> i64 {
+    let a: i64 = at_in(e);
+    if a == 0 { return rest; }
+    let old: i64 = at_in(rest);
+    if old == a || old != 0 && ld(old + 16) == ld(a + 16) { rest } else { bind_value(0, ld(a + 16), rest) }
+}
+fn passes_operator(args: i64, n: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < n { let k: i64 = kind(item(args, i)); if k == R_OPER || k == N_LAMBDA { return true; } i = i + 1; }
+    false
+}
+fn open_call(n: i64, e: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(n);
+        if k == R_CALL {
+            let d: i64 = na(n);
+            OPENED = bind_args(ld(d + F_PARAMS), nb(n), nn(n), e, if passes_operator(nb(n), nn(n)) { with_at(e, 0) } else { 0 });
+            return body(d, n);
+        }
+        if k == R_LETREF {
+            let d: i64 = na(n);
+            let rest: i64 = ld(find(e, d) + 24);
+            OPENED = bind_args(ld(d + F_PARAMS), nb(n), nn(n), e, if nn(n) > 0 { with_at(e, rest) } else { rest });
+            return body(d, n);
+        }
+        let b: i64 = find(e, na(n));
+        open_operator(ld(b + 16), ld(b + 24), nb(n), nn(n), e, n)
+    }
+}
+
+// The body of a definition.
+fn body(d: i64, n: i64) -> i64 {
+    let b: i64 = ld(d + F_BODY);
+    if b == 0 {
+        failing();
+        say("The operator "); say_name(ld(d + F_NAME)); say(" is declared RECURSIVE but not defined. "); say_place(n);
+        failed(E_SPEC);
+    }
+    b
+}
+
+fn open_operator(o: i64, oe: i64, args: i64, n: i64, e: i64, place: i64) -> i64 {
+    @unsafe {
+        if kind(o) == N_LAMBDA {
+            OPENED = bind_args(nb(o), args, n, e, with_at(e, oe));
+            return na(o);
+        }
+        if na(o) == R_PRIM { return 0; }
+        let d: i64 = nb(o);
+        OPENED = bind_args(ld(d + F_PARAMS), args, n, e, with_at(e, if na(o) == R_LETREF { ld(find(oe, d) + 24) } else { 0 }));
+        body(d, place)
+    }
+}
+
+// Calls an operator argument with one or two values. TLC does so outside any application f[x].
+fn call_values(o: i64, e: i64, k: i64, x: i64, y: i64) -> i64 {
+    @unsafe {
+        let kept: i64 = KEEP;
+        KEEP = 0;
+        let v: i64 = call_with(o, e, k, x, y);
+        KEEP = kept;
+        v
+    }
+}
+
+fn call_with(o: i64, e: i64, k: i64, x: i64, y: i64) -> i64 {
+    @unsafe {
+        let mut node: i64 = o;
+        let mut oe: i64 = e;
+        if kind(o) == R_OPER && na(o) == R_PARAM {
+            let b: i64 = find(e, nb(o));
+            node = ld(b + 16);
+            oe = ld(b + 24);
+        }
+        // The @ is that of the EXCEPT around the built-in operator.
+        let mut env: i64 = bind_value(ld(ARG_NAMES), x, with_at(e, 0));
+        if k == 2 { env = bind_value(ld(ARG_NAMES + 8), y, env); }
+        let q: i64 = open_operator(node, oe, ARG_NODES, k, env, o);
+        if q == 0 { return prim(nb(node), ARG_NODES, env, o); }
+        eval(q, OPENED)
+    }
+}
+
+// The value of a binding, worked out at most once where that is safe.
+// Whether a value from state k still counts. That of an initial state does when more of it is filled in.
+fn holds_still(k: i64) -> bool {
+    @unsafe {
+        if k == STATE { return true; }
+        if INITIAL == 0 { return false; }
+        let mut i: i64 = FILLED - 1;
+        while i >= 0 && ld(FILLING + i * 8) != k { i = i - 1; }
+        i >= 0
+    }
+}
+
+const AGAIN: i64 = -1;          // in the last word of a binding: TLC would work it out at each use
+fn value_of(b: i64, n: i64) -> i64 {
+    @unsafe {
+        let how: i64 = ld(b + 8);
+        if how == H_VALUE { return ld(b + 16); }
+        let old_outside: bool = step_out(b);
+        // The value without a prime may not be the one of a variable of an instance with it.
+        let own: bool = PRIMED == 1 && marked();
+        if own { let v: i64 = if how == H_LATER { enter(ld(b + 16), ld(b + 24), n) } else if how == H_OPER { unsupported(n, "an operator used as a value") } else { enter(body(ld(b + 16), n), ld(b + 24), n) }; OUTSIDE = old_outside; return v; }
+        OUTSIDE = old_outside;
+        if ld(b + 40) != NONE && (ld(b + 48) == 0 || (PRIMED == 0 && holds_still(ld(b + 48)))) {
+            if ld(b + 48) != 0 { READ = READ | 1; }
+            return ld(b + 40);
+        }
+        if how == H_OPER { return unsupported(n, "an operator used as a value"); }
+        let before: i64 = READ;
+        READ = 0;
+        // A function that was first applied stays the rule TLC kept then, also where all of it is asked for.
+        let old_keep: i64 = KEEP;
+        let prints: i64 = PRINTS;
+        if PRIMED == 0 && ld(b + 56) > 0 && holds_still(ld(b + 56)) { KEEP = 1; }
+        step_out(b);
+        let v: i64 = if how == H_LATER { enter(ld(b + 16), ld(b + 24), n) } else { enter(body(ld(b + 16), n), ld(b + 24), n) };
+        OUTSIDE = old_outside;
+        KEEP = old_keep;
+        // Where TLC would work it out again, it is still kept when that cannot be noticed: it gave a whole value and
+        // printed nothing, so it would do the same again.
+        let same_again: bool = ld(b + 56) != AGAIN || !lazy(v) && PRINTS == prints;
+        if same_again && (READ == 0 || (READ == 1 && PRIMED == 0)) {
+            if value.keep(b + 40, v) { st(b + 48, if READ == 0 { 0 } else { STATE }); }
+        }
+        if KEEP == 1 && PRIMED == 0 && kind_of(v) == CLOSURE && ld(b + 56) != AGAIN { st(b + 56, STATE); }
+        READ = READ | before;
+        v
+    }
+}
+
+fn definition(d: i64, n: i64) -> i64 {
+    @unsafe {
+        if ld(d + F_CACHED) != 0 && !(PRIMED == 1 && marked() && resolve.def_uses_own(d)) { return ld(d + F_VALUE); }
+        let before: i64 = READ;
+        READ = 0;
+        let v: i64 = enter(body(d, n), 0, n);
+        if READ == 0 && value.keep(d + F_VALUE, v) { value.keep(d + F_CACHED, 2); }
+        READ = READ | before;
+        v
+    }
+}
+
+// Before the search TLC works out every definition that is constant by its rules and keeps the value,
+// lazy or not. It sees no state. What it is made of moves out of the scratch memory first.
+pub fn keep_constant(d: i64) {
+    let b: i64 = ld(d + F_BODY);
+    if ld(d + F_CACHED) == 0 {
+        @unsafe { value.RULES_WANTED = true; value.LAST_SET = 0; }
+        let v: i64 = enter(b, 0, b);
+        @unsafe { value.SCRATCH = FREE; }
+        value.keep(d + F_VALUE, v);
+        value.keep_rules(v);
+        @unsafe { value.RULES_WANTED = false; }
+    }
+    st(d + F_CACHED, 1);
+}
+
+// ---------- values ----------
+
+// Calls for each combination of the bounds, the first bound changing fastest, as TLC does.
+// what: 0 \A or \E stopping at the value stop, 1 collecting the elements of a map.
+fn loop_bounds(n: i64, i: i64, sets: i64, e: i64, what: i64, stop: i64) -> bool {
+    @unsafe {
+        if i < 0 {
+            let v: i64 = eval(na(n), e);
+            if what == 1 { push_word(v); return false; }
+            return bool_of(truth(v, n)) == stop;
+        }
+        let s: i64 = ld(sets + i * 8);
+        let k: i64 = size(s);
+        let b: i64 = item(nb(n), i);
+        let mut j: i64 = 0;
+        while j < k {
+            let m: i64 = FREE;
+            let made: i64 = top();
+            if loop_bounds(n, i - 1, sets, bind_bound(b, elem(s, j), e), what, stop) { return true; }
+            // Any of the elements this round collected may need the names it bound.
+            if what == 0 || !any_loose(made) { area_back(m); }
+            j = j + 1;
+        }
+        false
+    }
+}
+
+fn any_loose(from: i64) -> bool {
+    let mut p: i64 = from;
+    while p < top() {
+        if loose(ld(p)) { return true; }
+        p = p + 8;
+    }
+    false
+}
+
+fn push_sets(n: i64, e: i64, what: &str) -> i64 {
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < nn(n) {
+        let s: i64 = ld(item(nb(n), i) + 8);
+        if s == 0 { unsupported(n, "a quantifier without a set"); }
+        let v: i64 = if shares(n, i) { ld(top() - 8) } else { bound_set(s, e, what) };
+        push_word(v);
+        i = i + 1;
+    }
+    b
+}
+
+fn quantified(n: i64, e: i64, stop: i64) -> i64 {
+    let b: i64 = push_sets(n, e, "quantifier bound");
+    let hit: bool = loop_bounds(n, nn(n) - 1, b, e, 0, stop);
+    drop_to(b);
+    if hit { stop } else { FALSE + TRUE - stop }
+}
+
+fn choose(n: i64, e: i64) -> i64 {
+    @unsafe {
+        let b: i64 = item(nb(n), 0);
+        if ld(b + 8) == 0 { return unsupported(n, "CHOOSE without a set"); }
+        let s: i64 = bound_set(ld(b + 8), e, "CHOOSE bound");
+        let k: i64 = size(s);
+        let mut i: i64 = 0;
+        while i < k {
+            let m: i64 = FREE;
+            if truth(eval(na(n), bind_bound(b, elem(s, i), e)), na(n)) { return elem(s, i); }
+            area_back(m);
+            i = i + 1;
+        }
+        failing();
+        say("Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.\n");
+        say_place(n);
+        failed(E_SPEC)
+    }
+}
+
+fn filter(n: i64, e: i64) -> i64 {
+    let s: i64 = eval(ld(item(nb(n), 0) + 8), e);
+    if reducible(s) || value.unordered(s) { list_filter(n, e, elements(s, "set of a filter"), 0) } else { closure(FILTER, n, e, s) }
+}
+
+// The elements that pass a filter; p is its closure, or 0 when it is made in the present states.
+fn list_filter(n: i64, e: i64, base: i64, p: i64) -> i64 {
+    @unsafe {
+        let b: i64 = item(nb(n), 0);
+        let s: i64 = elements(base, "set of a filter");
+        let k: i64 = size(s);
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < k {
+            let m: i64 = FREE;
+            let x: i64 = elem(s, i);
+            // TLC leaves out a tuple of another size here, though not where it keeps the filter lazy.
+            if p != 0 || ld(b) == 0 || kind_of(x) != TUP || size(x) == ld(b + 16) {
+                let env: i64 = bind_bound(b, x, e);
+                if truth(if p == 0 { eval(na(n), env) } else { eval_in(p, na(n), env, ld(p + 56)) }, na(n)) { push_word(x); }
+            }
+            area_back(m);
+            i = i + 1;
+        }
+        make(SET, t)
+    }
+}
+
+// TLC puts a set in order before it looks for the members of a CHOOSE, a quantifier, a map or a filter. Only x \in S that gives a
+// variable its value goes through a set as it is: a UNION of sets that are not all written out goes through one after the other, and
+// \cup goes through its first side and then its second. A member of two of them comes twice, and each time makes a state.
+pub fn own_order(s: i64) -> bool {
+    let k: i64 = kind_of(s);
+    if k == UNIONS { return true; }
+    if k == CUP { return !value.unordered(s); }
+    if k == CAP { return own_order(elem(s, value.listed_side(s))); }
+    if k == DIFF { return own_order(elem(s, 0)); }
+    if k == FSET { return own_order(elem(s, 1)) && size(elements(elem(s, 0), "set")) > 0; }
+    if k == RSET || k == PROD {
+        let mut i: i64 = if k == RSET { size(s) / 2 } else { 0 };
+        while i < size(s) { if own_order(elem(s, i)) { return true; } i = i + 1; }
+        return false;
+    }
+    k == FILTER && own_order(domain(s))
+}
+// The set that decides the order: what a filter, \cap and \ take their members from
+pub fn ordered_by(s: i64) -> i64 {
+    let k: i64 = kind_of(s);
+    if k == FILTER { return ordered_by(domain(s)); }
+    if k == CAP { return ordered_by(elem(s, value.listed_side(s))); }
+    if k == DIFF { ordered_by(elem(s, 0)) } else { s }
+}
+fn turns_of(s: i64) -> i64 { if own_order(s) { in_turn(s) } else { elements(s, "set") } }
+// The members in that order, as a tuple.
+pub fn in_turn(s: i64) -> i64 {
+    let t: i64 = top();
+    push_in_turn(s);
+    make(TUP, t)
+}
+fn push_in_turn(s: i64) {
+    @unsafe {
+        let k: i64 = kind_of(s);
+        let own: bool = own_order(s);
+        if own && k == CUP { push_in_turn(elem(s, 0)); push_in_turn(elem(s, 1)); return; }
+        if own && (k == FSET || k == RSET || k == PROD) { push_products(s, k); return; }
+        let side: i64 = if k == CAP { value.listed_side(s) } else { 0 };
+        // The sets of a UNION as TLC has them, when they were listed here.
+        let from: i64 = if k == UNIONS && size(s) == 2 { elem(s, 1) } else if !own { elements(s, "set") } else { turns_of(if k == FILTER { domain(s) } else { elem(s, side) }) };
+        let mut i: i64 = 0;
+        while i < size(from) {
+            let x: i64 = elem(from, i);
+            if !own { push_word(x); }
+            else if k == UNIONS { push_in_turn(x); }
+            else if k == FILTER {
+                let p: i64 = load(s);
+                let m: i64 = FREE;
+                if truth(eval_in(p, na(ld(p)), bind_bound(item(nb(ld(p)), 0), x, ld(p + 8)), ld(p + 56)), na(ld(p))) { push_word(x); }
+                area_back(m);
+            }
+            else if member(x, elem(s, 1 - side)) == (k == CAP) { push_word(x); }
+            i = i + 1;
+        }
+    }
+}
+
+// The functions, records or tuples of such a set. The last argument changes fastest.
+fn push_products(s: i64, k: i64) {
+    let out: i64 = top();
+    let names: i64 = if k == FSET { elements(elem(s, 0), "set") } else { s };
+    let n: i64 = if k == FSET { size(names) } else if k == RSET { size(s) / 2 } else { size(s) };
+    // [members of each part, which of them is next]
+    let parts: i64 = take(n * 16 + 8);
+    let mut all: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        let t: i64 = turns_of(if k == FSET { elem(s, 1) } else if k == RSET { elem(s, n + i) } else { elem(s, i) });
+        st(parts + i * 16, t); st(parts + i * 16 + 8, 0);
+        all = all * size(t);
+        if all > 10000000 { fail("unsupported: TLC can go through this set, but it is too large to list here.", E_UNSUPPORTED); }
+        i = i + 1;
+    }
+    drop_to(out);
+    while all > 0 {
+        let b: i64 = top();
+        i = 0;
+        while i < n { if k != PROD { push_word(elem(names, i)); } push_word(elem(ld(parts + i * 16), ld(parts + i * 16 + 8))); i = i + 1; }
+        let v: i64 = if k == PROD { make(TUP, b) } else { function(b) };
+        push_word(v);
+        i = n - 1;
+        while i >= 0 {
+            let next: i64 = ld(parts + i * 16 + 8) + 1;
+            if next < size(ld(parts + i * 16)) { st(parts + i * 16 + 8, next); i = -1; } else { st(parts + i * 16 + 8, 0); i = i - 1; }
+        }
+        all = all - 1;
+    }
+}
+
+fn record_set(n: i64, e: i64) -> i64 {
+    let k: i64 = nn(n);
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < k {
+        let v: i64 = eval(item(nb(n), 2 * i + 1), e);
+        push_word(str_of(item(nb(n), 2 * i)));
+        push_word(v);
+        i = i + 1;
+    }
+    i = 1;
+    while i < k {
+        let x: i64 = ld(b + i * 16);
+        let y: i64 = ld(b + i * 16 + 8);
+        let mut j: i64 = i - 1;
+        while j >= 0 && value.compare(ld(b + j * 16), x) > 0 {
+            st(b + j * 16 + 16, ld(b + j * 16)); st(b + j * 16 + 24, ld(b + j * 16 + 8));
+            j = j - 1;
+        }
+        st(b + j * 16 + 16, x); st(b + j * 16 + 24, y);
+        i = i + 1;
+    }
+    let r: i64 = top();
+    i = 0;
+    while i < k { push_word(ld(b + i * 16)); i = i + 1; }
+    i = 0;
+    while i < k { push_word(ld(b + i * 16 + 8)); i = i + 1; }
+    let v: i64 = make(RSET, r);
+    drop_to(b);
+    v
+}
+
+// f with the value at the path u, from its step j on, replaced.
+fn updated(f: i64, u: i64, j: i64, e: i64) -> i64 {
+    if j == ld(u + 8) { @unsafe { UPDATES = UPDATES + 1; } return eval(ld(u), bind_value(0, f, e)); }
+    if !is_fcn(f) { return fail_with("Attempted to apply EXCEPT to a value that is not a function:\n", f, "", E_SPEC); }
+    let x: i64 = if ld(u + 16 + j * 16) == 1 { str_of(ld(u + 24 + j * 16)) } else { plain(eval(ld(u + 24 + j * 16), e)) };
+    // TLC leaves a function as it is when the argument is outside its domain.
+    if kind_of(f) == CLOSURE {
+        let p: i64 = load(f);
+        if ld(p + L_PLAIN) != NONE { return changed(ld(p + L_PLAIN), x, u, j, e); }
+        let c: i64 = change(p, x);
+        if c == 0 && !member(x, domain(f)) { return f; }
+        let old: i64 = if c != 0 { ld(c + 8) } else { eval_in(p, na(ld(p)), bind_argument(ld(p), x, ld(p + 8)), ld(p + 56)) };
+        let v: i64 = updated(old, u, j + 1, e);
+        let q: i64 = take(L_WORDS * 8 + 24);
+        let mut i: i64 = 0;
+        while i < L_WORDS { st(q + i * 8, ld(p + i * 8)); i = i + 1; }
+        let changes: i64 = q + L_WORDS * 8;
+        st(q + L_CHANGES, changes);
+        st(changes, x); st(changes + 8, v); st(changes + 16, ld(p + L_CHANGES));
+        return held(CLOSURE, q);
+    }
+    changed(f, x, u, j, e)
+}
+
+// An EXCEPT that finds none of its places gives the value back as it was, and TLC still knows where that was made.
+static mut UPDATES: i64 = 0;        // how many places have been found
+static mut IDLE: i64 = 0;           // the EXCEPTs that found none the last time
+fn note_update(n: i64, idle: bool) {
+    @unsafe {
+        if IDLE == 0 { if !idle { return; } IDLE = arr(0); }
+        let mut i: i64 = 0;
+        while i < cnt(IDLE) && at(IDLE, i) != n { i = i + 1; }
+        if idle && i == cnt(IDLE) { mem.add(IDLE, n); }
+        if !idle && i < cnt(IDLE) { mem.put(IDLE, i, 0); }
+    }
+}
+fn is_idle(n: i64) -> bool { @unsafe { let mut i: i64 = 0; while IDLE != 0 && i < cnt(IDLE) { if at(IDLE, i) == n { return true; } i = i + 1; } false } }
+
+fn changed(f: i64, x: i64, u: i64, j: i64, e: i64) -> i64 {
+    if kind_of(f) == TUP && kind_of(x) != INT {
+        if size(f) == 0 && @unsafe { ALIKE } { let unsure: fn() -> i64 = @unsafe { UNSURE }; unsure(); }
+        @unsafe { APPLIED = 0; }
+        value.within(value.C_VALUE);
+        return not_a_number(x);
+    }
+    let i: i64 = position(f, x);
+    if i < 0 { return f; }
+    let v: i64 = updated(result(f, i), u, j + 1, e);
+    let n: i64 = size(f);
+    let p: i64 = if kind_of(f) == FCN { n / 2 + i } else { i };
+    let b: i64 = top();
+    let mut k: i64 = 0;
+    while k < n { push_word(if k == p { v } else { elem(f, k) }); k = k + 1; }
+    make(kind_of(f), b)
+}
+
+// TLC keeps what a LET defines only inside an expression and inside ENABLED. While it makes states, from Init or
+// from an action, it works a definition out again at each use. kept says which of the two this is.
+fn let_env(n: i64, e: i64, kept: bool) -> i64 {
+    let k: i64 = nn(n);
+    let mut env: i64 = e;
+    let mut i: i64 = 0;
+    while i < k { env = bind(item(nb(n), i), H_LETDEF, item(nb(n), i), 0, env); i = i + 1; }
+    // Every definition sees all of them, so RECURSIVE ones can call each other.
+    let mut b: i64 = env;
+    while b != e { st(b + 24, env); if !kept { st(b + 56, AGAIN); } b = ld(b + 32); }
+    env
+}
+
+fn primed(n: i64, e: i64) -> i64 {
+    @unsafe {
+        if PRIMED == 1 { return unsupported(n, "a prime inside a prime"); }
+        PRIMED = 1;
+        let v: i64 = eval(n, e);
+        PRIMED = 0;
+        READ = READ | 2;
+        v
+    }
+}
+
+fn variable(i: i64) -> i64 {
+    @unsafe {
+        let mut v: i64 = 0;
+        if PRIMED == 1 { v = ld(NXT + i * 8); READ = READ | 2; }
+        else { v = ld(CUR + i * 8); READ = READ | 1; }
+        if v == NONE {
+            failing();
+            say("In evaluation, the identifier "); say_name(resolve.place_name(i)); say(" is either undefined or not an operator.");
+            failed(E_SPEC);
+        }
+        v
+    }
+}
+
+pub fn eval(n: i64, e: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(n);
+        if PRIMED == 1 && ld(n + parse.OWN) != 0 { let v: i64 = own_place(n); if v >= 0 { return variable(v); } }
+        if k == R_LOCAL { return value_of(find(e, na(n)), n); }
+        if k == R_VAR { return variable(na(n)); }
+        if k == N_INT { return int(na(n)); }
+        if k == N_STR { return str_of(na(n)); }
+        if k == R_PRIM {
+            let old: i64 = value.WITHIN;
+            let v: i64 = operate(na(n), nb(n), e, n);
+            value.WITHIN = old;
+            return v;
+        }
+        if k == R_CALL && nn(n) == 0 { return definition(na(n), n); }
+        if k == R_LETREF && nn(n) == 0 { return value_of(find(e, na(n)), n); }
+        if k == R_CALL || k == R_LETREF || k == R_PARAM {
+            let b: i64 = open_call(n, e);
+            if b == 0 { return prim(nb(ld(find(e, na(n)) + 16)), nb(n), e, n); }
+            return enter(b, OPENED, n);
+        }
+        if k == N_CONJ {
+            let mut i: i64 = 0;
+            while i < nn(n) { if !truth(eval(item(nb(n), i), e), item(nb(n), i)) { return FALSE; } i = i + 1; }
+            return TRUE;
+        }
+        if k == N_DISJ {
+            let mut i: i64 = 0;
+            while i < nn(n) { if truth(eval(item(nb(n), i), e), item(nb(n), i)) { return TRUE; } i = i + 1; }
+            return FALSE;
+        }
+        if k == N_APPLY {
+            let kept: i64 = KEEP;
+            KEEP = 1;
+            let f: i64 = eval(na(n), e);
+            KEEP = kept;
+            let x: i64 = eval(nc(n), e);
+            if kind_of(f) == CLOSURE { return apply(f, x); }
+            if kind_of(f) == FCN || kind_of(f) == TUP { let y: i64 = value.direct(f, x); if y != NONE { return y; } }
+            // TLC finds this itself, so the value is not to blame.
+            if !is_fcn(f) { return apply(f, x); }
+            let old: i64 = value.WITHIN;
+            look_into(f, na(n), e);
+            let v: i64 = apply(f, x);
+            value.WITHIN = old;
+            return v;
+        }
+        if k == N_IF {
+            let c: i64 = eval(na(n), e);
+            if c != TRUE && c != FALSE {
+                failing();
+                say("A non-boolean expression was used as the condition of an IF.\n"); say_place(n);
+                failed(E_SPEC);
+            }
+            return eval(if c == TRUE { nb(n) } else { nc(n) }, e);
+        }
+        if k == N_EX { return quantified(n, e, TRUE); }
+        if k == N_ALL { return quantified(n, e, FALSE); }
+        if k == N_TUP || k == N_ENUM || k == N_PROD {
+            let b: i64 = top();
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                let v: i64 = eval(item(nb(n), i), e);
+                push_word(v);
+                i = i + 1;
+            }
+            if k == N_ENUM { return value.literal(b); }
+            return make(if k == N_TUP { TUP } else { PROD }, b);
+        }
+        if k == N_FCN { return function_of(n, e); }
+        if k == N_REC {
+            let b: i64 = top();
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                let v: i64 = eval(item(nb(n), 2 * i + 1), e);
+                push_word(str_of(item(nb(n), 2 * i)));
+                push_word(v);
+                i = i + 1;
+            }
+            return function(b);
+        }
+        if k == N_DOT {
+            let v: i64 = eval(na(n), e);
+            let f: i64 = if kind_of(v) == CLOSURE { plain(v) } else { v };
+            let i: i64 = if kind_of(f) == FCN { position(f, str_of(nc(n))) } else { -1 };
+            if i < 0 {
+                failing();
+                say("Attempted to select nonexistent field \""); say_name(nc(n)); say("\" from the record\n"); show_wide(f);
+                ch(10); say_place(n);
+                return failed(E_SPEC);
+            }
+            return result(f, i);
+        }
+        if k == N_EXCEPT {
+            let mut f: i64 = eval(na(n), e);
+            let mut i: i64 = 0;
+            let before: i64 = @unsafe { UPDATES };
+            while i < nn(n) { f = updated(f, item(nb(n), i), 0, e); i = i + 1; }
+            note_update(n, @unsafe { UPDATES } == before);
+            return f;
+        }
+        if k == N_AT { return value_of(find(e, 0), n); }
+        if k == N_LET { return eval(na(n), let_env(n, e, true)); }
+        if k == N_FSET || k == N_RSET {
+            if k == N_RSET { return record_set(n, e); }
+            let d: i64 = eval(na(n), e);
+            return make2(FSET, d, eval(nb(n), e));
+        }
+        if k == N_FILTER { return filter(n, e); }
+        if k == N_MAP {
+            let b: i64 = push_sets(n, e, "set of a set constructor");
+            let t: i64 = top();
+            loop_bounds(n, nn(n) - 1, b, e, 1, 0);
+            let v: i64 = value.literal(t);
+            drop_to(b);
+            return v;
+        }
+        if k == N_CHOOSE { return choose(n, e); }
+        if k == N_CASE {
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                if truth(eval(item(nb(n), 2 * i), e), item(nb(n), 2 * i)) { return eval(item(nb(n), 2 * i + 1), e); }
+                i = i + 1;
+            }
+            if nc(n) != 0 { return eval(nc(n), e); }
+            failing();
+            say("Attempted to evaluate a CASE with no conditions true.\n"); say_place(n);
+            return failed(E_SPEC);
+        }
+        if k == N_PRIME { return primed(na(n), e); }
+        if k == N_SQUARE || k == N_ANGLE {
+            let a: bool = truth(eval(na(n), e), na(n));
+            if a == (k == N_SQUARE) { return bool_of(a); }
+            return bool_of(same(primed(nb(n), e), eval(nb(n), e)) == (k == N_SQUARE));
+        }
+        if k == R_MODEL { return value.model(na(n)); }
+        unsupported(n, "a temporal formula")
+    }
+}
+
+// ---------- built-in operators ----------
+
+fn number(v: i64, which: &str, s: &str) -> i64 { number_or(v, which, s, E_VALUE) }
+
+fn number_or(v: i64, which: &str, s: &str, class: i64) -> i64 {
+    if kind_of(v) == INT { return load(v); }
+    failing();
+    say("The "); say(which); say(" argument of "); say(s); say(" should be an integer, but instead it is:\n"); show_wide(v);
+    failed(class)
+}
+
+fn fits(x: i64, a: i64, s: &str, b: i64) -> i64 {
+    if x >= -2147483648 && x <= 2147483647 { return int(x); }
+    failing();
+    say("Overflow when computing "); num(a); say(s); num(b);
+    failed(E_VALUE)
+}
+
+fn arithmetic(p: i64, x: i64, y: i64) -> i64 {
+    let s: &str = if p == resolve.P_ADD { "+" } else if p == resolve.P_SUB { "-" } else if p == resolve.P_MUL { "*" }
+        else if p == resolve.P_POW { "^" } else if p == resolve.P_LT { "<" } else if p == resolve.P_GT { ">" }
+        else if p == resolve.P_LE { "\\leq" } else if p == resolve.P_GE { "\\geq" } else if p == resolve.P_MOD { "%" }
+        else if p == resolve.P_DIV { "\\div" } else { ".." };
+    // Only the comparisons look at the kinds themselves; Java refuses the others before they start.
+    let class: i64 = if p >= resolve.P_LT && p <= resolve.P_GE { E_VALUE } else { E_SPEC };
+    let a: i64 = number_or(x, "first", s, class);
+    let b: i64 = number_or(y, "second", s, class);
+    if p == resolve.P_ADD { return fits(a + b, a, s, b); }
+    if p == resolve.P_SUB { return fits(a - b, a, s, b); }
+    if p == resolve.P_LT { return bool_of(a < b); }
+    if p == resolve.P_GT { return bool_of(a > b); }
+    if p == resolve.P_LE { return bool_of(a <= b); }
+    if p == resolve.P_GE { return bool_of(a >= b); }
+    if p == resolve.P_RANGE { return make2(RANGE, x, y); }
+    if p == resolve.P_MUL { return fits(a * b, a, s, b); }
+    if p == resolve.P_MOD {
+        if b <= 0 { return fail_with("The second argument of % should be a positive number, but instead it is:\n", y, "", E_VALUE); }
+        let r: i64 = a % b;
+        return int(if r < 0 { r + b } else { r });
+    }
+    if p == resolve.P_DIV {
+        if b == 0 { return fail("The second argument of \\div is 0.", E_VALUE); }
+        let q: i64 = a / b;
+        return fits(if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }, a, s, b);
+    }
+    if b < 0 { return fail_with("The second argument of ^ should be a natural number, but instead it is:\n", y, "", E_VALUE); }
+    if a == 0 && b == 0 { return fail("0^0 is undefined.", E_VALUE); }
+    if a == 0 || a == 1 { return int(if b == 0 { 1 } else { a }); }
+    if a == -1 { return int(if b % 2 == 0 { 1 } else { -1 }); }
+    let mut r: i64 = 1;
+    let mut i: i64 = 0;
+    while i < b { r = r * a; fits(r, a, s, b); i = i + 1; }
+    int(r)
+}
+
+fn sequence(v: i64, form: &str) -> i64 {
+    let s: i64 = if is_fcn(v) { whole(v) } else { v };
+    if kind_of(s) == TUP { return s; }
+    failing();
+    say("Evaluating an expression of the form "); say(form); say(" when s is not a sequence:\n"); show_wide(s);
+    failed(E_VALUE)
+}
+
+fn domain_of(f: i64) -> i64 {
+    let k: i64 = kind_of(f);
+    if k == CLOSURE { return domain(f); }
+    if k != TUP && k != FCN { return fail_with("Attempted to apply the operator DOMAIN to a non-function\n", f, "", E_SPEC); }
+    value.arguments(f)
+}
+
+// Text of a string value or of any value, as a new name.
+fn text_name(m: i64) -> i64 {
+    let n: i64 = mem.out_len() - m;
+    value.use_up(n / 8);
+    let p: i64 = grab(n / 8 + 1);
+    let mut i: i64 = 0;
+    while i < n { mem.stb(p + i, mem.out_byte(m + i)); i = i + 1; }
+    mem.out_cut(m);
+    mem.release();
+    let s: i64 = lex.name_of(p, n);
+    // The first time decides the order of strings, so such a value is not kept as if nothing happened.
+    if lex.rank(s) == 0 { @unsafe { READ = READ | 2; } }
+    lex.meet(s);
+    str_of(s)
+}
+
+fn concat(a: i64, b: i64) -> i64 {
+    if kind_of(a) == STR {
+        if kind_of(b) != STR { return fail_with("Evaluating an expression of the form t \\o s when s is not a string:\n", b, "", E_VALUE); }
+        let m: i64 = mem.hold();
+        say_name(load(a)); say_name(load(b));
+        return text_name(m);
+    }
+    let x: i64 = sequence(a, "t \\o s");
+    let y: i64 = sequence(b, "t \\o s");
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < size(x) { push_word(elem(x, i)); i = i + 1; }
+    i = 0;
+    while i < size(y) { push_word(elem(y, i)); i = i + 1; }
+    make(TUP, t)
+}
+
+// Of a string or a sequence.
+fn count_of(s: i64) -> i64 { if kind_of(s) == STR { lex.name_len(load(s)) } else { size(s) } }
+
+fn part(s: i64, from: i64, to: i64) -> i64 {
+    if kind_of(s) == STR {
+        let m: i64 = mem.hold();
+        let mut i: i64 = from;
+        while i < to { ch(mem.ldb(lex.name_text(load(s)) + i)); i = i + 1; }
+        return text_name(m);
+    }
+    let b: i64 = top();
+    let mut i: i64 = from;
+    while i < to { push_word(elem(s, i)); i = i + 1; }
+    make(TUP, b)
+}
+
+fn subseq(v: i64, x: i64, y: i64) -> i64 {
+    let s: i64 = if kind_of(v) == STR { v } else { sequence(v, "SubSeq(s, m, n)") };
+    let a: i64 = number(x, "second", "SubSeq");
+    let b: i64 = number(y, "third", "SubSeq");
+    if a > b { return part(s, 0, 0); }
+    if a < 1 || a > count_of(s) || b > count_of(s) {
+        let first: bool = a < 1 || a > count_of(s);
+        failing();
+        say("The "); say(if first { "second" } else { "third" });
+        say(" argument of SubSeq must be in the domain of its first argument:\n"); show_wide(s);
+        say("\n, but instead it is\n"); show_wide(if first { x } else { y });
+        return failed(E_VALUE);
+    }
+    part(s, a - 1, b)
+}
+
+fn permutations(v: i64) -> i64 {
+    let s: i64 = elements(v, "set of Permutations");
+    let n: i64 = size(s);
+    if n > 9 { return fail_with("Attempted to list all permutations of a set that is too large:\n", s, "", E_VALUE); }
+    let b: i64 = top();
+    let all: i64 = elements(make2(FSET, s, s), "set of Permutations");
+    let mut i: i64 = 0;
+    while i < size(all) {
+        let f: i64 = elem(all, i);
+        let mut ok: bool = true;
+        let mut j: i64 = 0;
+        while j < n && ok {
+            let mut k: i64 = 0;
+            while k < j { if result(f, j) == result(f, k) { ok = false; } k = k + 1; }
+            j = j + 1;
+        }
+        if ok { push_word(f); }
+        i = i + 1;
+    }
+    make(SET, b)
+}
+
+fn merge(a: i64, b: i64) -> i64 {
+    let f: i64 = if is_fcn(a) { whole(a) } else { fail_with("The first argument of @@ is not a function:\n", a, "", E_VALUE) };
+    let g: i64 = if is_fcn(b) { whole(b) } else { fail_with("The second argument of @@ is not a function:\n", b, "", E_VALUE) };
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < length(f) { push_word(argument(f, i)); push_word(result(f, i)); i = i + 1; }
+    i = 0;
+    while i < length(g) { push_word(argument(g, i)); push_word(result(g, i)); i = i + 1; }
+    function(t)
+}
+
+// TLC takes an operator whose body is just a number or a string for that value, and then refuses it.
+fn check_operator(o: i64, e: i64, which: &str, what: &str) {
+    let node: i64 = if kind(o) == R_OPER && na(o) == R_PARAM { ld(find(e, nb(o)) + 16) } else { o };
+    let b: i64 = if kind(node) == N_LAMBDA { na(node) } else if na(node) == R_PRIM { 0 } else { ld(nb(node) + F_BODY) };
+    if b == 0 || !((kind(b) == N_INT && nc(b) == 0) || kind(b) == N_STR) { return; }
+    failing();
+    say("The "); say(which); say(" argument of "); say(what); say(" should be an operator, but instead it is:\n"); show_wide(eval(b, 0));
+    failed(E_VALUE);
+}
+
+// What such an operator gives for a member. TLC's Java code refuses anything else than a boolean, as an argument that is wrong.
+fn decides(v: i64, what: &str, should: &str) -> bool {
+    if v == value.TRUE || v == value.FALSE { return v == value.TRUE; }
+    failing();
+    say("The second argument of "); say(what); say(" should be a "); say(should); say(", but instead it is:\n"); show_wide(v);
+    failed(E_VALUE);
+    false
+}
+fn sort_seq(v: i64, o: i64, e: i64) -> i64 {
+    let s: i64 = sequence(v, "SortSeq(s, Op)");
+    check_operator(o, e, "second", "SortSeq");
+    let n: i64 = size(s);
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < n { push_word(elem(s, i)); i = i + 1; }
+    i = 1;
+    while i < n {
+        let x: i64 = ld(b + i * 8);
+        let mut j: i64 = i - 1;
+        while j >= 0 && decides(call_values(o, e, 2, x, ld(b + j * 8)), "SortSeq", "boolean function") { st(b + j * 8 + 8, ld(b + j * 8)); j = j - 1; }
+        st(b + j * 8 + 8, x);
+        i = i + 1;
+    }
+    make(TUP, b)
+}
+
+fn select_seq(v: i64, o: i64, e: i64) -> i64 {
+    let s: i64 = sequence(v, "SelectSeq(s, Test)");
+    if size(s) > 0 { check_operator(o, e, "second", "SelectSeq"); }
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < size(s) {
+        if decides(call_values(o, e, 1, elem(s, i), 0), "SelectSeq", "boolean-valued operator") { push_word(elem(s, i)); }
+        i = i + 1;
+    }
+    make(TUP, b)
+}
+
+// [x \in S |-> e] for a function that cannot be listed, as TLC writes it.
+fn show_rule() -> i64 {
+    let p: i64 = @unsafe { load(value.RULE) };
+    let n: i64 = ld(p);
+    ch(91);
+    let mut i: i64 = 0;
+    while i < nn(n) {
+        let b: i64 = item(nb(n), i);
+        if i > 0 { say(", "); }
+        if ld(b) == 1 { say("<<"); }
+        let mut j: i64 = 0;
+        while j < ld(b + 16) { if j > 0 { say(", "); } say_name(ld(b + 24 + j * 8)); j = j + 1; }
+        if ld(b) == 1 { say(">>"); }
+        say(" \\in "); show(if nn(n) == 1 { ld(p + 16) } else { elem(ld(p + 16), i) });
+        i = i + 1;
+    }
+    say(" |-> <expression "); say_place(na(n)); say(">]");
+    0
+}
+
+// Writes a value as Print does, or on one line as ToString does.
+fn write(v: i64, wide: bool) {
+    value.check_printable(v);
+    @unsafe { value.WRITING = 1; }
+    if wide { value.show_wide(v); } else { show(v); }
+    @unsafe { value.WRITING = 0; }
+}
+
+// What prints is worked out again for every state, but once in a state when a LET names it.
+fn print(v: i64) { @unsafe { READ = READ | 1; } write(v, true); }
+
+// ---------- the module Bags, by the rules of TLC's own version ----------
+
+// A bag in full: a function whose values are the numbers of copies.
+fn bag(v: i64, what: &str) -> i64 {
+    if is_fcn(v) { return whole(v); }
+    failing();
+    say("Attempted to apply "); say(what); say(" to a value that is not a function with a finite domain:\n"); show_wide(v);
+    failed(E_VALUE)
+}
+
+fn is_bag(v: i64) -> bool {
+    if !is_fcn(v) { return false; }
+    let f: i64 = whole(v);
+    let mut i: i64 = 0;
+    while i < length(f) {
+        if kind_of(result(f, i)) != INT || load(result(f, i)) <= 0 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn count_in(f: i64, i: i64, what: &str, class: i64) -> i64 {
+    if kind_of(result(f, i)) == INT { return load(result(f, i)); }
+    failing();
+    say("Attempted to apply "); say(what); say(" to a value that is not a bag:\n"); show_wide(f);
+    failed(class)
+}
+
+// The place of an element among the arguments of a bag, or -1.
+fn place_in(f: i64, x: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < length(f) {
+        if same(x, argument(f, i)) { return i; }
+        i = i + 1;
+    }
+    -1
+}
+
+// Adds copies of x to the pairs [element, copies] between from and the top of the stack.
+fn add_copies(from: i64, x: i64, c: i64) {
+    let mut p: i64 = from;
+    while p < top() {
+        if same(x, ld(p)) {
+            if kind_of(ld(p + 8)) != INT || kind_of(c) != INT { fail_with("The number of copies in a bag should be an integer, but instead it is:\n", if kind_of(c) != INT { c } else { ld(p + 8) }, "", E_SPEC); }
+            let a: i64 = load(ld(p + 8));
+            let b: i64 = load(c);
+            st(p + 8, fits(a + b, a, "+", b));
+            return;
+        }
+        p = p + 16;
+    }
+    push_word(plain(x));
+    push_word(c);
+}
+
+fn add_bag(from: i64, f: i64) {
+    let mut i: i64 = 0;
+    while i < length(f) { add_copies(from, argument(f, i), result(f, i)); i = i + 1; }
+}
+
+fn bag_operator(p: i64, args: i64, e: i64) -> i64 {
+    if p == resolve.P_EMPTYBAG { return EMPTY_FCN; }
+    if p == resolve.P_BAGOFALL {
+        let o: i64 = item(args, 0);
+        check_operator(o, e, "first", "BagOfAll");
+        let f: i64 = bag(eval(item(args, 1), e), "BagOfAll");
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < length(f) { add_copies(t, call_values(o, e, 1, argument(f, i), 0), result(f, i)); i = i + 1; }
+        return function(t);
+    }
+    let a: i64 = eval(item(args, 0), e);
+    if p == resolve.P_ISABAG { return bool_of(is_bag(a)); }
+    if p == resolve.P_BAGTOSET { return value.arguments(bag(a, "BagToSet")); }
+    if p == resolve.P_SETTOBAG {
+        let s: i64 = elements(a, "set of SetToBag");
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < size(s) { push_word(plain(elem(s, i))); push_word(int(1)); i = i + 1; }
+        return function(t);
+    }
+    if p == resolve.P_BAGCARD {
+        let f: i64 = bag(a, "BagCardinality");
+        if !is_bag(f) { return fail_with("Attempted to apply BagCardinality to a value that is not a bag:\n", f, "", E_VALUE); }
+        let mut c: i64 = 0;
+        let mut i: i64 = 0;
+        while i < length(f) { c = load(fits(c + load(result(f, i)), c, "+", load(result(f, i)))); i = i + 1; }
+        return int(c);
+    }
+    if p == resolve.P_BAGUNION {
+        let s: i64 = elements(a, "set of BagUnion");
+        if size(s) == 0 { return EMPTY_FCN; }
+        if size(s) == 1 { return elem(s, 0); }
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < size(s) { add_bag(t, bag(elem(s, i), "BagUnion")); i = i + 1; }
+        return function(t);
+    }
+    let b: i64 = eval(item(args, 1), e);
+    if p == resolve.P_BAGIN || p == resolve.P_COPIESIN {
+        let f: i64 = bag(b, if p == resolve.P_BAGIN { "BagIn" } else { "CopiesIn" });
+        let i: i64 = place_in(f, a);
+        let c: i64 = if i < 0 { 0 } else { count_in(f, i, "BagIn or CopiesIn", E_VALUE) };
+        return if p == resolve.P_BAGIN { bool_of(c > 0) } else { int(c) };
+    }
+    if p == resolve.P_BAGCUP {
+        if !is_bag(a) || !is_bag(b) { return fail_with("An argument of (+) should be a bag, but instead it is:\n", if is_bag(a) { b } else { a }, "", E_VALUE); }
+        let t: i64 = top();
+        add_bag(t, whole(a));
+        add_bag(t, whole(b));
+        return function(t);
+    }
+    // B1 (-) B2, or whether it is empty.
+    let what: &str = if p == resolve.P_BAGDIFF { "(-)" } else { "\\sqsubseteq" };
+    let f: i64 = bag(a, what);
+    let g: i64 = bag(b, what);
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < length(f) {
+        let mut c: i64 = count_in(f, i, what, E_SPEC);
+        let j: i64 = place_in(g, argument(f, i));
+        if j >= 0 { c = c - count_in(g, j, what, E_SPEC); }
+        if c > 0 {
+            if p == resolve.P_SQSUBSETEQ { drop_to(t); return FALSE; }
+            push_word(argument(f, i));
+            push_word(int(c));
+        }
+        i = i + 1;
+    }
+    if p == resolve.P_SQSUBSETEQ { TRUE } else { function(t) }
+}
+
+// The operands of the built-in operators are worked out as usual. Then the operator itself looks into them.
+fn prim(p: i64, args: i64, e: i64, n: i64) -> i64 {
+    let old: i64 = @unsafe { value.WITHIN };
+    let v: i64 = operate(p, args, e, n);
+    @unsafe { value.WITHIN = old; }
+    v
+}
+
+// TLC compares and searches composite values with code that knows where they were made.
+fn look_into(v: i64, n: i64, e: i64) {
+    let k: i64 = kind_of(v);
+    let whole: bool = kind(n) == R_PRIM && na(n) == resolve.P_DOMAIN;
+    if !whole && (k < SET || k == value.ALL || k == RANGE) { return; }
+    if (k == FILTER || k == CLOSURE) && !value.listable(v) {
+        // It fails where its own set cannot be listed.
+        let p: i64 = load(v);
+        let s: i64 = domain(v);
+        if is_set(s) && (k == CLOSURE || kind_of(s) != value.ALL) { look_into(s, ld(item(nb(ld(p)), 0) + 8), ld(p + 8)); }
+        return;
+    }
+    @unsafe { if value.WITHIN == value.C_NONE { APPLIED = n; APPLIED_IN = e; OTHER = 0; } }
+    // An error in the condition of a filter is not one of the value.
+    value.within(if k == FILTER { value.C_BASE } else { value.C_VALUE });
+}
+
+// The elements of the set that the expression s gives, for the names it binds.
+fn bound_set(s: i64, e: i64, what: &str) -> i64 {
+    let v: i64 = eval(s, e);
+    if kind_of(v) == SET { return v; }
+    let old: i64 = @unsafe { value.WITHIN };
+    if is_set(v) && kind_of(v) != value.ALL { look_into(v, s, e); }
+    let r: i64 = elements(v, what);
+    @unsafe { value.WITHIN = old; }
+    r
+}
+
+fn operate(p: i64, args: i64, e: i64, n: i64) -> i64 {
+    if p >= resolve.P_EQ && p <= resolve.P_SUBSETEQ {
+        let x: i64 = item(args, 0);
+        let y: i64 = item(args, 1);
+        let a: i64 = eval(x, e);
+        let b: i64 = eval(y, e);
+        if p <= resolve.P_NE {
+            if a == b && !value.lazy(a) { return bool_of(p == resolve.P_EQ); }
+            look_into(a, x, e);
+            return bool_of(same(a, b) == (p == resolve.P_EQ));
+        }
+        if p <= resolve.P_NOTIN { look_into(b, y, e); return bool_of(member(a, b) == (p == resolve.P_IN)); }
+        look_into(a, x, e);
+        if p == resolve.P_SUBSETEQ {
+            if value.WITHIN == value.C_NONE { APPLIED = 0; APPLIED_IN = e; value.within(value.C_VALUE); }
+            OTHER = y;
+            return bool_of(value.subset(a, b));
+        }
+        return value.combine(if p == resolve.P_CUP { CUP } else if p == resolve.P_CAP { CAP } else { DIFF }, a, b);
+    }
+    if p >= resolve.P_ISABAG && p <= resolve.P_EMPTYBAG { return bag_operator(p, args, e); }
+    if p == resolve.P_TRUE { return TRUE; }
+    if p == resolve.P_FALSE { return FALSE; }
+    if p == resolve.P_NAT { return NAT; }
+    if p == resolve.P_INT { return INTS; }
+    if p == resolve.P_BOOLEAN { return @unsafe { BOOLEANS }; }
+    if p == resolve.P_STRING { return STRINGS; }
+    if p == resolve.P_ENABLED { return bool_of(enabled(item(args, 0), e)); }
+    if p == resolve.P_CRASH { value.within(value.C_LITERAL); @unsafe { CRASHED = 1; } return fail("TLC threw an unexpected exception: the configuration file replaces an operator in a way that it cannot follow.\n", E_SPEC); }
+    if p == resolve.P_UNSUPPORTED || p == resolve.P_GET || p == resolve.P_SET || p == resolve.P_RANDOM || p == resolve.P_ANY
+        || p == resolve.P_TIME || p == resolve.P_CDOT || p == resolve.P_LEADSTO || p == resolve.P_WHILE {
+        failing();
+        say("unsupported: the operator "); say_name(nc(n)); ch(10); say_place(n);
+        return failed(E_UNSUPPORTED);
+    }
+    let x: i64 = item(args, 0);
+    if p == resolve.P_UNION {
+        let old: i64 = @unsafe { IN_UNION };
+        let wanted: bool = @unsafe { value.RULES_WANTED };
+        @unsafe { IN_UNION = 1; value.RULES_WANTED = true; value.LAST_SET = 0; }
+        let s: i64 = eval(x, e);
+        @unsafe { IN_UNION = old; value.RULES_WANTED = wanted; }
+        return value.union_of(s);
+    }
+    if p == resolve.P_UNCHANGED { return bool_of(same(primed(x, e), eval(x, e))); }
+    let a: i64 = eval(x, e);
+    if p == resolve.P_NOT { return bool_of(!truth(a, x)); }
+    if p >= resolve.P_NEG && p != resolve.P_APPEND && p != resolve.P_SUBSEQ && p != resolve.P_CAT && p < resolve.P_MAPSTO { value.within(value.C_JAVA); }
+    if p == resolve.P_SUBSET || p == resolve.P_SEQ {
+        return make1(if p == resolve.P_SUBSET { POWER } else { SEQS }, a);
+    }
+    if p == resolve.P_DOMAIN { return domain_of(a); }
+    if p == resolve.P_NEG { let v: i64 = number_or(a, "first", "-.", E_SPEC); return fits(0 - v, 0, "-", v); }
+    if p == resolve.P_LEN {
+        if kind_of(a) == STR { return int(count_of(a)); }
+        return int(size(sequence(a, "Len(s)")));
+    }
+    if p == resolve.P_HEAD || p == resolve.P_TAIL {
+        let s: i64 = if p == resolve.P_TAIL && kind_of(a) == STR { a } else { sequence(a, if p == resolve.P_HEAD { "Head(s)" } else { "Tail(s)" }) };
+        if count_of(s) == 0 {
+            return fail(if p == resolve.P_HEAD { "Attempted to apply Head to the empty sequence." } else { "Attempted to apply Tail to the empty sequence." }, E_VALUE);
+        }
+        return if p == resolve.P_HEAD { elem(s, 0) } else { part(s, 1, count_of(s)) };
+    }
+    if p == resolve.P_FINITE { return bool_of(value.finite(a)); }
+    if p == resolve.P_CARD {
+        if !value.enumerable(a) { return fail_with("Attempted to compute cardinality of the value\n", a, "", E_VALUE); }
+        return int(value.card(a));
+    }
+    if p == resolve.P_PRINTT { @unsafe { PRINTED = 1; PRINTS = PRINTS + 1; } print(a); ch(10); return TRUE; }
+    if p == resolve.P_PERMS { return permutations(a); }
+    if p == resolve.P_TOSTRING { let m: i64 = mem.hold(); write(a, false); return text_name(m); }
+    if p == resolve.P_IN_TURN { return turns_of(a); }
+    if p == resolve.P_TLCEVAL { return if value.enumerable(a) { plain(elements(a, "set of TLCEval")) } else if is_fcn(a) { plain(whole(a)) } else { a }; }
+    if p == resolve.P_SELECTSEQ { return select_seq(a, item(args, 1), e); }
+    if p == resolve.P_SORTSEQ { return sort_seq(a, item(args, 1), e); }
+    let y: i64 = item(args, 1);
+    if p == resolve.P_IMPLIES { return if truth(a, x) { bool_of(truth(eval(y, e), y)) } else { TRUE }; }
+    let b: i64 = eval(y, e);
+    if p >= resolve.P_ADD && p <= resolve.P_RANGE { return arithmetic(p, a, b); }
+    let c: i64 = if p == resolve.P_SUBSEQ { eval(item(args, 2), e) } else { 0 };
+    if p >= resolve.P_ADD { value.within(value.C_JAVA); }
+    else { look_into(a, x, e); }
+    if p == resolve.P_EQUIV { return bool_of(truth(a, x) == truth(b, y)); }
+    if p == resolve.P_CAT { return concat(a, b); }
+    if p == resolve.P_APPEND {
+        let s: i64 = sequence(a, "Append(s, v)");
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < size(s) { push_word(elem(s, i)); i = i + 1; }
+        push_word(b);
+        return make(TUP, t);
+    }
+    if p == resolve.P_SUBSEQ { return subseq(a, b, c); }
+    if p == resolve.P_MAPSTO { let t: i64 = top(); push_word(plain(a)); push_word(b); return function(t); }
+    if p == resolve.P_MERGE { return merge(a, b); }
+    if p == resolve.P_PRINT { value.check_printable(b); @unsafe { PRINTED = 1; PRINTS = PRINTS + 1; } print(a); say("  "); print(b); ch(10); return b; }
+    if p == resolve.P_ASSERT {
+        if a == TRUE { return TRUE; }
+        failing();
+        say("The first argument of Assert evaluated to FALSE; the second argument was:\n"); show_wide(b);
+        return failed(E_ASSERT);
+    }
+    unsupported(n, "a built-in operator")
+}
+
+// ---------- actions ----------
+
+// A continuation: [what, expression, environment, next]. what: 0 step it, 1 its value must
+// change, 2 its value must stay.
+fn after(what: i64, n: i64, e: i64, k: i64) -> i64 {
+    let p: i64 = take(40);
+    st(p, what); st(p + 8, n); st(p + 16, e); st(p + 24, k); st(p + 32, if @unsafe { OUTSIDE } { 1 } else { 0 });
+    p
+}
+
+pub static mut FILLING: i64 = 0;        // the numbers of an initial state, by how many of its variables have a value
+static mut FILLED: i64 = 0;         // how many variables of the row being filled have a value
+fn complete() -> bool { @unsafe { FILLED == cnt(resolve.VARS) } }
+
+fn passes(what: i64, n: i64, e: i64) -> bool {
+    if what == 0 { return holds(n, e); }
+    same(primed(n, e), eval(n, e)) == (what == 2)
+}
+
+fn go_on(k: i64) {
+    @unsafe {
+        if k == 0 {
+            if SEARCHING == 1 { STOP = 1; return; }
+            let f: fn() -> i64 = EMIT;
+            f();
+            return;
+        }
+        if SEARCHING == 0 && complete() {
+            // Once a state has every variable, TLC checks the rest as one condition, so a disjunction
+            // there does not give the state twice, and stops at its first true side.
+            let mut c: i64 = k;
+            while c != 0 {
+                if !passes(ld(c), ld(c + 8), ld(c + 16)) { return; }
+                c = ld(c + 24);
+            }
+            go_on(0);
+            return;
+        }
+        let what: i64 = ld(k);
+        let n: i64 = ld(k + 8);
+        let e: i64 = ld(k + 16);
+        let outside: bool = OUTSIDE;
+        OUTSIDE = ld(k + 32) == 1;
+        if what == 0 { step(n, e, ld(k + 24)); }
+        else if what == 2 { unchanged(n, e, ld(k + 24)); }
+        else if !same(primed(n, e), eval(n, e)) { go_on(ld(k + 24)); }
+        OUTSIDE = outside;
+    }
+}
+
+// For a caller that leaves an evaluation half-way: how deep the calls are, which abandon does not reset.
+pub fn depth() -> i64 { @unsafe { DEPTH } }
+pub fn depth_back(n: i64) { @unsafe { DEPTH = n; } }
+// Whether what was evaluated since abandon() read no state, printed nothing and met no new string.
+pub fn closed() -> bool { @unsafe { READ == 0 } }
+
+pub fn stopped() -> bool { @unsafe { STOP == 1 } }
+pub fn stop() { @unsafe { STOP = 1; } }
+// Stops the run after the action that is being worked out.
+pub fn stop_after_part() { @unsafe { LAST_PART = 1; } }
+
+// Runs every way to make n true. Each one ends in EMIT.
+pub fn run(n: i64, e: i64) {
+    @unsafe {
+        STOP = 0;
+        SEARCHING = 0;
+        PRIMED = 0;
+        FILLED = 0;
+        step(n, e, 0);
+    }
+}
+// The same for a list of expressions that must all hold.
+pub fn run_all(list: i64) {
+    let mut k: i64 = 0;
+    let mut i: i64 = cnt(list) - 1;
+    while i > 0 { k = after(0, at(list, i), 0, k); i = i - 1; }
+    @unsafe { STOP = 0; SEARCHING = 0; PRIMED = 0; FILLED = 0; }
+    step(at(list, 0), 0, k);
+}
+
+fn enabled(n: i64, e: i64) -> bool {
+    @unsafe {
+        let old_next: i64 = NXT; let old_searching: i64 = SEARCHING; let old_stop: i64 = STOP;
+        let old_initial: i64 = INITIAL; let old_read: i64 = READ; let m: i64 = FREE; let old_keep: i64 = KEEP;
+        // The step starts from the state that is looked at: the primed one, or an initial state so far.
+        let old_cur: i64 = CUR; let old_primed: i64 = PRIMED;
+        let old_state: i64 = STATE; let old_filled: i64 = FILLED;
+        let old_mark: i64 = MARK; let old_mark_at: i64 = MARK_AT; let old_outside: bool = OUTSIDE;
+        let vars: i64 = resolve.places();
+        MARK = ld(n + parse.MARK); MARK_AT = m; OUTSIDE = false;
+        if PRIMED == 1 || INITIAL == 1 {
+            // That row is still being filled in, so a copy stands for the state as it is now.
+            let from: i64 = if PRIMED == 1 { NXT } else { CUR };
+            CUR = take(vars * 8);
+            let mut j: i64 = 0;
+            while j < cnt(resolve.VARS) { st(CUR + j * 8, ld(from + j * 8)); j = j + 1; }
+            new_state();
+        }
+        PRIMED = 0;
+        INITIAL = 0;
+        NXT = take(vars * 8);
+        let mut i: i64 = 0;
+        while i < vars { st(NXT + i * 8, NONE); i = i + 1; }
+        SEARCHING = 1; STOP = 0; KEEP = 0; FILLED = 0;
+        step(n, e, 0);
+        let r: bool = STOP == 1;
+        MARK = old_mark; MARK_AT = old_mark_at; OUTSIDE = old_outside;
+        NXT = old_next; SEARCHING = old_searching; STOP = old_stop; INITIAL = old_initial; KEEP = old_keep;
+        CUR = old_cur; PRIMED = old_primed; STATE = old_state; FILLED = old_filled;
+        READ = old_read | (if old_initial == 1 || old_primed == 1 { 2 } else { 1 });
+        area_back(m);
+        r
+    }
+}
+
+// The variable an expression names, or -1. With prime 1 the expression must name a primed variable,
+// directly or through definitions, LET and arguments.
+fn variable_of(n: i64, e: i64, prime: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(n);
+        if k == N_PRIME && prime == 1 { return variable_of(na(n), e, 0); }
+        if prime == 0 { let v: i64 = own_place(n); if v >= 0 { ITS_OWN = true; return v; } }
+        if k == R_VAR { return if prime == 1 { -1 } else { na(n) }; }
+        if k == N_LET { return variable_of(na(n), let_env(n, e, true), prime); }
+        if k == R_LOCAL || k == R_LETREF && nn(n) == 0 {
+            let b: i64 = find(e, na(n));
+            let outside: bool = step_out(b);
+            let v: i64 = if ld(b + 8) == H_LATER { variable_of(ld(b + 16), ld(b + 24), prime) }
+                else if ld(b + 8) == H_LETDEF { named_by(ld(b + 16), ld(b + 24), prime, n) } else { -1 };
+            OUTSIDE = outside;
+            return v;
+        }
+        // A definition counts when it has no parameters but those of the instances around it, unless
+        // the expression itself gives them, as in A(x)!B.
+        if (k == R_CALL || k == R_LETREF) && nc(n) != 1 && ld(na(n) + F_COUNT) == ld(na(n) + F_OUTER) && (ld(na(n) + F_CACHED) != 1 || marked() && resolve.def_uses_own(na(n))) {
+            if nn(n) == 0 && k == R_CALL { return named_by(na(n), 0, prime, n); }
+            open_call(n, e);
+            return named_by(na(n), OPENED, prime, n);
+        }
+        -1
+    }
+}
+
+fn named_by(d: i64, e: i64, prime: i64, n: i64) -> i64 {
+    @unsafe {
+        DEPTH = DEPTH + 1;
+        if DEPTH > 20000 { too_deep(n); }
+        let v: i64 = variable_of(body(d, n), e, prime);
+        DEPTH = DEPTH - 1;
+        v
+    }
+}
+
+// The variable that "n = e", "n \in S" or "n \subseteq S" gives a value to, or -1.
+fn target(n: i64, e: i64) -> i64 { variable_of(n, e, @unsafe { 1 - INITIAL }) }
+static mut ITS_OWN: bool = false;       // variable_of found a variable of an instance, whose value now is that of what was put in
+
+fn row() -> i64 { @unsafe { if INITIAL == 1 { CUR } else { NXT } } }
+
+fn assign(v: i64, x: i64, k: i64) {
+    let p: i64 = row() + v * 8;
+    st(p, x);
+    @unsafe {
+        FILLED = FILLED + 1;
+        // An initial state is another state with each value it gets, until that is taken away again.
+        let state: i64 = STATE;
+        if INITIAL == 1 { new_state(); st(FILLING + FILLED * 8, STATE); }
+        go_on(k);
+        STATE = state;
+        FILLED = FILLED - 1;
+    }
+    st(p, NONE);
+}
+
+fn unchanged(n: i64, e: i64, k: i64) {
+    @unsafe {
+        let q: i64 = kind(n);
+        if q == N_TUP {
+            let mut c: i64 = k;
+            let mut i: i64 = nn(n) - 1;
+            while i >= 0 { c = after(2, item(nb(n), i), e, c); i = i - 1; }
+            go_on(c);
+            return;
+        }
+        ITS_OWN = false;
+        let v: i64 = variable_of(n, e, 0);
+        if v >= 0 {
+            let mut old: i64 = if ITS_OWN { eval(n, e) } else { ld(CUR + v * 8) };
+            if old == NONE { old = variable(v); }
+            if ld(NXT + v * 8) == NONE { assign(v, old, k); }
+            else if same(ld(NXT + v * 8), old) { go_on(k); }
+            return;
+        }
+        if q == R_CALL && nn(n) == 0 && nc(n) == 0 { unchanged(body(na(n), n), 0, k); return; }
+        if (q == R_CALL || q == R_LETREF) && nn(n) > 0 && nc(n) == 0 && ld(na(n) + F_COUNT) == ld(na(n) + F_OUTER) {
+            // Its only parameters are those of the instance around it.
+            let b: i64 = open_call(n, e);
+            unchanged(b, OPENED, k);
+            return;
+        }
+        if q == R_LOCAL || q == R_LETREF && nn(n) == 0 && nc(n) == 0 {
+            let b: i64 = find(e, na(n));
+            if ld(b + 8) == H_LATER || ld(b + 8) == H_LETDEF {
+                let outside: bool = step_out(b);
+                unchanged(if ld(b + 8) == H_LATER { ld(b + 16) } else { body(ld(b + 16), n) }, ld(b + 24), k);
+                OUTSIDE = outside;
+                return;
+            }
+        }
+        if same(primed(n, e), eval(n, e)) { go_on(k); }
+    }
+}
+
+fn step_bounds(n: i64, i: i64, sets: i64, e: i64, k: i64) {
+    @unsafe {
+        if i < 0 { step(na(n), e, k); return; }
+        let s: i64 = ld(sets + i * 8);
+        let c: i64 = size(s);
+        let b: i64 = item(nb(n), i);
+        let mut j: i64 = 0;
+        while j < c && STOP == 0 {
+            let m: i64 = FREE;
+            step_bounds(n, i - 1, sets, bind_bound(b, elem(s, j), e), k);
+            area_back(m);
+            j = j + 1;
+        }
+    }
+}
+
+// \A in an action is a conjunction: links one continuation per combination of the bounds.
+fn all_of(n: i64, i: i64, sets: i64, e: i64, last: i64) -> i64 {
+    if i < 0 {
+        let p: i64 = after(0, na(n), e, 0);
+        st(last, p);
+        return p + 24;
+    }
+    let s: i64 = ld(sets + i * 8);
+    let c: i64 = size(s);
+    let mut l: i64 = last;
+    let mut j: i64 = 0;
+    while j < c { l = all_of(n, i - 1, sets, bind_bound(item(nb(n), i), elem(s, j), e), l); j = j + 1; }
+    l
+}
+
+pub fn step(n: i64, e: i64, k: i64) {
+    @unsafe {
+        let q: i64 = kind(n);
+        if q == N_CONJ {
+            let mut c: i64 = k;
+            let mut i: i64 = nn(n) - 1;
+            while i > 0 { c = after(0, item(nb(n), i), e, c); i = i - 1; }
+            step(item(nb(n), 0), e, c);
+            return;
+        }
+        if q == N_DISJ {
+            let mut i: i64 = 0;
+            while i < nn(n) && STOP == 0 {
+                let m: i64 = FREE;
+                step(item(nb(n), i), e, k);
+                area_back(m);
+                i = i + 1;
+            }
+            return;
+        }
+        if q == N_EX {
+            let b: i64 = push_sets(n, e, "quantifier bound");
+            step_bounds(n, nn(n) - 1, b, e, k);
+            drop_to(b);
+            return;
+        }
+        if q == N_ALL {
+            let b: i64 = push_sets(n, e, "quantifier bound");
+            let first: i64 = take(8);
+            st(first, 0);
+            let last: i64 = all_of(n, nn(n) - 1, b, e, first);
+            drop_to(b);
+            st(last, k);
+            go_on(ld(first));
+            return;
+        }
+        if q == N_IF { step(if truth(eval(na(n), e), na(n)) { nb(n) } else { nc(n) }, e, k); return; }
+        if q == N_LET { step(na(n), let_env(n, e, SEARCHING == 1), k); return; }
+        if q == R_LOCAL || q == R_LETREF && nn(n) == 0 {
+            let b: i64 = find(e, na(n));
+            if ld(b + 8) == H_LATER || ld(b + 8) == H_LETDEF {
+                let outside: bool = step_out(b);
+                step(if ld(b + 8) == H_LATER { ld(b + 16) } else { body(ld(b + 16), n) }, ld(b + 24), k);
+                OUTSIDE = outside;
+                return;
+            }
+        }
+        // TLC works out a constant definition once, as a value.
+        else if q == R_CALL && ld(na(n) + F_CACHED) == 1 { if holds(n, e) { go_on(k); } return; }
+        else if q == R_CALL || q == R_LETREF || q == R_PARAM {
+            let b: i64 = open_call(n, e);
+            if b != 0 {
+                DEPTH = DEPTH + 1;
+                if DEPTH > 20000 { too_deep(n); }
+                step(b, OPENED, k);
+                DEPTH = DEPTH - 1;
+                return;
+            }
+            // A built-in operator that was passed in acts as if it were written here.
+            step_built_in(nb(ld(find(e, na(n)) + 16)), n, e, k);
+            return;
+        }
+        if q == N_CASE {
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                if truth(eval(item(nb(n), 2 * i), e), item(nb(n), 2 * i)) { step(item(nb(n), 2 * i + 1), e, k); return; }
+                i = i + 1;
+            }
+            if nc(n) != 0 { step(nc(n), e, k); return; }
+        }
+        if q == N_SQUARE {
+            step(na(n), e, k);
+            if STOP == 0 { unchanged(nb(n), e, k); }
+            return;
+        }
+        if q == N_ANGLE { step(na(n), e, after(1, nb(n), e, k)); return; }
+        if q == N_APPLY {
+            KEEP = 1 - INITIAL;
+            let f: i64 = eval(na(n), e);
+            KEEP = 0;
+            let x: i64 = plain(eval(nc(n), e));
+            // The value of a function that is still a rule is stepped through when it is an action.
+            if kind_of(f) == CLOSURE && ld(load(f) + L_PLAIN) == NONE && change(load(f), x) == 0 {
+                let p: i64 = load(f);
+                if INITIAL == 1 || acts(na(ld(p)), ld(p + 8)) {
+                    if !member(x, domain(f)) { no_argument(f, x); }
+                    step(na(ld(p)), bind_argument(ld(p), x, ld(p + 8)), k);
+                    return;
+                }
+            }
+            if is_true(apply(f, x), n) { go_on(k); }
+            return;
+        }
+        if q == R_PRIM { step_built_in(na(n), n, e, k); return; }
+        if holds(n, e) { go_on(k); }
+    }
+}
+
+// The built-in operator p with the operands of n.
+fn step_built_in(p: i64, n: i64, e: i64, k: i64) {
+    @unsafe {
+        if p == resolve.P_EQ || p == resolve.P_IN || p == resolve.P_SUBSETEQ {
+            let v: i64 = target(item(nb(n), 0), e);
+            if v >= 0 {
+                let old: i64 = ld(row() + v * 8);
+                let y: i64 = eval(item(nb(n), 1), e);
+                if p == resolve.P_EQ {
+                    if old == NONE { assign(v, y, k); } else if same(old, y) { go_on(k); }
+                    return;
+                }
+                let x: i64 = if p == resolve.P_IN { y } else { make1(POWER, y) };
+                if old != NONE { if member(old, x) { go_on(k); } return; }
+                let s: i64 = if own_order(x) && value.listable(x) { in_turn(x) } else { elements(x, if p == resolve.P_IN { "right side of \\in" } else { "right side of \\subseteq" }) };
+                let c: i64 = size(s);
+                let mut i: i64 = 0;
+                while i < c && STOP == 0 {
+                    let m: i64 = FREE;
+                    assign(v, elem(s, i), k);
+                    area_back(m);
+                    i = i + 1;
+                }
+                return;
+            }
+        }
+        if p == resolve.P_IMPLIES {
+            if truth(eval(item(nb(n), 0), e), n) { step(item(nb(n), 1), e, k); } else { go_on(k); }
+            return;
+        }
+        if p == resolve.P_UNCHANGED { unchanged(item(nb(n), 0), e, k); return; }
+        if holds(n, e) { go_on(k); }
+    }
+}
+
+// Whether an expression is an action where it stands: by itself, or by what its names are bound to.
+fn acts(n: i64, e: i64) -> bool {
+    if resolve.level(n) == 2 { return true; }
+    let mut b: i64 = e;
+    while b != 0 {
+        if (ld(b + 8) == H_LATER || ld(b + 8) == H_OPER) && resolve.level(ld(b + 16)) == 2 { return true; }
+        b = ld(b + 32);
+    }
+    false
+}
+
+fn holds(n: i64, e: i64) -> bool { is_true(eval(n, e), n) }
+
+fn is_true(v: i64, n: i64) -> bool {
+    if v == TRUE { return true; }
+    if v == FALSE { return false; }
+    fail_with(if @unsafe { INITIAL } == 1 { "The initial predicate is not a boolean expression.\n" } else { "The next state relation is not a boolean expression.\n" }, v, "", E_SPEC);
+    false
+}
+
+// ---------- the parts of an action, for the names in a trace ----------
+
+static mut PART_NAME: i64 = 0;
+static mut PART_ENV: i64 = 0;       // bindings of the parameters shown after the name
+static mut PART_COUNT: i64 = 0;
+static mut PART_NODE: i64 = 0;
+
+// Runs the parts TLC splits an action into, one after the other, until one of them stops the run.
+pub fn run_parts(n: i64, e: i64) {
+    @unsafe {
+        let q: i64 = kind(n);
+        let m: i64 = FREE;
+        if q == N_DISJ {
+            let mut i: i64 = 0;
+            // A part that stopped the run still needs its parameters, for the trace.
+            while i < nn(n) && STOP == 0 { run_parts(item(nb(n), i), e); if STOP == 0 { area_back(m); } i = i + 1; }
+            return;
+        }
+        if q == N_EX && constant_bounds(n) {
+            let b: i64 = push_sets(n, e, "quantifier bound");
+            part_bounds(n, nn(n) - 1, b, e);
+            drop_to(b);
+            return;
+        }
+        if q == N_LET { run_parts(na(n), let_env(n, e, false)); return; }
+        if q == R_CALL && ld(na(n) + F_BODY) != 0 {
+            let old_name: i64 = PART_NAME; let old_env: i64 = PART_ENV; let old_count: i64 = PART_COUNT;
+            PART_NAME = ld(na(n) + F_NAME);
+            let mut fixed: bool = true;
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                let x: i64 = item(nb(n), i);
+                if kind(x) == R_OPER || kind(x) == N_LAMBDA || resolve.bound(x) > 0 { fixed = false; }
+                i = i + 1;
+            }
+            if fixed {
+                let b: i64 = open_call(n, e);
+                PART_ENV = OPENED;
+                PART_COUNT = nn(n);
+                run_parts(b, OPENED);
+            } else {
+                PART_COUNT = 0;
+                PART_NODE = n;
+                step(n, e, 0);
+                if LAST_PART == 1 { STOP = 1; }
+            }
+            if STOP == 0 { PART_NAME = old_name; PART_ENV = old_env; PART_COUNT = old_count; }
+            return;
+        }
+        PART_NODE = n;
+        step(n, e, 0);
+        if LAST_PART == 1 { STOP = 1; }
+    }
+}
+
+fn constant_bounds(n: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < nn(n) {
+        let s: i64 = ld(item(nb(n), i) + 8);
+        if s == 0 || resolve.bound(s) > 0 { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn part_bounds(n: i64, i: i64, sets: i64, e: i64) {
+    @unsafe {
+        if i < 0 { run_parts(na(n), e); return; }
+        let s: i64 = ld(sets + i * 8);
+        let mut j: i64 = 0;
+        while j < size(s) && STOP == 0 {
+            let m: i64 = FREE;
+            part_bounds(n, i - 1, sets, bind_bound(item(nb(n), i), elem(s, j), e));
+            if STOP == 0 { area_back(m); }
+            j = j + 1;
+        }
+    }
+}
+
+fn show_params(b: i64, k: i64) {
+    if k == 0 { return; }
+    show_params(ld(b + 32), k - 1);
+    if k > 1 { ch(44); }
+    show(value_of(b, 0));
+}
+
+static mut PRINTS: i64 = 0;        // how often it has
+pub static mut PRINTED: i64 = 0;    // 1 when the specification has printed something
+
+pub fn show_part() {
+    @unsafe {
+        ch(60);
+        if PART_NAME != 0 { say_name(PART_NAME); }
+        if PART_COUNT > 0 { ch(40); show_params(PART_ENV, PART_COUNT); ch(41); }
+        ch(32);
+        say_place(PART_NODE);
+        ch(62);
+    }
+}
+pub fn no_part() { @unsafe { PART_NAME = 0; PART_COUNT = 0; STOP = 0; LAST_PART = 0; FILLED = 0; SEARCHING = 0; PRIMED = 0; } }

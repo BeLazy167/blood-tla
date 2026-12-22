@@ -1,0 +1,1643 @@
+// Values. Equal values have equal numbers once they are plain, so a state is a row of numbers.
+//
+// A value is one word: payload * 64 + lazy bit * 32 + kind. Numbers, booleans, names and model
+// values hold themselves; the others point at a stored row. A lazy value, such as SUBSET S or
+// 1..9, stands for a plain one and is only worked out when something needs all of it.
+//
+// All orders here are TLC's: sets by size and then by elements, functions by size, domain and
+// range, names by when TLC first met them, model values before everything else.
+
+mod mem;
+mod lex;
+use mem.{ld, st, arr, cnt, at, put, add, room, say, num, ch};
+use lex.{rank, say_name};
+
+pub const INT: i64 = 0;
+pub const BOOL: i64 = 1;
+pub const STR: i64 = 2;
+pub const MODEL: i64 = 3;
+pub const SET: i64 = 4;     // elements in order
+pub const FCN: i64 = 5;     // n domain elements in order, then n values; never a sequence
+pub const TUP: i64 = 6;     // a sequence, and the function with an empty domain
+pub const RANGE: i64 = 7;   // lazy: low, high
+pub const POWER: i64 = 8;   // lazy: set
+pub const FSET: i64 = 9;    // lazy: domain, range
+pub const RSET: i64 = 10;   // lazy: n names in order, then n sets
+pub const PROD: i64 = 11;   // lazy: sets
+pub const SEQS: i64 = 12;   // lazy: set; never finite
+pub const ALL: i64 = 13;    // lazy: 0 Nat, 1 Int, 2 STRING; never finite
+pub const CUP: i64 = 14;    // lazy: two sets, at most one of them SET or RANGE
+pub const CAP: i64 = 15;
+pub const DIFF: i64 = 16;
+pub const CLOSURE: i64 = 17; // lazy: [x \in S |-> e], held by the evaluator
+pub const FILTER: i64 = 18; // lazy: {x \in S : p} with S not SET or RANGE, held by the evaluator
+pub const UNIONS: i64 = 19; // lazy: UNION of a set
+pub const NONE: i64 = 63;   // no value
+
+pub const FALSE: i64 = 1;
+pub const TRUE: i64 = 65;
+pub const NAT: i64 = 45;
+pub const INTS: i64 = 109;
+pub const STRINGS: i64 = 173;
+pub const EMPTY_SET: i64 = 4;
+pub const EMPTY_TUP: i64 = 6;
+// The empty function made by [x \in {} |-> e]. It equals <<>>, which is its plain form, but TLC lets
+// EXCEPT try a name as its argument and refuses that for <<>>. The lazy bit sends it through plain.
+pub const EMPTY_FCN: i64 = 37;
+
+pub fn kind_of(v: i64) -> i64 { v & 31 }
+pub fn lazy(v: i64) -> bool { (v & 32) != 0 }
+pub fn load(v: i64) -> i64 { v >> 6 }
+pub fn int(x: i64) -> i64 { x * 64 }
+pub fn bool_of(b: bool) -> i64 { if b { TRUE } else { FALSE } }
+pub fn str_of(s: i64) -> i64 { s * 64 + STR }
+pub fn model(s: i64) -> i64 { s * 64 + MODEL }
+pub fn held(kind: i64, address: i64) -> i64 { address * 64 + 32 + kind }
+
+// Stored rows: [count, hash, elements...] in one array; a payload is the row's position.
+// Position 0 is the empty row.
+pub static mut ROWS: i64 = 0;
+static mut TAB: i64 = 0;
+static mut MASK: i64 = 0;
+static mut STORED: i64 = 0;
+
+pub fn row(v: i64) -> i64 { @unsafe { ld(ROWS) + (v >> 6) * 8 } }
+pub fn size(v: i64) -> i64 { ld(row(v)) }
+pub fn elem(v: i64, i: i64) -> i64 { ld(row(v) + 16 + i * 8) }
+
+// A stack of words on which rows are put together.
+static mut STACK: i64 = 0;
+pub static mut STACK_END: i64 = 0;
+pub static mut TOP: i64 = 0;
+
+pub fn top() -> i64 { @unsafe { TOP } }
+pub fn drop_to(t: i64) { @unsafe { TOP = t; } }
+// How much more may be done before something that is worked out ahead takes too long: one for each name that is
+// bound and for each word that is stored. Only link.closed sets a limit, and lowers STACK_END with it.
+pub static mut PATIENCE: i64 = 9223372036854775807;
+pub fn use_up(n: i64) { @unsafe { PATIENCE = PATIENCE - n; if PATIENCE < 0 { too_long(); } } }
+fn too_long() -> i64 { fail("unsupported: this takes too long.", E_UNSUPPORTED) }
+const STACK_BYTES: i64 = 536870912;
+fn stack_full() { @unsafe { if STACK_END < STACK + STACK_BYTES { too_long(); } } mem.no_memory(); }
+
+pub fn push_word(x: i64) {
+    @unsafe {
+        if TOP == STACK_END { stack_full(); }
+        st(TOP, x);
+        TOP = TOP + 8;
+    }
+}
+
+// Errors go up to the search, which knows the behaviour that led here. When a Blood function
+// value names a function of another module, its arguments arrive shifted by one, so a hook takes
+// none and reads its input from here.
+fn no_hook() -> i64 { 0 }
+
+// What an error passes on its way out decides TLC's exit status and counts, and the outermost one wins.
+pub const C_NONE: i64 = 0;
+pub const C_VALUE: i64 = 1;     // a value that an expression made is listed or compared
+pub const C_JAVA: i64 = 2;      // an operator that TLC has in Java
+pub const C_FILTER: i64 = 3;    // whether an element passes a lazy filter
+pub const C_BASE: i64 = 5;      // a lazy filter is looked into, but not its condition
+pub const C_DOMAIN: i64 = 6;    // an argument is looked up in the domain of a function
+pub const C_LITERAL: i64 = 4;   // a set whose elements cannot be compared is put in order
+pub static mut WITHIN: i64 = 0;
+pub fn within(c: i64) -> i64 {
+    @unsafe {
+        let old: i64 = WITHIN;
+        if old == C_NONE { WITHIN = c; }
+        old
+    }
+}
+
+pub static mut FAIL_HOOK: fn() -> i64 = no_hook;
+pub static mut FAIL_CLASS: i64 = 0;
+pub static mut FORCE_HOOK: fn() -> i64 = no_hook;
+pub static mut FORCE_ARG: i64 = 0;
+pub static mut FORCE_ITEM: i64 = 63;    // the value to look for in a FILTER, or NONE
+
+// Classes of errors, which TLC gives different exit statuses.
+pub const E_SPEC: i64 = 0;
+pub const E_VALUE: i64 = 1;
+pub const E_ASSERT: i64 = 2;
+pub const E_UNSUPPORTED: i64 = 3;
+pub const E_DEEP: i64 = 4;
+
+// Start a message with failing(), print it, and end it with failed(class).
+pub static mut FAIL_START: fn() -> i64 = no_hook;
+static mut SAYING: i64 = 0;     // 1 while a message is written, where nothing may fail
+pub static mut SAID_AT: i64 = 0;    // where in the output the message begins
+// For a caller that wants the class of an error and not its message: only the end of the message leaves then.
+pub fn end_leaves(leave: fn() -> i64) { @unsafe { FAIL_START = no_hook; FAIL_HOOK = leave; } }
+pub fn failing() {
+    @unsafe {
+        mem.hold();
+        SAID_AT = mem.out_len();
+        let f: fn() -> i64 = FAIL_START;
+        f();
+        // Not before: the engine may leave at the start of a message.
+        SAYING = 1;
+    }
+}
+// For whoever begins a message and then does something else.
+pub fn no_message() { @unsafe { SAYING = 0; } }
+pub fn failed(class: i64) -> i64 {
+    @unsafe {
+        SAYING = 0;
+        FAIL_CLASS = if class == E_VALUE && (WITHIN == C_VALUE || WITHIN == C_FILTER) || class == E_ASSERT && WITHIN == C_VALUE { E_SPEC } else { class };
+        let f: fn() -> i64 = FAIL_HOOK;
+        f();
+    }
+    mem.quit(75);
+    0
+}
+pub fn fail(text: &str, class: i64) -> i64 {
+    failing();
+    say(text);
+    failed(class)
+}
+pub fn fail_with(a: &str, v: i64, b: &str, class: i64) -> i64 {
+    failing();
+    say(a);
+    show_wide(v);
+    say(b);
+    failed(class)
+}
+
+fn force(v: i64) -> i64 {
+    @unsafe {
+        FORCE_ARG = v;
+        let f: fn() -> i64 = FORCE_HOOK;
+        f()
+    }
+}
+
+pub fn setup() {
+    @unsafe {
+        ROWS = arr(65536);
+        add(ROWS, 0); add(ROWS, 0);
+        TAB = mem.pages(8192 * 8);
+        MASK = 8191;
+        STACK = mem.pages(STACK_BYTES);
+        STACK_END = STACK + STACK_BYTES;
+        TOP = STACK;
+        LISTED = mem.pages(LISTED_BYTES);
+    }
+}
+
+fn mix(h: i64, x: i64) -> i64 {
+    let a: i64 = (h ^ x) & 4294967295;
+    let b: i64 = (h >> 32) ^ ((x >> 32) & 4294967295);
+    let y: i64 = a * 1640531527 + b * 1181783497 + 374761393;
+    (y ^ (y >> 29)) & 2305843009213693951
+}
+pub fn hash_words(p: i64, n: i64, seed: i64) -> i64 {
+    let mut h: i64 = seed;
+    let mut i: i64 = 0;
+    while i < n { h = mix(h, ld(p + i * 8)); i = i + 1; }
+    h ^ (h >> 17)
+}
+
+fn grow_values() {
+    @unsafe {
+        let old: i64 = TAB;
+        let size: i64 = MASK + 1;
+        TAB = mem.pages(size * 4 * 8);
+        MASK = size * 4 - 1;
+        let mut i: i64 = 0;
+        while i < size {
+            let v: i64 = ld(old + i * 8);
+            if v != 0 {
+                let mut q: i64 = ld(row(v) + 8) & MASK;
+                while ld(TAB + q * 8) != 0 { q = (q + 1) & MASK; }
+                st(TAB + q * 8, v);
+            }
+            i = i + 1;
+        }
+    }
+}
+
+// Stores the words from base to the top of the stack as one value, and takes them off.
+pub fn make(kind: i64, base: i64) -> i64 {
+    @unsafe {
+        let n: i64 = (TOP - base) / 8;
+        TOP = base;
+        if n == 0 { return kind; }
+        let mut bit: i64 = 0;
+        if kind >= RANGE { bit = 32; }
+        else {
+            let mut i: i64 = 0;
+            while i < n { bit = bit | ld(base + i * 8); i = i + 1; }
+            // NONE never sits in a row, so bit 5 is set only by a lazy element.
+            bit = bit & 32;
+        }
+        let tag: i64 = kind + bit;
+        let h: i64 = hash_words(base, n, tag);
+        let mut q: i64 = h & MASK;
+        loop {
+            let v: i64 = ld(TAB + q * 8);
+            if v == 0 { break; }
+            if (v & 63) == tag {
+                let r: i64 = row(v);
+                if ld(r + 8) == h && ld(r) == n {
+                    let mut i: i64 = 0;
+                    while i < n && ld(r + 16 + i * 8) == ld(base + i * 8) { i = i + 1; }
+                    if i == n { return v; }
+                }
+            }
+            q = (q + 1) & MASK;
+        }
+        use_up(n);
+        let at_row: i64 = cnt(ROWS);
+        room(ROWS, n + 2);
+        let r: i64 = ld(ROWS) + at_row * 8;
+        st(r, n); st(r + 8, h);
+        let mut i: i64 = 0;
+        while i < n { st(r + 16 + i * 8, ld(base + i * 8)); i = i + 1; }
+        mem.cut(ROWS, at_row + n + 2);
+        let v: i64 = at_row * 64 + tag;
+        st(TAB + q * 8, v);
+        STORED = STORED + 1;
+        if STORED * 2 > MASK { grow_values(); }
+        v
+    }
+}
+
+pub fn make1(kind: i64, x: i64) -> i64 { let b: i64 = top(); push_word(x); make(kind, b) }
+pub fn make2(kind: i64, x: i64, y: i64) -> i64 { let b: i64 = top(); push_word(x); push_word(y); make(kind, b) }
+
+// ---------- order and equality ----------
+
+pub fn is_set(v: i64) -> bool {
+    let k: i64 = kind_of(v);
+    k == SET || (k >= RANGE && k <= DIFF) || k == FILTER || k == UNIONS
+}
+pub fn is_fcn(v: i64) -> bool { let k: i64 = kind_of(v); k == FCN || k == TUP || k == CLOSURE }
+
+fn family(v: i64) -> i64 { if is_set(v) { SET } else if is_fcn(v) { FCN } else { kind_of(v) } }
+
+fn say_kind(v: i64) {
+    if kind_of(v) == MODEL { say("the typed model value "); return; }
+    let k: i64 = family(v);
+    if k == INT { say("integer "); } else if k == BOOL { say("boolean "); } else if k == STR { say("string "); }
+    else if k == SET { say("the set "); } else { say("the function "); }
+}
+fn say_non(v: i64) {
+    let k: i64 = family(v);
+    if k == INT { say("non-integer"); } else if k == BOOL { say("non-boolean"); } else if k == STR { say("non-string"); }
+    else { say("the value"); }
+}
+
+pub static mut UNORDERED: i64 = 0;  // 1 when an error kept a set from being put in order
+pub static mut ELEMENT: i64 = 0;    // 1 while an element of a new set is listed
+pub static mut CLASHED: i64 = 0;    // 1 when an error came from comparing two values
+fn clash(text: &str, a: i64, b: i64) -> i64 {
+    @unsafe {
+        if TRYING != 0 { TRYING = 2; return 1; }
+        CLASHED = 1;
+    }
+    failing();
+    say("Attempted to "); say(text); say(" "); say_kind(a); show_wide(a); say(" with "); say_non(a); say(":\n"); show_wide(b);
+    failed(E_SPEC)
+}
+
+// TLC gives a model value such as A_m the type A. It is only comparable with its own type
+// and with model values that have no type.
+pub fn typed(v: i64) -> i64 {
+    if kind_of(v) != MODEL { return 0; }
+    let s: i64 = load(v);
+    if lex.name_len(s) > 2 && mem.ldb(lex.name_text(s) + 1) == 95 { mem.ldb(lex.name_text(s)) } else { 0 }
+}
+
+fn check_types(text: &str, x: i64, y: i64) {
+    let a: i64 = typed(x);
+    let b: i64 = typed(y);
+    if a == b { return; }
+    if (a != 0 && (b != 0 || kind_of(y) != MODEL)) || (b != 0 && kind_of(x) != MODEL) { clash(text, x, y); }
+}
+
+fn sign(x: i64, y: i64) -> i64 { if x < y { -1 } else if x > y { 1 } else { 0 } }
+
+pub fn compare(x: i64, y: i64) -> i64 {
+    if x == y { return 0; }
+    let ka: i64 = kind_of(x);
+    let kb: i64 = kind_of(y);
+    if ka == MODEL || kb == MODEL {
+        check_types("compare", x, y);
+        if ka != MODEL { return 1; }
+        if kb != MODEL { return -1; }
+        return sign(rank(load(x)), rank(load(y)));
+    }
+    if ka == kb && ka <= STR {
+        if ka == STR { return sign(rank(load(x)), rank(load(y))); }
+        return sign(x, y);
+    }
+    if family(x) != family(y) { return clash("compare", x, y); }
+    if ka == RANGE && kb == RANGE {
+        let c: i64 = sign(card(x), card(y));
+        return if c != 0 || empty(x) { c } else { sign(elem(x, 0), elem(y, 0)) };
+    }
+    // Nat comes before Int.
+    if ka == ALL && kb == ALL && load(x) <= 1 && load(y) <= 1 { return sign(x, y); }
+    let a: i64 = plain(x);
+    let b: i64 = plain(y);
+    if a == b { return 0; }
+    if is_set(a) {
+        if kind_of(a) != SET || kind_of(b) != SET { return clash("compare", a, b); }
+        let n: i64 = size(a);
+        if n != size(b) { return sign(n, size(b)); }
+        let mut i: i64 = 0;
+        while i < n {
+            let c: i64 = compare(elem(a, i), elem(b, i));
+            if c != 0 { return c; }
+            i = i + 1;
+        }
+        return 0;
+    }
+    whole(a);
+    whole(b);
+    let n: i64 = length(a);
+    if n != length(b) { return sign(n, length(b)); }
+    if kind_of(a) == FCN || kind_of(b) == FCN {
+        let mut i: i64 = 0;
+        while i < n {
+            let c: i64 = compare(argument(a, i), argument(b, i));
+            if c != 0 { return c; }
+            i = i + 1;
+        }
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        let c: i64 = compare(result(a, i), result(b, i));
+        if c != 0 { return c; }
+        i = i + 1;
+    }
+    0
+}
+
+// Equality as TLC sees it: an error for values it cannot compare, such as 1 and "a".
+pub fn same(x: i64, y: i64) -> bool {
+    if x == y && !lazy(x) { return true; }
+    let ka: i64 = kind_of(x);
+    let kb: i64 = kind_of(y);
+    if ka == MODEL || kb == MODEL { check_types("check equality of", x, y); return false; }
+    if ka == kb && ka <= STR { return false; }
+    if family(x) != family(y) { clash("check equality of", x, y); return false; }
+    if ka == kb && (ka >= RANGE && ka <= ALL) { return same_kind(ka, x, y); }
+    let a: i64 = plain(x);
+    let b: i64 = plain(y);
+    if a == b && !lazy(a) { return true; }
+    if is_set(a) {
+        if kind_of(a) != SET || kind_of(b) != SET { clash("check equality of", a, b); }
+        let n: i64 = size(a);
+        if n != size(b) { return false; }
+        let mut i: i64 = 0;
+        while i < n {
+            if !same(elem(a, i), elem(b, i)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    whole(a);
+    whole(b);
+    let n: i64 = length(a);
+    if n != length(b) { return false; }
+    if kind_of(a) == FCN || kind_of(b) == FCN {
+        let mut i: i64 = 0;
+        while i < n {
+            if !same(argument(a, i), argument(b, i)) { return false; }
+            i = i + 1;
+        }
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        if !same(result(a, i), result(b, i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// Two lazy sets of one kind are compared by what they are made of, so they may be endless.
+fn same_kind(k: i64, x: i64, y: i64) -> bool {
+    if k == ALL { return x == y; }
+    if k == RANGE { return if empty(x) || empty(y) { empty(x) == empty(y) } else { x == y }; }
+    if k == POWER || k == SEQS { return same(elem(x, 0), elem(y, 0)); }
+    if k == FSET && (empty(elem(x, 0)) || empty(elem(y, 0))) { return empty(elem(x, 0)) == empty(elem(y, 0)); }
+    if empty(x) || empty(y) { return empty(x) == empty(y); }
+    let n: i64 = size(x);
+    if n != size(y) { return false; }
+    let mut i: i64 = 0;
+    while i < n {
+        if !same(elem(x, i), elem(y, i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// ---------- functions: FCN and TUP ----------
+
+pub fn length(f: i64) -> i64 { if kind_of(f) == FCN { size(f) / 2 } else { size(f) } }
+pub fn argument(f: i64, i: i64) -> i64 { if kind_of(f) == FCN { elem(f, i) } else { int(i + 1) } }
+pub fn result(f: i64, i: i64) -> i64 { if kind_of(f) == FCN { elem(f, size(f) / 2 + i) } else { elem(f, i) } }
+
+// The position of an argument, or -1. An argument that cannot be compared with the domain is an error.
+// f[x] where x itself is an argument of f and nothing has to be compared, else NONE.
+pub fn direct(f: i64, x: i64) -> i64 {
+    let p: i64 = row(f);
+    let n: i64 = ld(p);
+    if kind_of(f) == TUP {
+        let i: i64 = if kind_of(x) == INT { load(x) - 1 } else { -1 };
+        return if i >= 0 && i < n { ld(p + 16 + i * 8) } else { NONE };
+    }
+    if n > 32 { return NONE; }
+    let half: i64 = n / 2;
+    let mut i: i64 = 0;
+    while i < half {
+        if ld(p + 16 + i * 8) == x { return ld(p + 16 + (half + i) * 8); }
+        i = i + 1;
+    }
+    NONE
+}
+
+pub fn position(f: i64, x: i64) -> i64 {
+    if kind_of(f) == TUP {
+        if kind_of(x) != INT { return -1; }
+        let i: i64 = load(x) - 1;
+        return if i >= 0 && i < size(f) { i } else { -1 };
+    }
+    let n: i64 = size(f) / 2;
+    if n <= 16 {
+        let mut i: i64 = 0;
+        while i < n {
+            if elem(f, i) == x { return i; }
+            i = i + 1;
+        }
+    }
+    search(row(f) + 16, n, x)
+}
+
+// Binary search in an ordered row.
+fn search(p: i64, n: i64, x: i64) -> i64 {
+    // Comparing may store values and move the rows, so the row is found again each time.
+    let base: i64 = @unsafe { p - ld(ROWS) };
+    let mut lo: i64 = 0;
+    let mut hi: i64 = n - 1;
+    while lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let c: i64 = compare(x, ld(@unsafe { ld(ROWS) } + base + mid * 8));
+        if c == 0 { return mid; }
+        if c < 0 { hi = mid - 1; } else { lo = mid + 1; }
+    }
+    -1
+}
+
+// Makes a function from pairs of argument and value between base and the top.
+// The first of two pairs with one argument wins.
+pub fn function(base: i64) -> i64 {
+    let n: i64 = (top() - base) / 16;
+    // Arguments nearly always arrive in order.
+    let mut i: i64 = 1;
+    while i < n {
+        let x: i64 = ld(base + i * 16);
+        let y: i64 = ld(base + i * 16 + 8);
+        let mut j: i64 = i - 1;
+        while j >= 0 && compare(ld(base + j * 16), x) > 0 {
+            st(base + j * 16 + 16, ld(base + j * 16)); st(base + j * 16 + 24, ld(base + j * 16 + 8));
+            j = j - 1;
+        }
+        st(base + j * 16 + 16, x); st(base + j * 16 + 24, y);
+        i = i + 1;
+    }
+    let mut k: i64 = 0;
+    let mut seq: bool = true;
+    i = 0;
+    while i < n {
+        let x: i64 = ld(base + i * 16);
+        if k == 0 || ld(base + k * 16 - 16) != x {
+            st(base + k * 16, x); st(base + k * 16 + 8, ld(base + i * 16 + 8));
+            k = k + 1;
+            if x != int(k) { seq = false; }
+        }
+        i = i + 1;
+    }
+    let out: i64 = base + k * 16;
+    drop_to(out);
+    if !seq { i = 0; while i < k { push_word(ld(base + i * 16)); i = i + 1; } }
+    i = 0;
+    while i < k { push_word(ld(base + i * 16 + 8)); i = i + 1; }
+    let v: i64 = if k == 0 { EMPTY_FCN } else { make(if seq { TUP } else { FCN }, out) };
+    drop_to(base);
+    v
+}
+
+// ---------- sets ----------
+
+fn merge_sort(p: i64, n: i64, tmp: i64) {
+    if n <= 8 {
+        let mut i: i64 = 1;
+        while i < n {
+            let x: i64 = ld(p + i * 8);
+            let mut j: i64 = i - 1;
+            while j >= 0 && compare(ld(p + j * 8), x) > 0 { st(p + j * 8 + 8, ld(p + j * 8)); j = j - 1; }
+            st(p + j * 8 + 8, x);
+            i = i + 1;
+        }
+        return;
+    }
+    let h: i64 = n / 2;
+    merge_sort(p, h, tmp);
+    merge_sort(p + h * 8, n - h, tmp);
+    if compare(ld(p + h * 8 - 8), ld(p + h * 8)) <= 0 { return; }
+    let mut i: i64 = 0;
+    while i < h { st(tmp + i * 8, ld(p + i * 8)); i = i + 1; }
+    i = 0;
+    let mut j: i64 = h;
+    let mut k: i64 = 0;
+    while i < h && j < n {
+        if compare(ld(tmp + i * 8), ld(p + j * 8)) <= 0 { st(p + k * 8, ld(tmp + i * 8)); i = i + 1; }
+        else { st(p + k * 8, ld(p + j * 8)); j = j + 1; }
+        k = k + 1;
+    }
+    while i < h { st(p + k * 8, ld(tmp + i * 8)); i = i + 1; k = k + 1; }
+}
+
+// Makes a set from the elements between base and the top, in any order and with repeats.
+// {a, b, ...}. TLC compares the elements only when something needs them in order. So a set whose elements
+// cannot all be compared stays as it was written: a CUP of nothing that also holds those elements.
+pub fn literal(base: i64) -> i64 {
+    let n: i64 = (top() - base) / 8;
+    let k: i64 = if n > 0 { kind_of(ld(base)) } else { 0 };
+    let mut i: i64 = 0;
+    // Numbers and strings can always be compared among themselves.
+    while i < n && k <= STR && kind_of(ld(base + i * 8)) == k { i = i + 1; }
+    if n <= 1 || i == n { return set(base); }
+    let copy: i64 = top();
+    i = 0;
+    while i < n { push_word(ld(base + i * 8)); i = i + 1; }
+    @unsafe {
+        let trying: i64 = TRYING; let within: i64 = WITHIN; let was: i64 = UNORDERED;
+        TRYING = 1;
+        let s: i64 = set(copy);
+        let good: bool = TRYING == 1;
+        TRYING = trying; WITHIN = within; UNORDERED = was;
+        if good { drop_to(base); return s; }
+    }
+    let written: i64 = make(TUP, base);
+    push_word(EMPTY_SET); push_word(EMPTY_SET); push_word(written);
+    make(CUP, base)
+}
+pub fn unordered(s: i64) -> bool { kind_of(s) == CUP && size(s) == 3 }
+// 1 while two values are compared only to see whether that is possible, and 2 when it was not.
+pub static mut TRYING: i64 = 0;
+
+// Puts sets of functions in order when their sizes alone tell it, as for [1..n -> S] with several n. They need not be listed
+// for that, and stay the rules that they are in TLC. False when that is not so, and then nothing has been changed that matters.
+const MOST_BY_SIZE: i64 = 64;
+fn by_size(base: i64, n: i64) -> bool {
+    if n > MOST_BY_SIZE { return false; }
+    let mut i: i64 = 0;
+    while i < n {
+        let x: i64 = ld(base + i * 8);
+        if kind_of(x) != FSET || !listable(x) || kind_of(elem(x, 1)) != SET && kind_of(elem(x, 1)) != RANGE || kind_of(elem(x, 0)) != SET && kind_of(elem(x, 0)) != RANGE { return false; }
+        // Far below what card and listing refuse
+        let range: i64 = card(elem(x, 1));
+        let mut c: i64 = 1;
+        let mut d: i64 = card(elem(x, 0));
+        if range < 2 { return false; }
+        while d > 0 { c = c * range; if c > 50000000 { return false; } d = d - 1; }
+        i = i + 1;
+    }
+    i = 1;
+    while i < n {
+        let x: i64 = ld(base + i * 8);
+        let mut j: i64 = i - 1;
+        while j >= 0 && card(ld(base + j * 8)) > card(x) { st(base + j * 8 + 8, ld(base + j * 8)); j = j - 1; }
+        st(base + j * 8 + 8, x);
+        i = i + 1;
+    }
+    i = 1;
+    while i < n && card(ld(base + i * 8 - 8)) < card(ld(base + i * 8)) { i = i + 1; }
+    i == n
+}
+pub fn set(base: i64) -> i64 {
+    if @unsafe { RULES_WANTED } { return set_with_rules(base); }
+    let n: i64 = (top() - base) / 8;
+    // A single element is compared with nothing, so it can stay lazy.
+    if n <= 1 { return make(SET, base); }
+    if by_size(base, n) { return make(SET, base); }
+    let mut i: i64 = 0;
+    while i < n {
+        let x: i64 = ld(base + i * 8);
+        if lazy(x) {
+            let was: i64 = @unsafe { ELEMENT };
+            @unsafe { ELEMENT = 1; }
+            st(base + i * 8, shaped(x));
+            @unsafe { ELEMENT = was; }
+        }
+        i = i + 1;
+    }
+    // One that cannot be listed can still be compared, or fail there.
+    i = 0;
+    while i < n && !lazy(ld(base + i * 8)) { i = i + 1; }
+    let was: i64 = @unsafe { ELEMENT };
+    @unsafe { if i < n { ELEMENT = 1; } }
+    i = 1;
+    let mut sorted: bool = true;
+    while i < n && sorted { sorted = compare(ld(base + i * 8 - 8), ld(base + i * 8)) < 0; i = i + 1; }
+    if !sorted {
+        let tmp: i64 = top();
+        i = 0;
+        while i < n { push_word(0); i = i + 1; }
+        merge_sort(base, n, tmp);
+        let mut k: i64 = 0;
+        i = 0;
+        while i < n {
+            let x: i64 = ld(base + i * 8);
+            let y: i64 = if k == 0 { NONE } else { ld(base + k * 8 - 8) };
+            // Only an empty function and <<>> are equal without being the same.
+            if y == NONE || y != x && (!lazy(x) && !lazy(y) || compare(y, x) != 0) { st(base + k * 8, x); k = k + 1; }
+            i = i + 1;
+        }
+        drop_to(base + k * 8);
+    }
+    @unsafe { ELEMENT = was; }
+    make(SET, base)
+}
+
+// In a set such as {1..2, SUBSET S} the members are listed here, but TLC keeps them as they are. That only shows when a UNION goes
+// through them. So while the operand of one is worked out, the last set is remembered with its members as TLC has them, in order.
+pub static mut RULES_WANTED: bool = false;
+pub static mut LAST_SET: i64 = 0; pub static mut LAST_RULES: i64 = 0;
+const MOST_RULES: i64 = 256;
+static mut MINE: i64 = 0;       // [a member as it was, as it is listed]
+fn kept_as_they_were(r: i64, n: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < size(r) {
+            let mut j: i64 = 0;
+            while j < n && at(MINE, j * 2) != elem(r, i) { j = j + 1; }
+            if j == n { return false; }
+            i = i + 1;
+        }
+        true
+    }
+}
+fn set_with_rules(base: i64) -> i64 {
+    @unsafe {
+        RULES_WANTED = false;
+        let n: i64 = (top() - base) / 8;
+        let mut some: bool = false;
+        let mut i: i64 = 0;
+        while i < n { let x: i64 = ld(base + i * 8); if lazy(x) { some = true; } if loose(x) { some = false; i = n; } i = i + 1; }
+        some = some && n > 1 && n <= MOST_RULES;
+        if MINE == 0 { MINE = arr(0); }
+        mem.cut(MINE, 0);
+        i = 0;
+        while some && i < n { add(MINE, ld(base + i * 8)); add(MINE, ld(base + i * 8)); i = i + 1; }
+        let r: i64 = set(base);
+        LAST_SET = 0;
+        // Members that stay as they are, such as sets of functions with different sizes, are not listed here either: that can take long.
+        some = some && kind_of(r) == SET && !kept_as_they_were(r, n);
+        if some {
+            let from: i64 = top();
+            i = 0;
+            while i < n { let x: i64 = shaped(at(MINE, i * 2)); mem.put(MINE, i * 2 + 1, x); i = i + 1; }
+            drop_to(from);
+            let t: i64 = top();
+            i = 0;
+            while i < size(r) {
+                let mut j: i64 = 0;
+                while j < n && at(MINE, j * 2 + 1) != elem(r, i) { j = j + 1; }
+                push_word(if j < n { at(MINE, j * 2) } else { elem(r, i) });
+                i = i + 1;
+            }
+            LAST_RULES = make(TUP, t); LAST_SET = r;
+        }
+        RULES_WANTED = true;
+        r
+    }
+}
+// The same for the sets that constants are: [set, its members as TLC has them]
+static mut RULED: i64 = 0;
+pub fn keep_rules(s: i64) { @unsafe { if RULED == 0 { RULED = arr(0); } if s == LAST_SET && s != 0 { add(RULED, s); add(RULED, LAST_RULES); } } }
+fn rules_of(s: i64) -> i64 {
+    @unsafe {
+        if s == LAST_SET { return LAST_RULES; }
+        let mut i: i64 = 0;
+        while RULED != 0 && i < cnt(RULED) { if at(RULED, i) == s { return at(RULED, i + 1); } i = i + 2; }
+    }
+    0
+}
+
+// The sets TLC works with element by element at once. It keeps every other set lazy.
+pub fn reducible(s: i64) -> bool { let k: i64 = kind_of(s); k == SET || k == RANGE }
+
+// Whether a set is empty, as far as that can be told without listing an endless one.
+pub fn empty(s: i64) -> bool {
+    let k: i64 = kind_of(s);
+    if !is_set(s) && @unsafe { SAYING } == 1 { return false; }
+    if !is_set(s) { fail_with("Attempted to check if this is an empty set, but it is not a set:\n", s, "", E_SPEC); }
+    if k == SET { return size(s) == 0; }
+    if k == RANGE { return elem(s, 0) > elem(s, 1); }
+    if k == FSET { return !empty(elem(s, 0)) && empty(elem(s, 1)); }
+    if k == PROD || k == RSET {
+        let mut i: i64 = if k == RSET { size(s) / 2 } else { 0 };
+        while i < size(s) {
+            if empty(elem(s, i)) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+    (k == FILTER || k == UNIONS || (k >= CUP && k <= DIFF)) && listable(s) && size(plain(s)) == 0
+}
+
+// The set a FILTER chooses from, or the domain of a CLOSURE.
+fn base_of(v: i64) -> i64 { ld(load(v) + 16) }
+
+// Whether the elements of a set can be listed.
+pub fn listable(s: i64) -> bool {
+    let k: i64 = kind_of(s);
+    if !is_set(s) { return false; }
+    if k == SET || k == RANGE { return true; }
+    if k == POWER || k == DIFF { return listable(elem(s, 0)); }
+    if k == FILTER { return listable(base_of(s)); }
+    if k == CUP { return listable(elem(s, 0)) && listable(elem(s, 1)); }
+    if k == CAP { return listable(elem(s, listed_side(s))); }
+    if k == FSET { return empty(elem(s, 0)) || empty(elem(s, 1)) || (listable(elem(s, 0)) && listable(elem(s, 1))); }
+    if k == PROD || k == RSET {
+        if empty(s) { return true; }
+        let mut i: i64 = if k == RSET { size(s) / 2 } else { 0 };
+        while i < size(s) {
+            if !listable(elem(s, i)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    if k == UNIONS {
+        if !listable(elem(s, 0)) { return false; }
+        // The sets in it are not listed for that.
+        let t: i64 = if kind_of(elem(s, 0)) == SET { elem(s, 0) } else { plain(elem(s, 0)) };
+        let mut i: i64 = 0;
+        while i < size(t) {
+            if !listable(elem(t, i)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    false
+}
+
+// Nat, Int, STRING and Seq(S) are the sets TLC never lists.
+pub fn enumerable(s: i64) -> bool { is_set(s) && kind_of(s) != ALL && kind_of(s) != SEQS }
+
+// TLC lists S \cap T from S, or from T when S is one of those.
+pub fn listed_side(s: i64) -> i64 { if enumerable(elem(s, 0)) { 0 } else { 1 } }
+
+fn unknown_size(s: i64) -> bool { fail_with("Attempted to check if this is a finite set:\n", s, "", E_SPEC); false }
+
+// IsFiniteSet. It is not the same as listable: [Int -> {1}] is finite.
+pub fn finite(s: i64) -> bool {
+    let k: i64 = kind_of(s);
+    if k == SET || k == RANGE || k == TUP || k == FCN { return true; }
+    if k == ALL { return false; }
+    if k == POWER { return finite(elem(s, 0)); }
+    if k == SEQS { return finite(elem(s, 0)) && empty(elem(s, 0)); }
+    if k == FSET {
+        let d: bool = finite(elem(s, 0));
+        if d && empty(elem(s, 0)) { return true; }
+        let r: bool = finite(elem(s, 1));
+        return r && (d || empty(elem(s, 1)) || card(elem(s, 1)) == 1);
+    }
+    if k == PROD || k == RSET {
+        let mut all: bool = true;
+        let mut i: i64 = if k == RSET { size(s) / 2 } else { 0 };
+        while i < size(s) {
+            if !finite(elem(s, i)) { all = false; } else if empty(elem(s, i)) { return true; }
+            i = i + 1;
+        }
+        return all;
+    }
+    if k == FILTER { return if finite(base_of(s)) { true } else { unknown_size(s) }; }
+    if k == CUP { return finite(elem(s, 0)) && finite(elem(s, 1)); }
+    if k == CAP { return if finite(elem(s, 0)) || finite(elem(s, 1)) { true } else { unknown_size(s) }; }
+    if k == DIFF { return if finite(elem(s, 0)) { true } else if finite(elem(s, 1)) { false } else { unknown_size(s) }; }
+    if k == UNIONS {
+        let t: i64 = elements(elem(s, 0), "set of UNION");
+        let mut i: i64 = 0;
+        while i < size(t) {
+            if !finite(elem(t, i)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    unknown_size(s)
+}
+
+// About how many elements a listable set has, at most a million. Unlike card this is never an error.
+fn rough(s: i64) -> i64 {
+    let k: i64 = kind_of(s);
+    if !is_set(s) || k == ALL || k == SEQS { return 1000000; }
+    // A filter is no row, so its size is that of the set it chooses from.
+    if k == FILTER { return rough(base_of(s)); }
+    let mut n: i64 = 1;
+    if k == SET { n = size(s); }
+    else if k == RANGE { n = load(elem(s, 1)) - load(elem(s, 0)) + 1; }
+    else if k == POWER { n = 1 << (if rough(elem(s, 0)) > 20 { 20 } else { rough(elem(s, 0)) }); }
+    else if k == FSET {
+        let mut i: i64 = rough(elem(s, 0));
+        while i > 0 && n > 0 && n < 1000000 { n = n * rough(elem(s, 1)); i = if rough(elem(s, 1)) == 1 { 0 } else { i - 1 }; }
+    }
+    else if k == PROD || k == RSET {
+        let mut i: i64 = if k == RSET { size(s) / 2 } else { 0 };
+        while i < size(s) && n < 1000000 { n = n * rough(elem(s, i)); i = i + 1; }
+    }
+    else if k == CUP { n = rough(elem(s, 0)) + rough(elem(s, 1)); }
+    else if k == CAP { n = rough(elem(s, listed_side(s))); }
+    else if k == DIFF { n = rough(elem(s, 0)); }
+    else {
+        let t: i64 = elem(s, 0);
+        if kind_of(t) != SET { return 1000000; }
+        n = 0;
+        let mut i: i64 = 0;
+        while i < size(t) && n < 1000000 { n = n + rough(elem(t, i)); i = i + 1; }
+    }
+    if n > 1000000 { 1000000 } else { n }
+}
+
+fn times(a: i64, b: i64, s: i64) -> i64 {
+    if a * b > 2147483647 { fail_with("Overflow when computing the number of elements in:\n", s, "", E_SPEC); }
+    a * b
+}
+
+// How many elements a set has, without listing it where its form tells.
+pub fn card(s: i64) -> i64 {
+    let k: i64 = kind_of(s);
+    if k == SET { return size(s); }
+    if empty(s) { return 0; }
+    if k == RANGE { return times(load(elem(s, 1)) - load(elem(s, 0)) + 1, 1, s); }
+    if k == POWER {
+        let n: i64 = card(elem(s, 0));
+        return times(1 << (if n > 31 { 31 } else { n }), 1, s);
+    }
+    if k == FSET {
+        if empty(elem(s, 0)) { return 1; }
+        let r: i64 = card(elem(s, 1));
+        if r == 1 { return 1; }
+        let mut n: i64 = 1;
+        let mut i: i64 = card(elem(s, 0));
+        while i > 0 { n = times(n, r, s); i = i - 1; }
+        return n;
+    }
+    if k == PROD || k == RSET {
+        let mut n: i64 = 1;
+        let mut i: i64 = if k == RSET { size(s) / 2 } else { 0 };
+        while i < size(s) { n = times(n, card(elem(s, i)), s); i = i + 1; }
+        return n;
+    }
+    size(elements(s, "set of Cardinality"))
+}
+
+// A function with its arguments and values listed; one with an endless domain is an error.
+pub fn whole(f: i64) -> i64 {
+    if f == EMPTY_FCN { return EMPTY_TUP; }
+    if kind_of(f) != CLOSURE { return f; }
+    let v: i64 = plain(f);
+    if kind_of(v) == CLOSURE { return fail("TLC cannot list a function whose domain is not enumerable.", E_SPEC); }
+    v
+}
+
+// Whether <<>> is the value or a part of it.
+pub fn has_empty(v: i64) -> bool {
+    if v == EMPTY_TUP { return true; }
+    if kind_of(v) < SET || lazy(v) { return false; }
+    let mut i: i64 = 0;
+    while i < size(v) { if has_empty(elem(v, i)) { return true; } i = i + 1; }
+    false
+}
+
+// The plain form of a value. An endless set stays as it is.
+pub fn plain(v: i64) -> i64 {
+    if !lazy(v) { return v; }
+    let k: i64 = kind_of(v);
+    if v == EMPTY_FCN { return EMPTY_TUP; }
+    if k == CLOSURE || k == FILTER {
+        let f: i64 = force(v);
+        return if f == v { v } else { plain(f) };
+    }
+    if k <= TUP {
+        let n: i64 = size(v);
+        let b: i64 = top();
+        let mut i: i64 = 0;
+        while i < n { let x: i64 = plain(elem(v, i)); push_word(x); i = i + 1; }
+        return make(k, b);
+    }
+    let r: i64 = spread(v);
+    if r != v && lazy(r) { plain(r) } else { r }
+}
+
+// The elements of a set in place of the rule for it, with the empty functions left as they are.
+fn spread(v: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind_of(v);
+        if k == FILTER { return force(v); }
+        // The same few sets are listed again and again, so the last ones are remembered.
+        let q: i64 = LISTED + ((v >> 6) & 1023) * 16;
+        if ld(q) == v { return ld(q + 8); }
+        if !listable(v) { return v; }
+        let r: i64 = listing(k, v);
+        if !lazy(r) && TRYING != 2 && keep(q, v) { keep(q + 8, r); }
+        r
+    }
+}
+
+// The plain form, but with the empty functions left as they are.
+pub fn shaped(v: i64) -> i64 {
+    if !lazy(v) || v == EMPTY_FCN { return v; }
+    if kind_of(v) > TUP {
+        let f: i64 = if kind_of(v) == CLOSURE { force(v) } else { spread(v) };
+        return if f == v { v } else { shaped(f) };
+    }
+    let n: i64 = size(v);
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < n { let x: i64 = shaped(elem(v, i)); push_word(x); i = i + 1; }
+    make(kind_of(v), b)
+}
+
+static mut LISTED: i64 = 0;     // [lazy set, plain set] by hash
+const LISTED_BYTES: i64 = 16384;
+
+// Whether a value holds a set literal whose elements cannot be compared.
+pub fn holds_unordered(v: i64) -> bool {
+    if !lazy(v) || v == EMPTY_FCN || kind_of(v) == CLOSURE { return false; }
+    if kind_of(v) > TUP { return unordered(v); }
+    let mut i: i64 = 0;
+    while i < size(v) {
+        if holds_unordered(elem(v, i)) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// Whether all that keeps a value from being listed is Nat, Int, STRING, Seq(S) or the subsets of one.
+pub fn endless(v: i64) -> bool {
+    if !lazy(v) || v == EMPTY_FCN { return true; }
+    let k: i64 = kind_of(v);
+    if k == ALL || k == SEQS { return true; }
+    if k == POWER { return endless(elem(v, 0)); }
+    if k > TUP { return false; }
+    let mut i: i64 = 0;
+    while i < size(v) && endless(elem(v, i)) { i = i + 1; }
+    i == size(v)
+}
+
+// Shows values without looking into those that cannot be listed.
+pub fn as_written(on: bool) { @unsafe { SAYING = if on { 1 } else { 0 }; } }
+
+// Whether a value holds a UNION that cannot be listed.
+pub fn holds_union(v: i64) -> bool {
+    if !lazy(v) || v == EMPTY_FCN || kind_of(v) == CLOSURE { return false; }
+    if kind_of(v) > TUP { return kind_of(v) == UNIONS && !listable(v); }
+    let mut i: i64 = 0;
+    while i < size(v) {
+        if holds_union(elem(v, i)) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// Whether a value holds a CLOSURE or FILTER at or above an address. Only rows are looked into: Nat, Int
+// and STRING are lazy too, but their payload is no row.
+pub fn holds_rule(v: i64, from: i64) -> bool {
+    if !lazy(v) { return false; }
+    let k: i64 = kind_of(v);
+    if k == CLOSURE || k == FILTER { return load(v) >= from; }
+    if k == ALL { return false; }
+    let n: i64 = size(v);
+    let mut i: i64 = 0;
+    while i < n {
+        if holds_rule(elem(v, i), from) { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// Closures from this address on are in scratch memory, which is freed again and again.
+pub static mut SCRATCH: i64 = 0;
+pub fn loose(v: i64) -> bool { holds_rule(v, @unsafe { SCRATCH }) }
+
+// The record that an ALIAS gives, with its fields as they were written, or the value itself when it is none.
+pub fn shaped_function(v: i64) -> i64 {
+    let f: i64 = if kind_of(v) == CLOSURE { force(v) } else { v };
+    if kind_of(f) != FCN || f == EMPTY_FCN { return f; }
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < size(f) { let y: i64 = elem(f, i); if holds_union(y) { fail_with("TLC cannot show the value\n", y, "", E_SPEC); }
+        let x: i64 = if holds_unordered(y) { plain(y) } else { in_full(y) }; push_word(x); i = i + 1; }
+    make(FCN, b)
+}
+
+// A value to show as part of a state: functions and filters in full, the rest as the spec writes it.
+pub fn in_full(v: i64) -> i64 { if holds_rule(v, 0) { plain(v) } else { v } }
+
+// While something is worked out that may be given up, keep notes here what it overwrites: [place, what was there].
+pub static mut NOTES: i64 = 0;
+// Puts everything back that was kept since there were n words of notes.
+pub fn undo(n: i64) { put_back(@unsafe { NOTES }, n); }
+fn put_back(notes: i64, n: i64) {
+    while cnt(notes) > n {
+        mem.cut(notes, cnt(notes) - 2);
+        let p: i64 = ld(notes) + cnt(notes) * 8;
+        st(ld(p), ld(p + 8));
+    }
+}
+
+// The same for a search that may start again from its beginning. What is kept in scratch memory is gone by then,
+// so only the rest is noted: each constant once.
+static mut LASTING: i64 = 0;
+pub static mut PASSING: i64 = 0; pub static mut PASSING_END: i64 = 0;       // bindings of recall.blood, which are cleared before each use
+pub static mut SCRATCH_END: i64 = 0;
+pub fn note_lasting() { @unsafe { LASTING = arr(0); } }
+pub fn undo_lasting() {
+    @unsafe {
+        put_back(LASTING, 0);
+        let mut i: i64 = 0;
+        while i < LISTED_BYTES { st(LISTED + i, 0); i = i + 8; }
+    }
+}
+
+// Every value that is remembered passes here, in a binding, a definition, a closure or the list below.
+// Nothing that is remembered may refer to scratch memory, so such a value is not kept.
+pub fn keep(place: i64, v: i64) -> bool {
+    if loose(v) { return false; }
+    @unsafe {
+        if NOTES != 0 { add(NOTES, place); add(NOTES, ld(place)); }
+        if LASTING != 0 && !(place >= SCRATCH && place < SCRATCH_END) && !(place >= PASSING && place < PASSING_END) && !(place >= LISTED && place < LISTED + LISTED_BYTES) { add(LASTING, place); add(LASTING, ld(place)); }
+    }
+    st(place, v);
+    true
+}
+
+fn too_large(s: i64) -> i64 { fail("unsupported: TLC can go through this set, but it is too large to list here.", E_UNSUPPORTED) }
+
+fn listing(k: i64, v: i64) -> i64 {
+    let b: i64 = top();
+    if k == RANGE {
+        if card(v) > 100000000 { return too_large(v); }
+        let mut i: i64 = load(elem(v, 0));
+        let hi: i64 = load(elem(v, 1));
+        while i <= hi { push_word(int(i)); i = i + 1; }
+        return make(SET, b);
+    }
+    if k == POWER { return power(shaped(elem(v, 0))); }
+    if k == FSET || k == PROD || k == RSET {
+        if empty(v) { return EMPTY_SET; }
+        if k == FSET && empty(elem(v, 0)) { return make1(SET, EMPTY_FCN); }
+        if card(v) > 100000000 { return too_large(v); }
+        return if k == FSET { choices(elem(v, 0), elem(v, 1)) } else { choices(v, 0) };
+    }
+    if k == CUP {
+        if unordered(v) { within(C_LITERAL); @unsafe { UNORDERED = 1; } }
+        if unordered(v) { push_all(v); return set(b); }
+        push_all(elem(v, 0));
+        push_all(elem(v, 1));
+        return set(b);
+    }
+    if k == CAP { return part_of(elem(v, listed_side(v)), elem(v, 1 - listed_side(v)), true); }
+    if k == DIFF { return part_of(elem(v, 0), elem(v, 1), false); }
+    // The sets stay as they are, because an empty function in one is no <<>> yet.
+    let t: i64 = if kind_of(elem(v, 0)) == SET { elem(v, 0) } else { plain(elem(v, 0)) };
+    let mut i: i64 = 0;
+    while i < size(t) { push_all(elem(t, i)); i = i + 1; }
+    set(b)
+}
+
+fn push_all(s: i64) {
+    let t: i64 = if unordered(s) { elem(s, 2) } else { elements(s, "set") };
+    let mut i: i64 = 0;
+    while i < size(t) { push_word(elem(t, i)); i = i + 1; }
+}
+
+// The elements of a that are in b, or those that are not.
+fn part_of(a: i64, b: i64, inside: bool) -> i64 {
+    let from: i64 = if unordered(a) { elem(a, 2) } else { elements(a, "set") };
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < size(from) {
+        let e: i64 = elem(from, i);
+        if member(e, b) == inside { push_word(e); }
+        i = i + 1;
+    }
+    if unordered(a) { literal(t) } else { make(SET, t) }
+}
+
+// All subsets in order: by size, then by their first elements.
+fn power(s: i64) -> i64 {
+    let n: i64 = size(s);
+    if n > 24 { return too_large(s); }
+    let ix: i64 = top();
+    let mut i: i64 = 0;
+    while i < n { push_word(0); i = i + 1; }
+    let out: i64 = top();
+    let mut k: i64 = 0;
+    while k <= n {
+        i = 0;
+        while i < k { st(ix + i * 8, i); i = i + 1; }
+        loop {
+            let b: i64 = top();
+            i = 0;
+            while i < k { push_word(elem(s, ld(ix + i * 8))); i = i + 1; }
+            let v: i64 = make(SET, b);
+            push_word(v);
+            i = k - 1;
+            while i >= 0 && ld(ix + i * 8) == n - k + i { i = i - 1; }
+            if i < 0 { break; }
+            let mut x: i64 = ld(ix + i * 8) + 1;
+            while i < k { st(ix + i * 8, x); x = x + 1; i = i + 1; }
+        }
+        k = k + 1;
+    }
+    let v: i64 = make(SET, out);
+    drop_to(ix);
+    v
+}
+
+// All functions from set d to set r, or all tuples or records of a PROD or RSET d, in order:
+// the last place changes fastest.
+fn choices(d: i64, r: i64) -> i64 {
+    let k: i64 = kind_of(d);
+    let whole: bool = r == 0;
+    let dom: i64 = if whole { 0 } else { plain(d) };
+    let n: i64 = if !whole { size(dom) } else if k == RSET { size(d) / 2 } else { size(d) };
+    // For each place: the set to choose from, and which element is chosen.
+    let work: i64 = top();
+    let mut i: i64 = 0;
+    let mut total: i64 = 1;
+    while i < n {
+        let s: i64 = shaped(if !whole { r } else if k == RSET { elem(d, n + i) } else { elem(d, i) });
+        push_word(s);
+        push_word(0);
+        total = total * size(s);
+        i = i + 1;
+    }
+    let mut seq: bool = whole && k == PROD;
+    if !whole {
+        seq = true;
+        i = 0;
+        while i < n { if elem(dom, i) != int(i + 1) { seq = false; } i = i + 1; }
+    }
+    let out: i64 = top();
+    let mut t: i64 = 0;
+    while t < total {
+        let b: i64 = top();
+        if !seq {
+            i = 0;
+            while i < n { push_word(if whole { elem(d, i) } else { elem(dom, i) }); i = i + 1; }
+        }
+        i = 0;
+        while i < n { push_word(elem(ld(work + i * 16), ld(work + i * 16 + 8))); i = i + 1; }
+        let v: i64 = make(if seq { TUP } else { FCN }, b);
+        push_word(v);
+        i = n - 1;
+        while i >= 0 {
+            let x: i64 = ld(work + i * 16 + 8) + 1;
+            if x < size(ld(work + i * 16)) { st(work + i * 16 + 8, x); break; }
+            st(work + i * 16 + 8, 0);
+            i = i - 1;
+        }
+        t = t + 1;
+    }
+    let v: i64 = make(SET, out);
+    drop_to(work);
+    v
+}
+
+// The elements of a set, as a plain set in TLC's order.
+pub fn elements(s: i64, what: &str) -> i64 {
+    if kind_of(s) == SET { return s; }
+    if !is_set(s) { return fail_with("TLC encountered a non-enumerable value for ", s, "", E_SPEC); }
+    let v: i64 = spread(s);
+    if kind_of(v) != SET {
+        failing();
+        say("TLC encountered the non-enumerable "); say(what); ch(10); show_wide(s);
+        failed(E_SPEC);
+    }
+    v
+}
+
+fn not_in(x: i64, s: i64, what: &str, class: i64) -> bool {
+    failing();
+    say("Attempted to check if "); say(what); ch(10); show_wide(x); say("\nis in the set:\n"); show_wide(s);
+    failed(class);
+    false
+}
+
+pub fn member(v: i64, s: i64) -> bool {
+    let k: i64 = kind_of(s);
+    if k == SET {
+        let n: i64 = size(s);
+        if n == 0 { return false; }
+        let x: i64 = plain(v);
+        if n <= 16 {
+            let mut i: i64 = 0;
+            while i < n {
+                if elem(s, i) == x { return true; }
+                i = i + 1;
+            }
+        }
+        return search(row(s) + 16, n, x) >= 0;
+    }
+    let kv: i64 = kind_of(v);
+    if !is_set(s) { failing(); say("Attempted to check membership in a value that is not a set:\n"); show_wide(s); failed(E_SPEC); }
+    if unordered(s) {
+        let t: i64 = elem(s, 2);
+        let mut i: i64 = 0;
+        while i < size(t) && !same(elem(t, i), v) { i = i + 1; }
+        return i < size(t);
+    }
+    if k == CUP { return member(v, elem(s, 0)) || member(v, elem(s, 1)); }
+    if k == CAP { return member(v, elem(s, 0)) && member(v, elem(s, 1)); }
+    if k == DIFF { return member(v, elem(s, 0)) && !member(v, elem(s, 1)); }
+    if k == FILTER {
+        @unsafe { FORCE_ITEM = v; }
+        return force(s) == TRUE;
+    }
+    if kv == MODEL { return if typed(v) == 0 { false } else { not_in(v, s, "the typed model value", E_SPEC) }; }
+    if k == RANGE {
+        if elem(s, 0) > elem(s, 1) { return false; }
+        if kv != INT { return not_in(v, s, "the value", E_SPEC); }
+        return v >= elem(s, 0) && v <= elem(s, 1);
+    }
+    if k == ALL {
+        if load(s) == 2 { return if kv == STR { true } else { not_in(v, s, "the value", E_VALUE) }; }
+        if kv != INT { return not_in(v, s, "the value", E_VALUE); }
+        return load(s) == 1 || v >= 0;
+    }
+    if k == UNIONS {
+        let t: i64 = elements(elem(s, 0), "set of UNION");
+        let mut i: i64 = 0;
+        while i < size(t) {
+            if member(v, elem(t, i)) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+    if k == POWER {
+        if !enumerable(v) { return not_in(v, s, "the non-enumerable value", E_SPEC); }
+        return subset(v, elem(s, 0));
+    }
+    if !is_fcn(v) {
+        return not_in(v, s, if k == RSET { "non-record" } else if k == PROD { "non-tuple" } else { "the value" }, E_SPEC);
+    }
+    let f: i64 = whole(v);
+    let n: i64 = length(f);
+    if k == SEQS || k == PROD {
+        if kind_of(f) != TUP { return if k == PROD && numbered(f) { false } else { not_in(v, s, "non-tuple", E_SPEC) }; }
+        if k == PROD && n != size(s) { return false; }
+        let mut i: i64 = 0;
+        while i < n {
+            if !member(elem(f, i), elem(s, if k == PROD { i } else { 0 })) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    if k == FSET {
+        let d: i64 = plain(elem(s, 0));
+        if kind_of(d) != SET { clash("check equality of", arguments(f), d); }
+        if n != size(d) { return false; }
+        let mut i: i64 = 0;
+        while i < n {
+            if !same(argument(f, i), elem(d, i)) { return false; }
+            i = i + 1;
+        }
+        i = 0;
+        while i < n {
+            if !member(result(f, i), elem(s, 1)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    // RSET
+    if n > 0 && kind_of(argument(f, 0)) != STR { return not_in(v, s, "non-record", E_SPEC); }
+    if n != size(s) / 2 { return false; }
+    let mut i: i64 = 0;
+    while i < n {
+        if argument(f, i) != elem(s, i) { return false; }
+        i = i + 1;
+    }
+    i = 0;
+    while i < n {
+        if !member(result(f, i), elem(s, n + i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// The domain of a function in full.
+pub fn arguments(f: i64) -> i64 {
+    if kind_of(f) == TUP { return make2(RANGE, int(1), int(size(f))); }
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < length(f) { push_word(argument(f, i)); i = i + 1; }
+    make(SET, b)
+}
+
+// Whether every argument of a function is a number.
+fn numbered(f: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < length(f) {
+        if kind_of(argument(f, i)) != INT { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn subset(a: i64, b: i64) -> bool {
+    if kind_of(a) == POWER && kind_of(b) == POWER { return subset(elem(a, 0), elem(b, 0)); }
+    let s: i64 = elements(a, "set in \\subseteq");
+    let n: i64 = size(s);
+    let mut i: i64 = 0;
+    while i < n {
+        if !member(elem(s, i), b) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// \cup, \cap and \. TLC looks at the kinds of the two sides only when it uses the result.
+pub fn combine(k: i64, a: i64, b: i64) -> i64 {
+    if k == CUP {
+        if (unordered(a) || unordered(b)) && (unordered(a) || reducible(a)) && (unordered(b) || reducible(b)) {
+            // TLC adds the elements of b that a does not have, and orders nothing yet.
+            if reducible(a) && empty(a) { return b; }
+            let t: i64 = top();
+            push_all(a);
+            let from: i64 = if unordered(b) { elem(b, 2) } else { elements(b, "set") };
+            let mut i: i64 = 0;
+            while i < size(from) {
+                let x: i64 = elem(from, i);
+                if !member(x, a) { push_word(x); }
+                i = i + 1;
+            }
+            return literal(t);
+        }
+        if reducible(a) && reducible(b) { let t: i64 = top(); push_all(a); push_all(b); return set(t); }
+        if reducible(a) && empty(a) { return b; }
+        if reducible(b) && empty(b) { return a; }
+        return if reducible(b) { make2(CUP, b, a) } else { make2(CUP, a, b) };
+    }
+    if reducible(a) || unordered(a) { return part_of(a, b, k == CAP); }
+    if k == CAP && (reducible(b) || unordered(b)) { return part_of(b, a, true); }
+    make2(k, a, b)
+}
+
+// UNION, worked out at once only for a set of plain sets.
+pub fn union_of(s: i64) -> i64 {
+    // Of sets that cannot be put in order, TLC takes the elements one after the other.
+    let t: i64 = if unordered(s) { elem(s, 2) } else { s };
+    let mut easy: bool = kind_of(t) == SET || t != s;
+    let mut i: i64 = 0;
+    while easy && i < size(t) { easy = kind_of(elem(t, i)) == SET || unordered(elem(t, i)); i = i + 1; }
+    if !easy { return make1(UNIONS, s); }
+    let rules: i64 = rules_of(s);
+    if rules != 0 { return make2(UNIONS, s, rules); }
+    let b: i64 = top();
+    i = 0;
+    while i < size(t) { push_all(elem(t, i)); i = i + 1; }
+    set(b)
+}
+
+// ---------- printing ----------
+
+fn plain_name(s: i64) -> bool {
+    let p: i64 = lex.name_text(s);
+    let n: i64 = lex.name_len(s);
+    let mut letters: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let c: i64 = mem.ldb(p + i);
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { letters = 1; }
+        else if !(c == 95 || (c >= 48 && c <= 57)) { return false; }
+        i = i + 1;
+    }
+    letters == 1
+}
+
+fn show_text(s: i64) {
+    let p: i64 = lex.name_text(s);
+    let n: i64 = lex.name_len(s);
+    let mut i: i64 = 0;
+    ch(34);
+    while i < n {
+        let c: i64 = mem.ldb(p + i);
+        if c == 34 || c == 92 { ch(92); ch(c); }
+        else if c == 10 { say("\\n"); } else if c == 9 { say("\\t"); }
+        else if c == 13 { say("\\r"); } else if c == 12 { say("\\f"); }
+        else { ch(c); }
+        i = i + 1;
+    }
+    ch(34);
+}
+
+fn show_list(v: i64, from: i64, to: i64, sep: &str) {
+    let mut i: i64 = from;
+    while i < to { if i > from { say(sep); } show(elem(v, i)); i = i + 1; }
+}
+
+// TLC lists a set of functions, tuples or records below 2000 elements, and the subsets of fewer than 7.
+// Whether the elements of a set cannot be put in order, so that TLC shows it as it is written.
+fn clashes(k: i64, v: i64) -> bool {
+    if k < CUP || k > DIFF { return false; }
+    @unsafe {
+        let trying: i64 = TRYING; let within: i64 = WITHIN; let was: i64 = UNORDERED;
+        TRYING = 1;
+        plain(v);
+        let bad: bool = TRYING == 2;
+        TRYING = trying; WITHIN = within; UNORDERED = was;
+        bad
+    }
+}
+
+fn shown_in_full(k: i64, v: i64) -> bool {
+    if k == POWER { return rough(elem(v, 0)) < 7; }
+    rough(v) < (if k == FSET || k == PROD || k == RSET { 2000 } else { 100000 })
+}
+
+fn sized(s: i64) {
+    if kind_of(s) == ALL || kind_of(s) == SEQS { fail_with("Attempted to compute the number of elements in the overridden value ", s, ".", E_VALUE); }
+    card(s);
+}
+
+// 1 while Print or ToString writes a value, which may work out functions and filters on the way.
+pub static mut WRITING: i64 = 0;
+pub static mut RULE: i64 = 0;       // a function with an endless domain, for the hook that writes it
+pub static mut RULE_HOOK: fn() -> i64 = no_hook;
+
+// Print and ToString want to know how large a set is before they write it, and list a union or a filter.
+pub fn check_printable(v: i64) {
+    let k: i64 = kind_of(v);
+    if !lazy(v) || k == ALL || k == RANGE { return; }
+    if k == CLOSURE { return; }
+    if k == FILTER || k == UNIONS || (k >= CUP && k <= DIFF) { elements(v, "set"); return; }
+    let n: i64 = size(v);
+    let mut i: i64 = if k == RSET { n / 2 } else { 0 };
+    while i < n {
+        if k <= TUP || k == SEQS { check_printable(elem(v, i)); }
+        else {
+            sized(elem(v, i));
+            if empty(elem(v, i)) { return; }
+        }
+        i = i + 1;
+    }
+}
+
+pub fn show(v: i64) {
+    let k: i64 = kind_of(v);
+    if v == NONE { say("null"); }
+    else if v == EMPTY_FCN { say("<<>>"); }
+    else if k == INT { num(load(v)); }
+    else if k == BOOL { say(if v == TRUE { "TRUE" } else { "FALSE" }); }
+    else if k == STR { show_text(load(v)); }
+    else if k == MODEL { say_name(load(v)); }
+    else if k == SET { ch(123); show_list(v, 0, size(v), ", "); ch(125); }
+    else if k == TUP { say("<<"); show_list(v, 0, size(v), ", "); say(">>"); }
+    else if k == FCN {
+        let n: i64 = length(v);
+        let mut record: bool = true;
+        let mut i: i64 = 0;
+        while i < n { let a: i64 = argument(v, i); if kind_of(a) != STR || !plain_name(load(a)) { record = false; } i = i + 1; }
+        ch(if record { 91 } else { 40 });
+        i = 0;
+        while i < n {
+            if i > 0 { say(if record { ", " } else { " @@ " }); }
+            if record { say_name(load(argument(v, i))); say(" |-> "); } else { show(argument(v, i)); say(" :> "); }
+            show(result(v, i));
+            i = i + 1;
+        }
+        ch(if record { 93 } else { 41 });
+    }
+    else if k == RANGE {
+        if load(elem(v, 0)) > load(elem(v, 1)) { say("{}"); }
+        else { show(elem(v, 0)); say(".."); show(elem(v, 1)); }
+    }
+    else if k == ALL { say(if load(v) == 0 { "Nat" } else if load(v) == 1 { "Int" } else { "STRING" }); }
+    else if @unsafe { WRITING } == 1 && (k == CLOSURE || k == FILTER) {
+        let p: i64 = plain(v);
+        if kind_of(p) != CLOSURE { show(p); }
+        else { @unsafe { RULE = p; let f: fn() -> i64 = RULE_HOOK; f(); } }
+    }
+    // Working out a function or a filter could fail in the middle of an error message.
+    else if k == CLOSURE { say("[a function that is not worked out]"); }
+    else if k == FILTER { say("{a set that is not worked out}"); }
+    else if (@unsafe { WRITING } == 1 || !holds_rule(v, 0)) && listable(v) && shown_in_full(k, v) && !clashes(k, v) { show(plain(v)); }
+    else if k == POWER {
+        let b: i64 = kind_of(elem(v, 0));
+        let wrapped: bool = b == RANGE || (b >= CUP && b <= DIFF);
+        say(if wrapped { "SUBSET (" } else { "SUBSET " }); show(elem(v, 0));
+        if wrapped { ch(41); }
+    }
+    else if k == SEQS { say("Seq("); show(elem(v, 0)); ch(41); }
+    else if k == FSET { ch(91); show(elem(v, 0)); say(" -> "); show(elem(v, 1)); ch(93); }
+    else if k == RSET {
+        let n: i64 = size(v) / 2;
+        let mut i: i64 = 0;
+        ch(91);
+        while i < n { if i > 0 { say(", "); } say_name(load(elem(v, i))); say(": "); show(elem(v, n + i)); i = i + 1; }
+        ch(93);
+    }
+    else if k == PROD { ch(40); show_list(v, 0, size(v), " \\X "); ch(41); }
+    else if unordered(v) {
+        let t: i64 = elem(v, 2);
+        let mut i: i64 = 0;
+        ch(123);
+        while i < size(t) { if i > 0 { say(", "); } show(elem(t, i)); i = i + 1; }
+        ch(125);
+    }
+    else if k == CUP || k == CAP || k == DIFF {
+        show_side(elem(v, 0));
+        say(if k == CUP { " \\cup " } else if k == CAP { " \\cap " } else { " \\ " });
+        show_side(elem(v, 1));
+    }
+    else { say("UNION "); show(elem(v, 0)); }
+}
+fn show_side(v: i64) { if kind_of(v) == ALL { show(v); } else { ch(40); show(v); ch(41); } }
+
+fn width(v: i64) -> i64 {
+    let m: i64 = mem.hold();
+    show(v);
+    let n: i64 = mem.out_len() - m;
+    mem.out_cut(m);
+    mem.release();
+    n
+}
+
+fn new_line(pad: i64) {
+    ch(10);
+    let mut i: i64 = 0;
+    while i < pad { ch(32); i = i + 1; }
+}
+
+// Prints a value in at most 80 columns where it can, broken into lines by TLC's rules.
+// TLC reads its own text back to break it, and leaves it on one line when it holds something it cannot read.
+pub fn show_wide(v: i64) {
+    let m: i64 = mem.hold();
+    show(v);
+    let n: i64 = mem.out_len();
+    let mut strange: bool = false;
+    let mut i: i64 = m;
+    while i + 1 < n && !strange {
+        strange = mem.out_byte(i) == 92 && (mem.out_byte(i + 1) == 34 || mem.out_byte(i + 1) == 88 || mem.out_byte(i + 1) == 105);
+        i = i + 1;
+    }
+    if n - m > 80 && !strange { mem.out_cut(m); lay_out(v, 80, 0, 0); }
+    mem.release();
+}
+
+// room is what is left of the line, kept what must follow the value on its last line.
+fn lay_out(x: i64, room: i64, kept: i64, pad: i64) {
+    if width(x) <= room - kept || kind_of(x) < SET || kind_of(x) == RANGE { show(x); return; }
+    if kind_of(x) > TUP && kind_of(x) != CLOSURE && kind_of(x) != FILTER && (!listable(x) || !shown_in_full(kind_of(x), x)) { show(x); return; }
+    // Nothing may be worked out while a message is written, because it could fail.
+    if kind_of(x) > TUP && @unsafe { SAYING } == 1 { show(x); return; }
+    let v: i64 = if kind_of(x) <= TUP { x } else { plain(x) };
+    let k: i64 = kind_of(v);
+    if k != SET && k != TUP && k != FCN { show(x); return; }
+    if k == FCN { lay_out_pairs(v, room - 2, kept + 2, pad + 2); return; }
+    let edge: i64 = if k == SET { 2 } else { 3 };
+    say(if k == SET { "{ " } else { "<< " });
+    let n: i64 = size(v);
+    let mut i: i64 = 0;
+    while i < n {
+        lay_out(elem(v, i), room - edge, if i < n - 1 { 1 } else { kept + edge }, pad + edge);
+        if i < n - 1 { ch(44); new_line(pad + edge); }
+        i = i + 1;
+    }
+    say(if k == SET { " }" } else { " >>" });
+}
+
+fn lay_out_pairs(f: i64, room: i64, kept: i64, pad: i64) {
+    let n: i64 = length(f);
+    let mut record: bool = true;
+    let mut i: i64 = 0;
+    while i < n { let a: i64 = argument(f, i); if kind_of(a) != STR || !plain_name(load(a)) { record = false; } i = i + 1; }
+    let between: i64 = if record { 4 } else { 3 };
+    say(if record { "[ " } else { "( " });
+    i = 0;
+    while i < n {
+        let a: i64 = argument(f, i);
+        let r: i64 = result(f, i);
+        let after: i64 = if i == n - 1 { kept } else if record { 1 } else { 3 };
+        let first: i64 = if record { lex.name_len(load(a)) } else { width(a) };
+        let flat: bool = first + between + 1 + width(r) + after <= room;
+        if record { say_name(load(a)); } else if flat { show(a); } else { lay_out(a, room, kept + between, pad); }
+        say(if record { " |->" } else { " :>" });
+        if flat { ch(32); show(r); }
+        else {
+            new_line(pad + 4);
+            lay_out(r, room - 4, after, pad + 4);
+        }
+        if i < n - 1 { say(if record { "," } else { " @@" }); new_line(pad); }
+        i = i + 1;
+    }
+    say(if record { " ]" } else { " )" });
+}

@@ -1,0 +1,220 @@
+// The order in which TLC has the variables. It takes them out of a java.util.Hashtable of all names that the checked module
+// knows, so the order hangs on the hashes of the names, on how many there are, and on when the table grew. This module adds
+// the names as TLC's parser does (Generator.generateModule and Context.mergeExtendContext) and moves them as Hashtable does.
+
+mod mem;
+mod lex;
+mod parse;
+mod resolve;
+use mem.{ld, st, arr, cnt, cut, at, put, add, say, num, ch};
+use parse.{item};
+
+// The names of a module in the order in which they were added, four words for each: the name, or MODULE more for that of an
+// inner module; what it is; 1 when LOCAL; the list of the module that an assumption or theorem was first defined in.
+const NAME: i64 = 4;
+const VARIABLE: i64 = 1; const CONSTANT: i64 = 2; const OPERATOR: i64 = 3; const INSTANCE: i64 = 4; const FACT: i64 = 5; const INNER: i64 = 6;
+const MODULE: i64 = 1099511627776;
+
+static mut LISTS: i64 = 0;      // [module, its names]
+static mut AROUND: i64 = 0;     // the lists of the modules around the present one
+
+// The names in a list: a hash table of [list, name].
+static mut TABLE: i64 = 0; static mut MASK: i64 = 0; static mut USED: i64 = 0;
+fn place(list: i64, s: i64) -> i64 {
+    @unsafe {
+        let mut q: i64 = (s * 40503 + (s >> 40) * 77 + (list >> 3) * 9973) & MASK;
+        while ld(TABLE + q * 16) != 0 && (ld(TABLE + q * 16) != list || ld(TABLE + q * 16 + 8) != s) { q = (q + 1) & MASK; }
+        TABLE + q * 16
+    }
+}
+fn has(list: i64, s: i64) -> bool { ld(place(list, s)) != 0 }
+fn grow() {
+    @unsafe {
+        let old: i64 = TABLE;
+        let n: i64 = MASK + 1;
+        TABLE = mem.pages(n * 64); MASK = n * 4 - 1;
+        let mut i: i64 = 0;
+        while i < n {
+            if ld(old + i * 16) != 0 { let p: i64 = place(ld(old + i * 16), ld(old + i * 16 + 8)); st(p, ld(old + i * 16)); st(p + 8, ld(old + i * 16 + 8)); }
+            i = i + 1;
+        }
+        mem.unmap(old, n * 16);
+    }
+}
+fn put_in(list: i64, s: i64, what: i64, local: i64, origin: i64) {
+    @unsafe {
+        let p: i64 = place(list, s);
+        st(p, list); st(p + 8, s);
+        add(list, s); add(list, what); add(list, local); add(list, origin);
+        USED = USED + 1;
+        if USED * 2 > MASK { grow(); }
+    }
+}
+// A module declares or defines a name. One that it knows already, also from a module around it, is not added again.
+fn define(list: i64, s: i64, what: i64, local: i64, origin: i64) {
+    @unsafe {
+        if has(list, s) { return; }
+        let mut i: i64 = 0;
+        while i < cnt(AROUND) { if has(at(AROUND, i), s) { return; } i = i + 1; }
+    }
+    put_in(list, s, what, local, origin);
+}
+
+// Whether a module has no CONSTANT and no VARIABLE.
+fn is_free(list: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < cnt(list) { if at(list, i + 1) == VARIABLE || at(list, i + 1) == CONSTANT { return false; } i = i + NAME; }
+    true
+}
+
+fn names_of(m: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(LISTS) { if at(LISTS, i) == m { return at(LISTS, i + 1); } i = i + 2; }
+        let list: i64 = arr(0);
+        add(LISTS, m); add(LISTS, list);
+        let known: i64 = resolve.standard_names(m);
+        if known != 0 {
+            i = 0;
+            while i < cnt(known) { put_in(list, at(known, i), OPERATOR, 0, list); i = i + 1; }
+        } else {
+            // A module that stands in a file of its own sees nothing of the one that needs it.
+            let around: i64 = AROUND;
+            AROUND = arr(0);
+            go_through(resolve.module_of(m), list);
+            AROUND = around;
+        }
+        list
+    }
+}
+
+fn go_through(m: i64, list: i64) {
+    let mut i: i64 = 0;
+    while i < ld(m + parse.M_EXTS) {
+        let other: i64 = names_of(item(ld(m + parse.M_EXT), i));
+        let mut j: i64 = 0;
+        while j < cnt(other) {
+            if at(other, j + 2) == 0 && !has(list, at(other, j)) { put_in(list, at(other, j), at(other, j + 1), 0, at(other, j + 3)); }
+            j = j + NAME;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < ld(m + parse.M_COUNT) {
+        let u: i64 = ld(m + parse.M_UNITS) + i * 24;
+        let k: i64 = ld(u);
+        let x: i64 = ld(u + 8);
+        let y: i64 = ld(u + 16);
+        if k == parse.U_CONST { define(list, x, CONSTANT, 0, list); }
+        else if k == parse.U_VAR { define(list, x, VARIABLE, 0, list); }
+        else if k == parse.U_REC { define(list, x, OPERATOR, 0, list); }
+        else if k == parse.U_ASSUME || k == parse.U_THEOREM { if y != 0 { define(list, y, FACT, 0, list); } }
+        else if k == parse.U_INSTANCE { take_instance(names_of(ld(x)), list, y); }
+        else if k == parse.U_DEF && ld(x + parse.D_INST) != 0 { name_instance(names_of(ld(ld(x + parse.D_INST))), list, ld(x + parse.D_NAME), ld(x + parse.D_LOCAL)); }
+        else if k == parse.U_DEF { define(list, ld(x + parse.D_NAME), OPERATOR, ld(x + parse.D_LOCAL), list); }
+        else if k == parse.U_MODULE {
+            let inner: i64 = arr(0);
+            @unsafe {
+                add(LISTS, ld(x + parse.M_NAME)); add(LISTS, inner);
+                add(AROUND, list);
+                go_through(x, inner);
+                cut(AROUND, cnt(AROUND) - 1);
+            }
+            define(list, ld(x + parse.M_NAME) + MODULE, INNER, 0, list);
+        }
+        i = i + 1;
+    }
+}
+
+// INSTANCE M by itself. The name of an instance inside M is left out, but not the names behind its !. A theorem that M has from
+// a module without parameters is forgotten when M has some.
+fn take_instance(other: i64, list: i64, local: i64) {
+    let free: bool = is_free(other);
+    let mut j: i64 = 0;
+    while j < cnt(other) {
+        let what: i64 = at(other, j + 1);
+        let origin: i64 = at(other, j + 3);
+        if at(other, j + 2) == 0 && (what == OPERATOR || what == FACT) {
+            let kept: bool = free || is_free(origin);
+            if what == OPERATOR || free || !kept || local == 1 { define(list, at(other, j), what, local, if free || kept && what == OPERATOR { origin } else { list }); }
+        }
+        j = j + NAME;
+    }
+}
+// N == INSTANCE M
+fn name_instance(other: i64, list: i64, n: i64, local: i64) {
+    let mut j: i64 = 0;
+    while j < cnt(other) {
+        let what: i64 = at(other, j + 1);
+        if at(other, j + 2) == 0 && (what == OPERATOR || what == INSTANCE || what == FACT) { define(list, lex.joined(n, at(other, j)), what, local, list); }
+        j = j + NAME;
+    }
+    define(list, n, INSTANCE, local, list);
+}
+
+// ---------- the table ----------
+
+const OWN_NAMES: i64 = 72;      // of TLA+ itself, which come first
+
+// String.hashCode, without the sign as Hashtable uses it
+fn hash(s: i64) -> i64 {
+    let mut h: i64 = 0;
+    let mut i: i64 = 0;
+    while i < lex.name_len(s) { h = (h * 31 + mem.ldb(lex.name_text(s) + i)) & 4294967295; i = i + 1; }
+    h & 2147483647
+}
+
+// Only the variables are followed: what else is in a chain does not change their order. They are listed as an enumeration
+// gives them, from the last bucket to the first and each chain from its head on.
+static mut ROW: i64 = 0;
+static mut SIZE: i64 = 0;       // how many buckets
+// Puts a name at the head of its chain.
+fn chain(row: i64, s: i64) {
+    let bucket: i64 = hash(s) % @unsafe { SIZE };
+    let mut i: i64 = cnt(row);
+    add(row, s);
+    while i > 0 && hash(at(row, i - 1)) % @unsafe { SIZE } <= bucket { put(row, i, at(row, i - 1)); i = i - 1; }
+    put(row, i, s);
+}
+fn rehash() {
+    @unsafe {
+        SIZE = SIZE * 2 + 1;
+        let old: i64 = ROW;
+        ROW = arr(0);
+        let mut i: i64 = 0;
+        while i < cnt(old) { chain(ROW, at(old, i)); i = i + 1; }
+    }
+}
+static mut COUNT: i64 = 0;
+// The variables of the checked module by their number.
+pub fn order() -> i64 {
+    @unsafe {
+        LISTS = arr(0); AROUND = arr(0);
+        TABLE = mem.pages(65536); MASK = 4095; USED = 0;
+        let list: i64 = names_of(resolve.MAIN_NAME);
+        ROW = arr(0); SIZE = 11; COUNT = 0;
+        let own: i64 = OWN_NAMES;
+        while COUNT < own + cnt(list) / NAME {
+            if COUNT >= SIZE * 3 / 4 { rehash(); }
+            if COUNT >= own && at(list, (COUNT - own) * NAME + 1) == VARIABLE { chain(ROW, at(list, (COUNT - own) * NAME)); }
+            COUNT = COUNT + 1;
+        }
+        let r: i64 = arr(0);
+        let mut i: i64 = cnt(ROW);
+        while i > 0 {
+            i = i - 1;
+            let mut v: i64 = 0;
+            while v < cnt(resolve.VARS) { if at(resolve.VARS, v) == at(ROW, i) { add(r, v); } v = v + 1; }
+        }
+        r
+    }
+}
+
+// For test/names.py: how many names there are, and the variables.
+pub fn show() {
+    let r: i64 = order();
+    say("NAMES "); num(@unsafe { COUNT });
+    let mut i: i64 = 0;
+    while i < cnt(r) { ch(32); lex.say_name(at(@unsafe { resolve.VARS }, at(r, i))); i = i + 1; }
+    ch(10);
+}

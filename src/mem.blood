@@ -1,0 +1,261 @@
+// Raw memory: a permanent arena, growable word arrays, and a buffered output.
+// Blood never frees a local Vec, so nothing that runs during the search may create one.
+
+bridge "C" Libc {
+    fn mmap(addr: i64, length: i64, prot: i32, flags: i32, fd: i32, offset: i64) -> i64;
+    fn mremap(addr: i64, old: i64, new: i64, flags: i32) -> i64;
+    fn write(fd: i32, p: i64, n: i64) -> i64;
+    // A &str is passed as pointer then length, which completes memcpy's argument list.
+    fn memcpy(dst: i64, s: &str) -> i64;
+    fn _exit(code: i32);
+    fn open(path: i64, flags: i32) -> i32;
+    fn read(fd: i32, p: i64, n: i64) -> i64;
+    fn getrlimit(what: i32, p: i64) -> i32;
+    fn setrlimit(what: i32, p: i64) -> i32;
+    fn mprotect(p: i64, n: i64, prot: i32) -> i32;
+    fn madvise(p: i64, n: i64, what: i32) -> i32;
+    fn munmap(p: i64, n: i64) -> i32;
+    fn clock_gettime(which: i32, p: i64) -> i32;
+}
+
+pub fn ld(p: i64) -> i64 { @unsafe { *(p as usize as *mut i64) } }
+pub fn st(p: i64, x: i64) { @unsafe { *(p as usize as *mut i64) = x; } }
+pub fn ldb(p: i64) -> i64 { @unsafe { *(p as usize as *mut u8) as i64 } }
+pub fn stb(p: i64, x: i64) { @unsafe { *(p as usize as *mut u8) = x as u8; } }
+
+// Asks the kernel for zeroed pages. MAP_NORESERVE keeps large scratch areas free until touched.
+pub fn pages(bytes: i64) -> i64 {
+    @unsafe {
+        let p: i64 = Libc.mmap(0, bytes, 3, 16418, -1, 0);
+        if p == -1 { no_memory(); }
+        p
+    }
+}
+
+pub fn unmap(p: i64, n: i64) { @unsafe { Libc.munmap(p, n); } }
+
+// 2 MB pages, for memory that is read in no order. Without them the program is only slower.
+pub fn huge(p: i64, n: i64) { @unsafe { Libc.madvise(p, n, 14); } }
+
+// Fills pages in at once that will be written soon. An older kernel does not know this, and is only slower.
+pub fn ready(p: i64, n: i64) { @unsafe { Libc.madvise(p, n, 23); } }
+
+// Pages are written or run, never both.
+pub fn runnable(p: i64, n: i64, yes: bool) {
+    @unsafe {
+        if Libc.mprotect(p, n, if yes { 5 } else { 3 }) != 0 { say("Error: the system does not let memory be run.\n"); quit(1); }
+    }
+}
+
+pub fn no_memory() {
+    say("Error: out of memory.\n");
+    quit(1);
+}
+
+// Nanoseconds on a clock that only goes forward.
+pub fn now() -> i64 {
+    let p: i64 = grab(2);
+    @unsafe { Libc.clock_gettime(1, p); }
+    ld(p) * 1000000000 + ld(p + 8)
+}
+
+// Lets the stack grow to 120 MB, which the kernel leaves free below the mapped memory.
+pub fn deep_stack() {
+    let p: i64 = grab(2);
+    @unsafe {
+        if Libc.getrlimit(3, p) != 0 { return; }
+        let hard: i64 = ld(p + 8);
+        if ld(p) == -1 || ld(p) > 125829120 { return; }
+        st(p, if hard == -1 || hard > 125829120 { 125829120 } else { hard });
+        Libc.setrlimit(3, p);
+    }
+}
+
+static mut ARENA: i64 = 0;
+static mut ARENA_END: i64 = 0;
+
+// Permanent zeroed words.
+pub fn grab(words: i64) -> i64 {
+    @unsafe {
+        let bytes: i64 = words * 8;
+        if ARENA + bytes > ARENA_END {
+            if bytes > 262144 { return pages(bytes); }
+            ARENA = pages(1048576);
+            ARENA_END = ARENA + 1048576;
+        }
+        let p: i64 = ARENA;
+        ARENA = p + bytes;
+        p
+    }
+}
+
+// Growable array handle: [base, length, capacity in words].
+pub fn arr(cap: i64) -> i64 {
+    let h: i64 = grab(3);
+    let c: i64 = if cap < 512 { 512 } else { cap };
+    st(h, pages(c * 8));
+    st(h + 16, c);
+    h
+}
+pub fn cnt(h: i64) -> i64 { ld(h + 8) }
+pub fn cut(h: i64, n: i64) { st(h + 8, n); }
+pub fn at(h: i64, i: i64) -> i64 { ld(ld(h) + i * 8) }
+pub fn put(h: i64, i: i64, x: i64) { st(ld(h) + i * 8, x); }
+
+pub fn room(h: i64, words: i64) {
+    let need: i64 = ld(h + 8) + words;
+    let cap: i64 = ld(h + 16);
+    if need <= cap { return; }
+    let mut c: i64 = cap * 2;
+    while c < need { c = c * 2; }
+    @unsafe {
+        let p: i64 = Libc.mremap(ld(h), cap * 8, c * 8, 1);
+        if p == -1 { no_memory(); }
+        st(h, p);
+    }
+    st(h + 16, c);
+}
+
+pub fn add(h: i64, x: i64) {
+    let n: i64 = ld(h + 8);
+    if n == ld(h + 16) { room(h, 1); }
+    st(ld(h) + n * 8, x);
+    st(h + 8, n + 1);
+}
+
+// Output. Text collects in a byte buffer, so a caller can also read back what it wrote.
+static mut OUT: i64 = 0;
+static mut OUT_LEN: i64 = 0;
+static mut OUT_CAP: i64 = 0;
+static mut HOLD: i64 = 0;
+static mut PLACE: i64 = 0;      // how far into the output the buffer starts
+static mut SENT: i64 = 0;       // how much of the output has been written
+
+fn out_room(n: i64) {
+    @unsafe {
+        if OUT_CAP == 0 {
+            OUT = pages(65536);
+            OUT_CAP = 65536;
+        }
+        if OUT_LEN + n > OUT_CAP {
+            if HOLD == 0 { flush(); }
+            let mut c: i64 = OUT_CAP;
+            while OUT_LEN + n > c { c = c * 2; }
+            if c > OUT_CAP {
+                let p: i64 = Libc.mremap(OUT, OUT_CAP, c, 1);
+                if p == -1 { Libc._exit(1); }
+                OUT = p;
+                OUT_CAP = c;
+            }
+        }
+    }
+}
+
+pub fn flush() {
+    @unsafe {
+        let mut done: i64 = if SENT - PLACE < OUT_LEN { SENT - PLACE } else { OUT_LEN };
+        while done < OUT_LEN {
+            let k: i64 = Libc.write(1, OUT + done, OUT_LEN - done);
+            if k <= 0 { Libc._exit(1); }
+            done = done + k;
+        }
+        PLACE = PLACE + OUT_LEN;
+        if PLACE > SENT { SENT = PLACE; }
+        OUT_LEN = 0;
+    }
+}
+
+// A search that starts again writes the same output again. After again(place()) what was written since
+// then is dropped until something new comes.
+pub fn place() -> i64 { @unsafe { PLACE + OUT_LEN } }
+pub fn again(p: i64) { flush(); @unsafe { PLACE = p; } }
+
+pub fn ch(c: i64) {
+    out_room(1);
+    @unsafe {
+        stb(OUT + OUT_LEN, c);
+        OUT_LEN = OUT_LEN + 1;
+    }
+}
+
+pub fn say(s: &str) {
+    let n: i64 = str_len(s);
+    out_room(n);
+    @unsafe {
+        Libc.memcpy(OUT + OUT_LEN, s);
+        OUT_LEN = OUT_LEN + n;
+    }
+}
+
+pub fn num(x: i64) {
+    if x < 0 {
+        ch(45);
+        if x < -9 { num(0 - x / 10); }
+        ch(48 - x % 10);
+        return;
+    }
+    if x > 9 { num(x / 10); }
+    ch(48 + x % 10);
+}
+
+// Between hold and release the buffer is not written out, so positions in it stay valid.
+pub fn hold() -> i64 { @unsafe { HOLD = HOLD + 1; OUT_LEN } }
+pub fn release() { @unsafe { HOLD = HOLD - 1; } }
+pub fn holds() -> i64 { @unsafe { HOLD } }
+pub fn hold_again(n: i64) { @unsafe { HOLD = n; } }
+pub fn out_len() -> i64 { @unsafe { OUT_LEN } }
+pub fn out_cut(n: i64) { @unsafe { OUT_LEN = n; } }
+pub fn out_byte(i: i64) -> i64 { @unsafe { ldb(OUT + i) } }
+
+fn nothing() -> i64 { 0 }
+static mut AT_QUIT: fn() -> i64 = nothing;
+static mut QUITS_WITH: bool = false;
+// Has f write what comes after everything else.
+pub fn at_quit(f: fn() -> i64) { @unsafe { AT_QUIT = f; QUITS_WITH = true; } }
+
+pub fn quit(code: i64) {
+    @unsafe {
+        if QUITS_WITH {
+            QUITS_WITH = false;
+            let last: fn() -> i64 = AT_QUIT;
+            last();
+        }
+        flush();
+        Libc._exit(code as i32);
+    }
+}
+
+// Copies text to permanent memory and returns its address. The length is str_len(s).
+pub fn keep(s: &str) -> i64 {
+    let p: i64 = grab(str_len(s) / 8 + 1);
+    @unsafe { Libc.memcpy(p, s); }
+    p
+}
+
+// Reads the file whose path is the output buffer from position m on.
+// Returns [address, length] followed by zero bytes, or 0 when it cannot be read.
+pub fn load_file(m: i64) -> i64 {
+    ch(0);
+    @unsafe {
+        let fd: i32 = Libc.open(OUT + m, 0);
+        if fd < 0 { return 0; }
+        let mut size: i64 = 65536;
+        let mut p: i64 = pages(size);
+        let mut n: i64 = 0;
+        loop {
+            if n + 4096 > size {
+                p = Libc.mremap(p, size, size * 2, 1);
+                if p == -1 { no_memory(); }
+                size = size * 2;
+            }
+            let k: i64 = Libc.read(fd, p + n, size - n - 64);
+            if k < 0 { return 0; }
+            if k == 0 { break; }
+            n = n + k;
+        }
+        let r: i64 = grab(2);
+        st(r, p);
+        st(r + 8, n);
+        r
+    }
+}

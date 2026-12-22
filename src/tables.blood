@@ -1,0 +1,322 @@
+// What a Blood function works out for generated code is remembered by what it was given: some words of bits. The code
+// looks in the one place where the answer is first looked for, and calls only when something else is there. That is
+// right because rows of the value store never change or move to another place in it, and equal values have one row.
+//
+// A table begins with [its slots, 64 - log2 of how many, words of a key, what is worked out, answers in it, how many slots, the
+// last answer, the tag and the key that are asked for]. A slot is [tag, key, answer]. The upper bits of the tag choose
+// it, its lowest bit is 1, and 0 is an empty slot. A second answer for one slot goes into the next one that is free.
+
+mod mem;
+mod ctx;
+mod lex;
+mod value;
+mod eval;
+mod shape;
+mod tape;
+mod x64;
+mod link;
+mod drive;
+mod code;
+use mem.{ld, st, grab};
+use value.{NONE, lazy, make1, EMPTY_TUP};
+use tape.{two, int};
+use code.{words, ask, ask_if, a_of, b_of, c_of, part, is_known};
+
+const T_SLOTS: i64 = 0; const T_SHIFT: i64 = 8; const T_KEYS: i64 = 16; pub const T_WHAT: i64 = 24; const T_COUNT: i64 = 32; const T_SIZE: i64 = 40;
+const T_ANSWER: i64 = 48; const T_TAG: i64 = 56;
+pub const T_OWN: i64 = 64;      // a word for whoever made the table
+pub const T_KEY: i64 = 128;
+pub const MOST_KEYS: i64 = 16;
+const FIRST_SIZE: i64 = 512;
+const MOST_BYTES: i64 = 268435456;      // of one table. What finds no room there is worked out each time
+const MULTIPLIER: i64 = -7046029254386353131;
+const UNDECIDED: i64 = -1;
+
+fn live() -> bool { @unsafe { code.LIVE } }
+
+static mut NO_SLOTS: i64 = 0;       // two empty slots, for a table that nobody has asked yet
+// A table for keys of k words. A slow answer comes from WORK, which finds the table in SITE.
+pub fn new_table(what: i64, k: i64) -> i64 {
+    @unsafe {
+        if NO_SLOTS == 0 { NO_SLOTS = grab((MOST_KEYS + 2) * 2); }
+        let t: i64 = grab(T_KEY / 8 + k);
+        st(t, NO_SLOTS); st(t + T_SHIFT, 63); st(t + T_KEYS, k); st(t + T_WHAT, what);
+        t
+    }
+}
+
+pub fn answers_in(t: i64) -> i64 { ld(t + T_COUNT) }
+pub fn key_words(t: i64) -> i64 { ld(t + T_KEYS) }
+
+// ---------- the slots ----------
+
+fn slot_bytes(t: i64) -> i64 { (ld(t + T_KEYS) + 2) * 8 }
+fn slot_at(t: i64, q: i64) -> i64 { ld(t) + q * slot_bytes(t) }
+fn first_slot(t: i64, tag: i64) -> i64 { tape.fold(tape.SHR, tag, ld(t + T_SHIFT)) }
+fn next_slot(t: i64, q: i64) -> i64 { (q + 1) & (ld(t + T_SIZE) - 1) }
+fn has_key(p: i64, t: i64) -> bool {
+    let k: i64 = ld(t + T_KEYS);
+    if ld(p) != ld(t + T_TAG) { return false; }
+    let mut i: i64 = 0;
+    while i < k && ld(p + 8 + i * 8) == ld(t + T_KEY + i * 8) { i = i + 1; }
+    i == k
+}
+// Whether the answer is there. It changes places with the one in the first slot, where the code will find it. All slots
+// between the two are used, so both are still found.
+fn found(t: i64) -> bool {
+    if ld(t + T_SIZE) == 0 { return false; }
+    let mut q: i64 = first_slot(t, ld(t + T_TAG));
+    let first: i64 = slot_at(t, q);
+    while ld(slot_at(t, q)) != 0 {
+        let p: i64 = slot_at(t, q);
+        if has_key(p, t) {
+            let n: i64 = slot_bytes(t);
+            st(t + T_ANSWER, ld(p + n - 8));
+            let mut i: i64 = 0;
+            while i < n { let x: i64 = ld(p + i); st(p + i, ld(first + i)); st(first + i, x); i = i + 8; }
+            return true;
+        }
+        q = next_slot(t, q);
+    }
+    false
+}
+fn free_slot(t: i64, tag: i64) -> i64 {
+    let mut q: i64 = first_slot(t, tag);
+    while ld(slot_at(t, q)) != 0 { q = next_slot(t, q); }
+    slot_at(t, q)
+}
+// Makes room for one more answer. Returns false when the table is as large as it may get.
+fn room(t: i64) -> bool {
+    let size: i64 = ld(t + T_SIZE);
+    let n: i64 = slot_bytes(t);
+    if (ld(t + T_COUNT) + 1) * 2 <= size { return true; }
+    let more: i64 = if size == 0 { FIRST_SIZE } else { size * 4 };
+    if more * n > MOST_BYTES { return false; }
+    let old: i64 = ld(t);
+    st(t, mem.pages(more * n)); st(t + T_SIZE, more); st(t + T_SHIFT, 64 - shape.width(more));
+    if more * n >= 2097152 { mem.huge(ld(t), more * n); }
+    let mut p: i64 = old;
+    while p < old + size * n {
+        if ld(p) != 0 { let q: i64 = free_slot(t, ld(p)); let mut i: i64 = 0; while i < n { st(q + i, ld(p + i)); i = i + 8; } }
+        p = p + n;
+    }
+    if size > 0 { mem.unmap(old, size * n); }
+    true
+}
+fn add_answer(t: i64) {
+    if !room(t) { return; }
+    let k: i64 = ld(t + T_KEYS);
+    let p: i64 = free_slot(t, ld(t + T_TAG));
+    let mut i: i64 = 0;
+    st(p, ld(t + T_TAG));
+    while i < k { st(p + 8 + i * 8, ld(t + T_KEY + i * 8)); i = i + 1; }
+    st(p + 8 + k * 8, ld(t + T_ANSWER));
+    st(t + T_COUNT, ld(t + T_COUNT) + 1);
+}
+
+// ---------- the calls ----------
+
+fn nobody() -> i64 { 0 }
+pub static mut WORK: fn() -> i64 = nobody;
+pub static mut SITE: i64 = 0;
+static mut ASKED: i64 = 0;          // holds the table that a call is about
+static mut IN_STEP: i64 = 0; static mut IN_TEST: i64 = 0;   // the addresses of the two functions below
+static mut ATTEMPT: i64 = 0;
+
+fn answer() -> i64 {
+    @unsafe {
+        let t: i64 = ld(ASKED);
+        if found(t) { return 0; }
+        drive.HELPER_CALLS = drive.HELPER_CALLS + 1;
+        let area: i64 = eval.area();
+        let ranks: i64 = lex.ranks();
+        let written: i64 = mem.out_len();
+        SITE = t;
+        let f: fn() -> i64 = WORK;
+        // One that fails does not come back here.
+        let failed: i64 = FAILED + (ld(t + T_WHAT) - EXPRESSION) * 8;
+        st(failed, ld(failed) + 1);
+        st(t + T_ANSWER, f());
+        // What prints or makes a string has to be seen each time, so it is no answer to remember.
+        if lex.ranks() != ranks || mem.out_len() != written { link.leave(); }
+        eval.area_back(area);
+        st(failed, ld(failed) - 1);
+        add_answer(t);
+    }
+    0
+}
+// For -stats: the calls without an answer. Each is a state that the evaluator does.
+static mut FAILED: i64 = 0;
+static mut SAY_MORE: fn() -> i64 = nobody;
+fn say_stats() -> i64 {
+    @unsafe {
+        let f: fn() -> i64 = SAY_MORE;
+        f();
+        let mut i: i64 = 0;
+        while i < MOST_OPERATIONS + 2 {
+            if ld(FAILED + i * 8) > 0 { mem.say("Engine: "); mem.num(ld(FAILED + i * 8)); mem.say(" helper calls without an answer, operation "); mem.num(i + EXPRESSION); mem.ch(10); }
+            i = i + 1;
+        }
+    }
+    0
+}
+// Expand can be left at any place.
+fn in_step() -> i64 { answer() }
+// The lookup cannot, because its cursor is in registers. So what fails here is undecided, and the code asks. Nothing is
+// remembered then.
+fn in_test() -> i64 {
+    @unsafe { if drive.run(ATTEMPT, drive.TRYING) != ctx.DONE { st(ld(ASKED) + T_ANSWER, UNDECIDED); } }
+    0
+}
+
+// The operations that look a key up. A call may leave in place of returning, so this counts as a place that asks. It
+// keeps every register. Returns the answer, or 0 after an ask.
+pub fn looked_up(t: i64, keys: i64) -> i64 {
+    @unsafe {
+        if !live() { return 0; }
+        code.flush();
+        code.EFFECTS = code.EFFECTS + 1; code.QUESTIONS = code.QUESTIONS + 1; code.CUT_OFF = true;
+        let k: i64 = ld(t + T_KEYS);
+        let mut h: i64 = ld(keys);
+        let mut i: i64 = 1;
+        while i < k { h = two(tape.MUL, h, int(MULTIPLIER)); h = two(tape.XOR, two(tape.XOR, h, two(tape.SHR, h, int(32))), ld(keys + i * 8)); i = i + 1; }
+        h = two(tape.MUL, two(tape.XOR, h, two(tape.SHR, h, int(32))), int(MULTIPLIER));
+        let tag: i64 = two(tape.OR, h, int(1));
+        let at: i64 = int(t);
+        // The table may move at each call, so its place is read each time.
+        let slot: i64 = two(tape.ADD, tape.emit(tape.AT, at, 0, T_SLOTS), two(tape.MUL, two(tape.SHR, h, tape.emit(tape.AT, at, 0, T_SHIFT)), int(slot_bytes(t))));
+        let mut other: i64 = two(tape.XOR, tape.emit(tape.AT, slot, 0, 0), tag);
+        i = 0;
+        while i < k { other = two(tape.OR, other, two(tape.XOR, tape.emit(tape.AT, slot, 0, 8 + i * 8), ld(keys + i * 8))); i = i + 1; }
+        let answer: i64 = tape.emit(tape.CELL, tape.emit(tape.AT, slot, 0, 8 + k * 8), 0, 0);
+        let on: i64 = tape.label();
+        tape.branch(tape.EQ, other, int(0), on);
+        tape.emit(tape.PUT, int(ASKED), at, 0);
+        tape.emit(tape.PUT, at, tag, T_TAG);
+        i = 0;
+        while i < k { tape.emit(tape.PUT, at, ld(keys + i * 8), T_KEY + i * 8); i = i + 1; }
+        tape.emit(tape.SLOW, 0, 0, if code.TESTING { IN_TEST } else { IN_STEP });
+        tape.emit(tape.SET, answer, tape.emit(tape.AT, at, 0, T_ANSWER), 0);
+        tape.here(on);
+        let r: i64 = tape.emit(tape.ADD, answer, int(0), 0);
+        if code.TESTING { ask_if(tape.EQ, r, int(UNDECIDED), code.Q_KINDS); }
+        if live() { r } else { 0 }
+    }
+}
+pub fn no_keys(k: i64) -> i64 { let r: i64 = words(k); let mut i: i64 = 0; while i < k { st(r + i * 8, int(0)); i = i + 1; } r }
+
+// The answer to an operation on two numbers below 2^32 and, when c is not 0, a third number. Its table stays for the next
+// search too, because rows stay where they are for the whole run.
+const MOST_OPERATIONS: i64 = 64;
+static mut TABLES: i64 = 0;
+pub fn operation(what: i64, a: i64, b: i64, c: i64) -> i64 {
+    if a == 0 || b == 0 || !live() { return 0; }
+    let k: i64 = if c == 0 { 1 } else { 2 };
+    let p: i64 = @unsafe { TABLES } + what * 8;
+    if ld(p) == 0 { st(p, new_table(what, k)); }
+    let keys: i64 = words(2);
+    st(keys, two(tape.OR, a, two(tape.SHL, b, int(32)))); st(keys + 8, c);
+    looked_up(ld(p), keys)
+}
+// What WORK was given for one of these
+pub fn first() -> i64 { ld(@unsafe { SITE } + T_KEY) & 4294967295 }
+pub fn second() -> i64 { tape.fold(tape.SHR, ld(@unsafe { SITE } + T_KEY), 32) }
+pub fn third() -> i64 { ld(@unsafe { SITE } + T_KEY + 8) }
+pub fn asked_for() -> i64 { ld(@unsafe { SITE } + T_WHAT) }
+
+// ---------- values as bits ----------
+
+// The shape that a description says a value has, or 0 when it has none. Nothing is written for that.
+pub fn shape_for(x: i64) -> i64 {
+    // It is not opened, because a form has no operations that could be read.
+    if code.is_small(x) { return shape.copy(b_of(x)); }
+    let d: i64 = code.opened(x);
+    if d == 0 { return 0; }
+    let k: i64 = ld(d);
+    if is_known(d) {
+        let v: i64 = code.worked_out(a_of(d));
+        return if v == NONE || lazy(v) || code.hides_empty(a_of(d), v) { 0 } else { shape.one(make1(value.SET, v)) };
+    }
+    if k == code.NUM { return shape.number(b_of(d), c_of(d)); }
+    if k == code.BOOL || k == code.ONE { return shape.one(code.list_of(d)); }
+    if k == code.BITS { return shape.subset(b_of(d)); }
+    if k == code.RAW { return shape.copy(b_of(d)); }
+    if k == code.FEW { let f: i64 = code.one_form(d); return if f == 0 { 0 } else { shape.copy(b_of(f)) }; }
+    if k != code.FCN { return 0; }
+    let n: i64 = c_of(d);
+    if n == 0 { return shape.one(make1(value.SET, EMPTY_TUP)); }
+    let parts: i64 = words(n);
+    let mut i: i64 = 0;
+    while i < n { let s: i64 = shape_for(part(d, i)); if s == 0 { return 0; } st(parts + i * 8, s); i = i + 1; }
+    shape.record(b_of(d), parts)
+}
+// Puts the bits of a value into the operations of some words, at the place of its shape. False after an ask.
+pub fn put_bits(s: i64, x: i64, ops: i64) -> bool {
+    let mut i: i64 = 0;
+    if shape.kind(s) == shape.FCN {
+        let f: i64 = code.opened(x);
+        if f == 0 { return false; }
+        if ld(f) != code.FCN || c_of(f) != shape.b(s) { ask(code.Q_FIT); return false; }
+        while i < c_of(f) { if !put_bits(shape.part(s, i), part(f, i), ops) { return false; } i = i + 1; }
+        return true;
+    }
+    if shape.bits(s) == 0 { return live(); }
+    let t: i64 = code.form_of(s);
+    let l: i64 = code.leaves_of(x, t);
+    if l == 0 { return false; }
+    while i < code.leaf_total(t) {
+        let o: i64 = if shape.kind(s) == shape.NUM { code.plus(ld(l + i * 8), 0 - shape.a(s)) } else { ld(l + i * 8) };
+        let w: i64 = ops + shape.leaf_word(s, i) * 8;
+        st(w, two(tape.OR, ld(w), two(tape.SHL, o, int(shape.leaf_shift(s, i)))));
+        i = i + 1;
+    }
+    live()
+}
+
+// A number for a shape without its place, the same for shapes that write the same values in the same way
+pub fn shape_id(s: i64) -> i64 {
+    let k: i64 = shape.kind(s);
+    let t: i64 = value.top();
+    value.push_word(k);
+    if k == shape.SEQ || k == shape.SMALL { let e: i64 = shape_id(shape.b(s)); value.push_word(shape.a(s)); value.push_word(e); }
+    else if k != shape.HELD { value.push_word(shape.a(s)); value.push_word(shape.b(s)); }
+    let mut i: i64 = 0;
+    while k == shape.FCN && i < shape.b(s) { let e: i64 = shape_id(shape.part(s, i)); value.push_word(e); i = i + 1; }
+    value.make(value.TUP, t)
+}
+
+// The 32 bits that a held value has for one that is put together from parts, by a table for its shape. 0 after an ask.
+const VALUE: i64 = -1; pub const EXPRESSION: i64 = -2;
+pub fn kept_value(d: i64) -> i64 {
+    let s: i64 = shape_for(d);
+    if s == 0 { return if live() { ask(code.Q_LARGE) } else { 0 }; }
+    let roots: i64 = grab(1);
+    st(roots, s);
+    let k: i64 = shape.place(roots, 1);
+    if k > MOST_KEYS { return ask(code.Q_LARGE); }
+    let keys: i64 = no_keys(k);
+    if !put_bits(s, d, keys) { return 0; }
+    let id: i64 = shape_id(s);
+    let mut t: i64 = code.known_table(id);
+    if t == 0 { t = new_table(VALUE, k); st(t + T_OWN, s); code.know_table(id, t); }
+    looked_up(t, keys)
+}
+// For WORK: whether that is what is asked for, and the value then.
+pub fn is_value() -> bool { asked_for() == VALUE }
+pub fn the_value() -> i64 { let t: i64 = @unsafe { SITE }; shape.handle(shape.decode(ld(t + T_OWN), t + T_KEY)) }
+
+pub fn choose(work: fn() -> i64) {
+    @unsafe {
+        WORK = work;
+        if ASKED != 0 { return; }
+        ASKED = grab(1); TABLES = grab(MOST_OPERATIONS); FAILED = grab(MOST_OPERATIONS + 2);
+        SAY_MORE = drive.MORE_STATS; drive.MORE_STATS = say_stats;
+        let f: i64 = grab(6);
+        *(f as usize as *mut fn() -> i64) = in_step;
+        *((f + 16) as usize as *mut fn() -> i64) = in_test;
+        *((f + 32) as usize as *mut fn() -> i64) = answer;
+        IN_STEP = ld(f); IN_TEST = ld(f + 16);
+        x64.unseal(); x64.rewind();
+        ATTEMPT = link.caller(ld(f + 32));
+    }
+}

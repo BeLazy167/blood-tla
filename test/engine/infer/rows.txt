@@ -1,0 +1,7 @@
+guarded: SEQ of 3 from ONE of 2
+free: SEQ of 8 from NUM 0..1
+bounded: SEQ of 6 from NUM 1..2
+pair: 1 x NUM 0..2, 1 x ONE of 2
+nothing: ONE of 1
+1 word, 29 bits
+0 times too small

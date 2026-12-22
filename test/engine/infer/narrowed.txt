@@ -1,0 +1,10 @@
+done: 3 x ONE of 2
+state: 3 x ONE of 2
+half: ONE of 2
+top: NUM -1..4
+seen: BITS 5
+kind: ONE of 2
+mixed: ONE of 4
+far: NUM -2147483648..2147483647
+1 word, 50 bits
+0 times too small

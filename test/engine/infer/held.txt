@@ -1,0 +1,8 @@
+n: NUM 0..999
+kinds: HELD   (values that TLC cannot compare)
+domain: HELD   (a function whose domain changes)
+long: HELD   (more than 256 values with nothing in common)
+rows: HELD   (elements that are functions or too wide)
+inner: 2 x HELD   (a function whose domain changes)
+4 words, 224 bits
+0 times too small

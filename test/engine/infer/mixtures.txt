@@ -1,0 +1,9 @@
+k: NUM 0..3
+pair: 2 x ONE of 5
+sum: NUM 0..4
+set: ONE of 17
+seq: ONE of 22
+less: ONE of 2
+size: NUM 0..4
+1 word, 25 bits
+0 times too small

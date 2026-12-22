@@ -1,0 +1,383 @@
+// The list of operations between the compiler and machine code. An operation is four words
+// [what, a, b, c]. Its number names its result, a 64-bit value that never changes; only a CELL does.
+//
+// one, two, test, pick and load work out what is known and share equal operations. A value is shared, and
+// may be used at all, only where every way that leads there has computed it. The list sees to that itself.
+
+mod mem;
+use mem.{ld, st, pages, say, num, ch};
+
+pub const CONST: i64 = 1;   // c
+pub const LD: i64 = 2;      // 8 bytes at base a + c
+pub const LD4: i64 = 3;     // 4 bytes, the upper half of the result is zero
+pub const AT: i64 = 4;      // 8 bytes at address a + c
+pub const ADD: i64 = 5; pub const SUB: i64 = 6; pub const MUL: i64 = 7; pub const AND: i64 = 8;
+pub const OR: i64 = 9; pub const XOR: i64 = 10;
+pub const ANDN: i64 = 11;   // a and not b
+pub const SHL: i64 = 12; pub const SHR: i64 = 13;   // b is 0 to 63; SHR fills with zeros
+pub const LOW: i64 = 14;    // number of the lowest bit set in a, 64 when there is none
+pub const REST: i64 = 15;   // a without its lowest bit
+pub const COUNT: i64 = 16;  // bits set in a
+pub const PICK: i64 = 17;   // the value b when a is not 0, else the value c
+pub const TEST: i64 = 18;   // 1 when a (condition c) b, else 0
+pub const BASE: i64 = 19;   // the address in base a
+// The operations from here on have an effect.
+pub const ST: i64 = 30;     // value b to base a + c
+pub const PUT: i64 = 31;    // value b to address a + c
+pub const PUT4: i64 = 32;   // the lower half of value b to address a + c
+pub const CELL: i64 = 33;   // a new cell that starts as value a
+pub const SET: i64 = 34;    // cell a becomes value b
+pub const BR: i64 = 35;     // to label c >> 8 when a (condition c & 255) b
+pub const LABEL: i64 = 36;  // label c
+pub const JUMP: i64 = 37;   // to label c
+pub const FETCH: i64 = 38;  // prefetch the line at address a
+pub const BUMP: i64 = 39;   // base a moves by c
+pub const ARG: i64 = 40;    // value a is argument c, 1 to 5, of the CALL that follows
+pub const CALL: i64 = 41;   // the result of the Blood function at c
+pub const SLOW: i64 = 42;   // calls the Blood function at c and keeps every register: for rare paths
+pub const LEAVE: i64 = 43;  // returns the exit reason c
+pub const CODE_CALL: i64 = 44;  // what the generated function returns whose address is in the word at c
+
+// Bases: the registers that hold an address for the whole function, by the processor's numbers.
+pub const B_OUT: i64 = 3;       // rbx, where the next entry goes
+pub const B_STATE: i64 = 5;     // rbp, the source
+pub const B_CTX: i64 = 12;      // r12, the context block
+
+// Conditions, by the processor's numbers. Those that end in U compare without a sign.
+pub const LTU: i64 = 2; pub const GEU: i64 = 3; pub const EQ: i64 = 4; pub const NE: i64 = 5; pub const LEU: i64 = 6;
+pub const GTU: i64 = 7; pub const LT: i64 = 12; pub const GE: i64 = 13; pub const LE: i64 = 14; pub const GT: i64 = 15;
+
+pub const LIMIT: i64 = 1000000;     // operations in one list
+pub const LABELS: i64 = 262144;     // labels in one list
+const FEW_SHARED: i64 = 8192;       // of which a short list uses these, because each page that is touched costs time
+const MANY: i64 = 6000;             // operations, and from then on it uses all of them
+static mut SLOTS: i64 = 8192;
+const SHARED: i64 = 65536;          // slots of the table of shared operations: the number of the list, and that of the operation below it
+
+pub static mut N: i64 = 0;          // the number the next operation gets
+static mut OPS: i64 = 0;
+static mut NEXT_LABEL: i64 = 0;
+static mut FIRST: i64 = 0;          // by label: the first jump to it
+static mut LED: i64 = 0;            // the labels that a jump leads to, by their first jump
+static mut LED_COUNT: i64 = 0;
+static mut PLACED: i64 = 0;         // by label: 1 when it stands somewhere
+static mut USABLE: i64 = 0;         // by operation: one of the three below
+const SHAREABLE: i64 = 0;
+const STALE: i64 = 1;               // still right where it was read, but Blood may have changed the memory since
+const SKIPPED: i64 = 2;             // a jump may have passed it by
+static mut SHARE: i64 = 0;
+static mut NUMBER: i64 = 0; static mut NUMBERED: i64 = 0;       // of the present list, and of the newest
+static mut LOADED: i64 = 0;         // the shared loads that still hold
+static mut LOADS: i64 = 0;
+const EVERY: i64 = -1;
+
+pub fn setup() {
+    @unsafe {
+        OPS = pages(LIMIT * 32); USABLE = pages(LIMIT * 8); LOADED = pages(LIMIT * 8);
+        SHARE = pages(SHARED * 8); FIRST = pages(LABELS * 8); LED = pages(LABELS * 8); PLACED = pages(LABELS * 8);
+    }
+    start();
+}
+
+// A function that is called from the present one is written in a list of its own, while this one waits.
+const MOST_LISTS: i64 = 12;
+const LIST: i64 = 12;           // words: the arrays and the numbers of a list
+static mut LISTS: i64 = 0; static mut LIST_NUMBER: i64 = 0;
+fn keep_list(p: i64) { @unsafe { st(p, OPS); st(p + 8, USABLE); st(p + 16, LOADED); st(p + 24, SHARE); st(p + 32, FIRST); st(p + 40, LED); st(p + 48, PLACED); st(p + 56, N); st(p + 64, NEXT_LABEL); st(p + 72, LED_COUNT); st(p + 80, LOADS); st(p + 88, NUMBER); } }
+fn take_list(p: i64) { @unsafe { OPS = ld(p); USABLE = ld(p + 8); LOADED = ld(p + 16); SHARE = ld(p + 24); FIRST = ld(p + 32); LED = ld(p + 40); PLACED = ld(p + 48); N = ld(p + 56); NEXT_LABEL = ld(p + 64); LED_COUNT = ld(p + 72); LOADS = ld(p + 80); NUMBER = ld(p + 88); } }
+// False when there are too many.
+pub fn may_begin_list() -> bool { @unsafe { LIST_NUMBER < MOST_LISTS - 1 } }
+pub fn begin_list() {
+    @unsafe {
+        if LISTS == 0 { LISTS = pages(MOST_LISTS * LIST * 8); }
+        keep_list(LISTS + LIST_NUMBER * LIST * 8);
+        LIST_NUMBER = LIST_NUMBER + 1;
+        if ld(LISTS + LIST_NUMBER * LIST * 8) == 0 { setup(); } else { take_list(LISTS + LIST_NUMBER * LIST * 8); start(); }
+    }
+}
+pub fn end_list() { @unsafe { keep_list(LISTS + LIST_NUMBER * LIST * 8); LIST_NUMBER = LIST_NUMBER - 1; take_list(LISTS + LIST_NUMBER * LIST * 8); SLOTS = if N > MANY { SHARED } else { FEW_SHARED }; } }
+
+// Forgets the list and begins a new one.
+pub fn start() {
+    @unsafe {
+        // What other lists left in the table has another number.
+        NUMBERED = NUMBERED + 1; NUMBER = NUMBERED;
+        N = 1; NEXT_LABEL = 0; LOADS = 0; LED_COUNT = 0; SLOTS = FEW_SHARED;
+    }
+}
+
+pub fn what(i: i64) -> i64 { @unsafe { ld(OPS + i * 32) } }
+pub fn oa(i: i64) -> i64 { @unsafe { ld(OPS + i * 32 + 8) } }
+pub fn ob(i: i64) -> i64 { @unsafe { ld(OPS + i * 32 + 16) } }
+pub fn oc(i: i64) -> i64 { @unsafe { ld(OPS + i * 32 + 24) } }
+
+// Whether a, b and c of an operation are values.
+pub fn uses_a(k: i64) -> bool { (k >= AT && k <= TEST) || (k >= PUT && k <= BR) || k == FETCH || k == ARG }
+pub fn uses_b(k: i64) -> bool { (k >= ADD && k <= SHR) || k == PICK || k == TEST || (k >= ST && k <= PUT4) || k == SET || k == BR }
+
+fn stop(text: &str, v: i64) {
+    say("Error: in the code generator, operation "); num(@unsafe { N }); say(text); num(v); ch(10);
+    mem.quit(1);
+}
+fn needs(v: i64) {
+    if @unsafe { ld(USABLE + v * 8) } == SKIPPED && what(v) != CONST { stop(" uses a value that a jump may have skipped: ", v); }
+}
+
+// Adds an operation as it is.
+pub fn emit(k: i64, a: i64, b: i64, c: i64) -> i64 {
+    @unsafe {
+        if uses_a(k) { needs(a); }
+        if uses_b(k) { needs(b); }
+        if k == PICK { needs(c); }
+        if k == CALL || k == SLOW || k == CODE_CALL { forget(B_CTX); }
+        if k == BUMP { forget(a); }
+        if N == LIMIT { stop(" is one too many: ", LIMIT); }
+        let p: i64 = OPS + N * 32;
+        st(p, k); st(p + 8, a); st(p + 16, b); st(p + 24, c);
+        st(USABLE + N * 8, SHAREABLE);
+        N = N + 1;
+        N - 1
+    }
+}
+
+// What was loaded from this base, or from every base, is loaded again when it is needed.
+fn forget(base: i64) {
+    @unsafe {
+        let mut kept: i64 = 0;
+        let mut i: i64 = 0;
+        while i < LOADS {
+            let v: i64 = ld(LOADED + i * 8);
+            if base == EVERY || oa(v) == base {
+                if ld(USABLE + v * 8) == SHAREABLE { st(USABLE + v * 8, STALE); }
+            } else { st(LOADED + kept * 8, v); kept = kept + 1; }
+            i = i + 1;
+        }
+        LOADS = kept;
+    }
+}
+
+fn shared(k: i64, a: i64, b: i64, c: i64) -> i64 {
+    @unsafe {
+        let x: i64 = ((k * 1048576 + a) * 1048583 + b) * 1640531527 + c * 2654435769;
+        let mut q: i64 = (x ^ (x >> 15) ^ (x >> 31)) & (SLOTS - 1);
+        // A full table only means that something is computed twice.
+        let mut tries: i64 = 0;
+        loop {
+            let slot: i64 = ld(SHARE + q * 8);
+            let i: i64 = if (slot >> 32) == NUMBER { slot & 4294967295 } else { 0 };
+            // An operation that was taken back leaves its slot behind.
+            if i == 0 || i >= N || tries == 16 { break; }
+            if what(i) == k && oa(i) == a && ob(i) == b && oc(i) == c {
+                if ld(USABLE + i * 8) == SHAREABLE { return i; }
+                break;
+            }
+            q = (q + 1) & (SLOTS - 1);
+            tries = tries + 1;
+        }
+        let j: i64 = emit(k, a, b, c);
+        st(SHARE + q * 8, (NUMBER << 32) | j);
+        if N > MANY { SLOTS = SHARED; }
+        j
+    }
+}
+
+// ---------- values ----------
+
+pub fn int(x: i64) -> i64 { shared(CONST, 0, 0, x) }
+pub fn known(v: i64) -> bool { what(v) == CONST }
+// A cell may change, so what is made from it is neither shared nor taken for the cell itself.
+fn cell(v: i64) -> bool { what(v) == CELL }
+
+// A word that nothing changes while this code runs, except a Blood function that it calls. A BUMP of the base
+// is noticed. A word that the code itself writes is read with emit(LD, ...).
+pub fn load(base: i64, at: i64) -> i64 {
+    @unsafe {
+        let before: i64 = N;
+        let v: i64 = shared(LD, base, 0, at);
+        if N != before { st(LOADED + LOADS * 8, v); LOADS = LOADS + 1; }
+        v
+    }
+}
+
+// The word at address a + off that never changes once it is written, such as one in a row of the value store. The
+// address is that of the present rows only as long as nothing is called, so it must come from a load of the base.
+pub fn fixed(a: i64, off: i64) -> i64 { if cell(a) { emit(AT, a, 0, off) } else { shared(AT, a, 0, off) } }
+
+fn unsigned(x: i64) -> i64 { x ^ (-9223372036854775807 - 1) }
+pub fn holds(cond: i64, x: i64, y: i64) -> bool {
+    if cond == EQ { x == y } else if cond == NE { x != y } else if cond == LT { x < y } else if cond == GE { x >= y }
+    else if cond == LE { x <= y } else if cond == GT { x > y } else if cond == LTU { unsigned(x) < unsigned(y) }
+    else if cond == GEU { unsigned(x) >= unsigned(y) } else if cond == LEU { unsigned(x) <= unsigned(y) } else { unsigned(x) > unsigned(y) }
+}
+
+fn right(x: i64, y: i64) -> i64 { if y == 0 { x } else { (x >> y) & ((1 << (64 - y)) - 1) } }
+
+// What an operation on one or two known values gives.
+pub fn fold(k: i64, x: i64, y: i64) -> i64 {
+    if k == ADD { return x + y; }
+    if k == SUB { return x - y; }
+    if k == MUL { return x * y; }
+    if k == AND { return x & y; }
+    if k == OR { return x | y; }
+    if k == XOR { return x ^ y; }
+    if k == ANDN { return x & (y ^ -1); }
+    if k == SHL { return x << y; }
+    if k == SHR { return right(x, y); }
+    if k == REST { return x & (x - 1); }
+    let mut n: i64 = 0;
+    let mut w: i64 = x;
+    if k == LOW {
+        while n < 64 && (w & 1) == 0 { w = right(w, 1); n = n + 1; }
+        return n;
+    }
+    while w != 0 { w = w & (w - 1); n = n + 1; }
+    n
+}
+
+pub fn one(k: i64, a: i64) -> i64 {
+    if known(a) { return int(fold(k, oc(a), 0)); }
+    if cell(a) { emit(k, a, 0, 0) } else { shared(k, a, 0, 0) }
+}
+
+pub fn two(k: i64, a: i64, b: i64) -> i64 {
+    if cell(a) || cell(b) { return emit(k, a, b, 0); }
+    if a == b {
+        if k == XOR || k == SUB || k == ANDN { needs(a); return int(0); }
+        if k == AND || k == OR { needs(a); return a; }
+    }
+    if known(b) {
+        let y: i64 = oc(b);
+        if known(a) { return int(fold(k, oc(a), y)); }
+        if y == 0 { return if k == AND || k == MUL { b } else { a }; }
+        if y == -1 && k == AND { return a; }
+    } else if known(a) && (k == ADD || k == MUL || k == AND || k == OR || k == XOR) { return two(k, b, a); }
+    shared(k, a, b, 0)
+}
+
+pub fn test(cond: i64, a: i64, b: i64) -> i64 {
+    if known(a) && known(b) { return int(if holds(cond, oc(a), oc(b)) { 1 } else { 0 }); }
+    if a == b && !cell(a) { needs(a); return int(if holds(cond, 0, 0) { 1 } else { 0 }); }
+    if cell(a) || cell(b) { emit(TEST, a, b, cond) } else { shared(TEST, a, b, cond) }
+}
+
+fn is_bit(v: i64) -> bool {
+    let k: i64 = what(v);
+    k == TEST || (k == AND && known(ob(v)) && oc(ob(v)) == 1) || (k == SHR && known(ob(v)) && oc(ob(v)) == 63)
+}
+
+pub fn pick(a: i64, b: i64, c: i64) -> i64 {
+    if cell(a) || cell(b) || cell(c) { return emit(PICK, a, b, c); }
+    if b == c { return b; }
+    if known(a) { return if oc(a) != 0 { b } else { c }; }
+    if is_bit(a) && known(b) && known(c) {
+        if oc(b) == 1 && oc(c) == 0 { needs(a); return a; }
+        if oc(b) == 0 && oc(c) == 1 { return two(XOR, a, int(1)); }
+    }
+    shared(PICK, a, b, c)
+}
+
+// The low bits, a field of a word, and the word with another value in that field. The value must fit.
+pub fn ones(width: i64) -> i64 { if width >= 64 { -1 } else { (1 << width) - 1 } }
+pub fn field(w: i64, shift: i64, width: i64) -> i64 {
+    // The processor takes a shift by 64 for none, and a field without bits may stand behind the last bit.
+    if width == 0 { return int(0); }
+    let x: i64 = two(SHR, w, int(shift));
+    if shift + width >= 64 { x } else { two(AND, x, int(ones(width))) }
+}
+pub fn with_field(w: i64, shift: i64, width: i64, v: i64) -> i64 {
+    two(OR, two(AND, w, int((ones(width) << shift) ^ -1)), two(SHL, v, int(shift)))
+}
+
+// ---------- ways through the list ----------
+
+pub fn label() -> i64 {
+    @unsafe {
+        NEXT_LABEL = NEXT_LABEL + 1;
+        if NEXT_LABEL == LABELS { stop(" needs one label too many: ", LABELS); }
+        st(FIRST + NEXT_LABEL * 8, 0); st(PLACED + NEXT_LABEL * 8, 0);
+        NEXT_LABEL
+    }
+}
+
+pub fn labels() -> i64 { @unsafe { NEXT_LABEL } }
+
+// Places a label. What was made since the first jump to it may have been skipped.
+pub fn here(l: i64) {
+    @unsafe {
+        let mut i: i64 = ld(FIRST + l * 8);
+        // A load that may have been skipped is never shared again, so nobody has to go through it.
+        while i != 0 && LOADS > 0 && ld(LOADED + LOADS * 8 - 8) >= i { LOADS = LOADS - 1; }
+        if i != 0 { while i < N { st(USABLE + i * 8, SKIPPED); i = i + 1; } }
+    }
+    @unsafe { st(PLACED + l * 8, N); }
+    emit(LABEL, 0, 0, l);
+}
+pub fn placed_at(l: i64) -> i64 { @unsafe { ld(PLACED + l * 8) } }
+// Whether a jump leads to a label above from that stands nowhere. Such code cannot be written.
+pub fn left_open(from: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < LED_COUNT { let l: i64 = ld(LED + i * 8); if l > from && ld(PLACED + l * 8) == 0 { return true; } i = i + 1; }
+        false
+    }
+}
+
+// Places the head of a loop with a call or a BUMP in it: in the second round that has happened.
+pub fn loop_here(l: i64) { forget(EVERY); here(l); }
+// The same inside one source state, whose words never change while its successors are made.
+pub fn inner_loop_here(l: i64) { forget(B_CTX); forget(B_OUT); here(l); }
+
+fn leads(l: i64) { @unsafe { if ld(FIRST + l * 8) == 0 { st(FIRST + l * 8, N); st(LED + LED_COUNT * 8, l); LED_COUNT = LED_COUNT + 1; } } }
+// Whether a jump leads to a label.
+pub fn led(l: i64) -> bool { @unsafe { ld(FIRST + l * 8) != 0 } }
+// Whether every way to this place has computed a value.
+pub fn passed(v: i64) -> bool { @unsafe { ld(USABLE + v * 8) != SKIPPED } }
+
+// What may be used at one place, of the operations from one number up to another, for a second place that only that one
+// leads to. make_usable stands behind the label there, and skip before what others lead to as well.
+pub fn note_usable(from: i64, to: i64, list: i64) { @unsafe { let mut i: i64 = from; while i < to { st(list + (i - from) * 8, ld(USABLE + i * 8)); i = i + 1; } } }
+pub fn make_usable(from: i64, to: i64, list: i64) {
+    @unsafe {
+        let mut i: i64 = from;
+        // Nothing of it is shared, because a load may have grown old in between.
+        while i < to { if ld(list + (i - from) * 8) != SKIPPED { st(USABLE + i * 8, STALE); } i = i + 1; }
+    }
+}
+// Behind the second place, what the list says of the first place holds again.
+pub fn skip_again(from: i64, to: i64, list: i64) { @unsafe { let mut i: i64 = from; while i < to { if ld(list + (i - from) * 8) == SKIPPED { st(USABLE + i * 8, SKIPPED); } i = i + 1; } } }
+pub fn skip(from: i64, to: i64) { @unsafe { let mut i: i64 = from; while i < to { st(USABLE + i * 8, SKIPPED); i = i + 1; } } }
+
+// Takes back every operation from number n on and every label above l, as if they had never been written. No label
+// from before may have been placed among them, and no BUMP. A CALL or SLOW among them leaves one trace: what was
+// loaded from the context block before it is loaded again.
+pub fn undo(n: i64, l: i64) {
+    @unsafe {
+        while LED_COUNT > 0 && ld(FIRST + ld(LED + LED_COUNT * 8 - 8) * 8) >= n { LED_COUNT = LED_COUNT - 1; st(FIRST + ld(LED + LED_COUNT * 8) * 8, 0); }
+        while LOADS > 0 && ld(LOADED + LOADS * 8 - 8) >= n { LOADS = LOADS - 1; }
+        N = n; NEXT_LABEL = l;
+    }
+}
+pub fn jump(l: i64) { leads(l); emit(JUMP, 0, 0, l); }
+pub fn branch(cond: i64, a: i64, b: i64, l: i64) {
+    if known(a) && known(b) { if holds(cond, oc(a), oc(b)) { jump(l); } return; }
+    if a == b && !cell(a) { needs(a); if holds(cond, 0, 0) { jump(l); } return; }
+    if (cond == EQ || cond == NE) && known(b) && oc(b) == 0 && what(a) == TEST && !cell(oa(a)) && !cell(ob(a)) && passed(oa(a)) && passed(ob(a)) {
+        branch(if cond == NE { oc(a) } else { oc(a) ^ 1 }, oa(a), ob(a), l);
+        return;
+    }
+    leads(l);
+    emit(BR, a, b, l * 256 + cond);
+}
+
+// ---------- calls ----------
+
+// Calls a Blood function with up to five values; those after the last are 0. The arguments stand right
+// before the call, because their registers are only kept until the next operation that needs one.
+pub fn call(target: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
+    if a != 0 { emit(ARG, a, 0, 1); }
+    if b != 0 { emit(ARG, b, 0, 2); }
+    if c != 0 { emit(ARG, c, 0, 3); }
+    if d != 0 { emit(ARG, d, 0, 4); }
+    if e != 0 { emit(ARG, e, 0, 5); }
+    emit(CALL, 0, 0, target)
+}

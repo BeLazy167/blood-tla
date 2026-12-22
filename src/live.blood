@@ -1,0 +1,2154 @@
+// Properties: what the config's PROPERTY lines ask for, and the search for a behaviour that breaks one of those that
+// speak about whole behaviours. docs/engine.md, section 14, explains it.
+//
+// A property is taken apart as TLC does it. []P becomes an invariant, [][A]_v a test of every step (STEPS), and P by
+// itself a test of the initial states (STARTS). What is left is negated, joined with the fairness of the specification,
+// and brought into cases by formula.blood. A behaviour breaks a property when it fits one of the cases.
+//
+// A case asks for a way through a tableau, for things that hold in every step from one on, and for things that hold again
+// and again. So it fits when a component of the graph of states with tableau nodes has all of that. Most tableaus have one
+// node that every way ends in, and then the graph of the states alone is enough.
+
+mod mem;
+mod lex;
+mod parse;
+mod config;
+mod resolve;
+mod value;
+mod eval;
+mod link;
+mod formula;
+use mem.{ld, st, stb, ldb, grab, arr, cnt, at, put, add, cut, say, num, ch, quit};
+use parse.{kind, na, nb, nc, nn, item, new_node};
+use value.{TRUE, FALSE, NONE};
+
+fn nothing() -> i64 { 0 }
+
+// ---------- what the properties ask for ----------
+
+pub static mut STEPS: i64 = 0;      // [name, [A]_v]: each step has to be one
+pub static mut STARTS: i64 = 0;     // [name, P]: P has to hold in each initial state
+pub static mut ON: bool = false;    // whether there is a property of whole behaviours, so that the edges are needed
+
+// The predicates that the check needs of a state: [expression, 1 when it is worked out late, what it is used for, where it
+// stands, the names around that place]. Late: whether the whole next-state action is possible. A step to another state shows that.
+pub static mut PREDICATES: i64 = 0;
+pub const PREDICATE: i64 = 5;
+pub const LATE: i64 = 1; const USED: i64 = 2; const PLACED: i64 = 3;
+pub const IN_CONDITION: i64 = 1; pub const IN_TABLEAU: i64 = 2;
+// The actions that it needs of a step: [expression, its form, 1 when every step to another state is one, where it stands, the
+// names around that place, 1 when it is only looked at where it is enabled].
+pub static mut ACTIONS: i64 = 0;
+pub const ACT: i64 = 6;
+const FORM: i64 = 1; pub const WHOLE: i64 = 2; pub const GUARDED: i64 = 5;
+const ANGLE: i64 = 1; const SQUARE: i64 = 2;
+static mut PLACES: i64 = 0;         // by place in a formula, see formula.blood: which predicate or action stands there
+
+// Set by a test: nothing takes the short way, so strong fairness is written out and there is a tableau for every formula.
+pub static mut GENERAL: bool = false;
+
+static mut NAMES: i64 = 0;          // the properties of whole behaviours as the config names them
+static mut TEMPORALS: i64 = 0;      // their parts: [place in NAMES, node, the names around it, PUT_IN there]
+static mut PARTS: i64 = 0;          // the temporal parts of the specification: [node, the names around it, PUT_IN there]
+static mut SPEC: i64 = 0;           // the definition that is the specification, or 0
+static mut ACTION: i64 = 0;
+static mut INVARIANTS: i64 = 0;
+static mut UNSET: i64 = 0;
+
+pub fn many(list: i64) -> i64 { if list == 0 { 0 } else { cnt(list) } }
+
+// The LET expressions, the calls and the members of a \A around the part of a formula that is looked at, outermost first.
+pub static mut LETS: i64 = 0;
+
+// A part of a formula, with the names of those.
+pub fn with_lets(n: i64) -> i64 { wrapped(n, true) }
+// Its level. TLC takes a LET off first, so the level of what the LET defines does not count.
+fn level(n: i64) -> i64 {
+    let l: i64 = resolve.bound(wrapped(n, false));
+    if l > 2 || !@unsafe { resolve.CALLS_PARAMETER } { return l; }
+    let x: i64 = level_passed(n);
+    if x > l { x } else { l }
+}
+// The highest level of the operators that n calls by the name of a parameter.
+fn level_passed(n: i64) -> i64 {
+    if n == 0 { return 0; }
+    let mut r: i64 = 0;
+    let o: i64 = meant(n);
+    if o != 0 && is_recursive(o) { r = resolve.bound(wrapped(o, false)); }
+    else if o != 0 { enter(o); r = level(ld(na(o) + resolve.F_BODY)); leave(); }
+    let mut i: i64 = 0;
+    while resolve.part(n, i) != -1 { let l: i64 = level_passed(resolve.part(n, i)); if l > r { r = l; } i = i + 1; }
+    r
+}
+fn wrapped(n: i64, lets: bool) -> i64 { around(n, lets, parse.N_EX) }
+// quantifier: N_EX for a formula, or N_MAP for another value, which is then the member of a set for each \A around it.
+fn around(n: i64, lets: bool, quantifier: i64) -> i64 {
+    @unsafe {
+        let mut r: i64 = n;
+        let mut i: i64 = cnt(LETS) - 1;
+        while i >= 0 {
+            let l: i64 = at(LETS, i);
+            let call: bool = kind(l) == parse.R_CALL || kind(l) == parse.R_LETREF;
+            let d: i64 = if call { resolve.with_body(na(l), r) } else { 0 };
+            r = if kind(l) == parse.N_LET { if lets { new_node(parse.N_LET, n, r, nb(l), 0, nn(l)) } else { r } }
+                else if kind(l) == parse.N_EX { new_node(quantifier, n, r, nb(l), 0, nn(l)) }
+                else if !lets { new_node(parse.R_CALL, n, d, needed(l, r), 0, nn(l)) }
+                else if kind(l) == parse.R_CALL && !@unsafe { resolve.CALLS_PARAMETER } { new_node(parse.R_CALL, n, d, nb(l), 0, nn(l)) }
+                else {
+                    // What a LET defines can use the names around it, so it gets a LET of its own at the call. So can an operator that
+                    // is passed on.
+                    let one: i64 = grab(1);
+                    st(one, d);
+                    new_node(parse.N_LET, n, new_node(parse.R_LETREF, n, d, nb(l), 0, nn(l)), one, 0, 1)
+                };
+            i = i - 1;
+        }
+        r
+    }
+}
+// The arguments of a call, without those that n does not mention, whose level does not count.
+fn needed(l: i64, n: i64) -> i64 {
+    let list: i64 = grab(nn(l) + 1);
+    let mut j: i64 = 0;
+    while j < nn(l) {
+        let used: bool = resolve.mentions(n, item(ld(na(l) + resolve.F_PARAMS), 2 * j));
+        st(list + j * 8, if used { item(nb(l), j) } else { new_node(parse.R_PRIM, l, resolve.P_TRUE, 0, 0, 0) });
+        j = j + 1;
+    }
+    list
+}
+fn enter(l: i64) { @unsafe { add(LETS, l); if cnt(LETS) > 200 { refuse(l); } } }
+fn leave() { @unsafe { cut(LETS, cnt(LETS) - 1); } }
+
+fn refuse(n: i64) {
+    say("Error: unsupported: names inside names more than 200 deep in a temporal formula:\n"); resolve.say_place(n); ch(10);
+    quit(75);
+}
+// TLC refuses it too.
+fn cannot(n: i64) { say("Error: TLC cannot handle the temporal formula "); resolve.say_place(n); ch(10); quit(255); }
+fn config_error(a: &str, s: i64, b: &str) { say("Error: "); say(a); if s != 0 { lex.say_name(s); } say(b); ch(10); quit(151); }
+fn tautology() { say("Error: Temporal formula is a tautology (its negation is unsatisfiable).\n"); quit(77); }
+
+// TLC names a part without a name by its place.
+fn place_name(n: i64) -> i64 {
+    let m: i64 = mem.hold();
+    resolve.say_place(n);
+    let k: i64 = mem.out_len() - m;
+    let p: i64 = grab(k / 8 + 1);
+    let mut i: i64 = 0;
+    while i < k { stb(p + i, mem.out_byte(m + i)); i = i + 1; }
+    mem.out_cut(m);
+    mem.release();
+    lex.name_of(p, k)
+}
+
+// The name that a use of a definition or a variable has where it is written.
+fn name_of(n: i64) -> i64 {
+    if ld(n + parse.WRITTEN) != 0 { return ld(n + parse.WRITTEN); }
+    if ld(n + parse.OWN) != 0 { return ld(ld(n + parse.OWN)); }
+    if kind(n) == parse.R_VAR { @unsafe { at(resolve.VARS, na(n)) } } else { ld(na(n) + resolve.F_NAME) }
+}
+fn is_cached(d: i64) -> bool { ld(d + resolve.F_CACHED) == 1 }
+fn is_name(n: i64) -> bool { (kind(n) == parse.R_CALL || kind(n) == parse.R_LETREF) && nn(n) == 0 && ld(na(n) + resolve.F_BODY) != 0 }
+fn is_application(n: i64) -> bool { (kind(n) == parse.R_CALL || kind(n) == parse.R_LETREF) && nn(n) > 0 && ld(na(n) + resolve.F_BODY) != 0 }
+// TLC takes an operator with arguments apart only where nothing is put in for a name by an instance around it.
+pub static mut PUT_IN: bool = false;
+pub fn enter_body(d: i64) -> bool { @unsafe { let old: bool = PUT_IN; if resolve.has_put_in(d) { PUT_IN = true; } old } }
+pub fn stays_whole(n: i64) -> bool { @unsafe { PUT_IN && (nc(n) == 1 || ld(na(n) + resolve.F_COUNT) != ld(na(n) + resolve.F_OUTER)) } }
+// A call of a parameter that stands for an operator means a call of that operator, or 0 when it is none. The operator speaks of
+// the names around the place where it was passed. When one of them has another meaning by now, the call stays as it is, and what
+// is temporal in it is refused.
+pub fn meant(n: i64) -> i64 {
+    @unsafe {
+        if kind(n) != parse.R_PARAM || nn(n) == 0 { return 0; }
+        let mut s: i64 = na(n);
+        let mut i: i64 = cnt(LETS) - 1;
+        while i >= 0 {
+            let l: i64 = at(LETS, i);
+            let mut j: i64 = 0;
+            if kind(l) == parse.R_CALL || kind(l) == parse.R_LETREF { while j < nn(l) && item(ld(na(l) + resolve.F_PARAMS), 2 * j) != s { j = j + 1; } } else { j = nn(l); }
+            if j < nn(l) {
+                let o: i64 = item(nb(l), j);
+                if kind(o) == parse.R_OPER && na(o) == parse.R_PARAM { s = nb(o); }
+                else {
+                    let lambda: bool = kind(o) == parse.N_LAMBDA;
+                    if !lambda && (kind(o) != parse.R_OPER || na(o) != parse.R_CALL && na(o) != parse.R_LETREF) { return 0; }
+                    let mut d: i64 = if lambda { resolve.with_body(na(l), na(o)) } else { nb(o) };
+                    if ld(d + resolve.F_BODY) == 0 { return 0; }
+                    if lambda { st(d + resolve.F_NAME, lex.name("LAMBDA")); st(d + resolve.F_PARAMS, nb(o)); st(d + resolve.F_COUNT, nn(o)); st(d + resolve.F_OUTER, 0); st(d + resolve.F_RECURSIVE, 0); }
+                    if (lambda || na(o) == parse.R_LETREF) && is_caught(d, i) { return 0; }
+                    let r: i64 = new_node(if lambda { parse.R_LETREF } else { na(o) }, n, d, nb(n), 0, nn(n));
+                    st(r + parse.WRITTEN, na(n));
+                    return r;
+                }
+            }
+            i = i - 1;
+        }
+        0
+    }
+}
+// Whether a name that the body of d uses, and that is none of its own, is bound from place i of LETS on.
+fn is_caught(d: i64, i: i64) -> bool {
+    @unsafe {
+        let mut m: i64 = i;
+        while m < cnt(LETS) {
+            let l: i64 = at(LETS, m);
+            let call: bool = kind(l) == parse.R_CALL || kind(l) == parse.R_LETREF;
+            let mut j: i64 = 0;
+            while (call || kind(l) == parse.N_EX) && j < nn(l) {
+                if call { if speaks_of(d, item(ld(na(l) + resolve.F_PARAMS), 2 * j)) { return true; } }
+                else {
+                    let b: i64 = item(nb(l), j);
+                    let mut k: i64 = 0;
+                    while k < ld(b + 16) { if speaks_of(d, ld(b + 24 + k * 8)) { return true; } k = k + 1; }
+                }
+                j = j + 1;
+            }
+            m = m + 1;
+        }
+        false
+    }
+}
+fn speaks_of(d: i64, s: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < ld(d + resolve.F_COUNT) { if item(ld(d + resolve.F_PARAMS), 2 * i) == s { return false; } i = i + 1; }
+    @unsafe { SEEN = arr(0); }
+    leads_to(ld(d + resolve.F_BODY), s)
+}
+// Whether a name stands in an expression or in what a LET around it defines.
+fn leads_to(n: i64, s: i64) -> bool {
+    @unsafe {
+        if n == 0 { return false; }
+        if resolve.mentions(n, s) { return true; }
+        let k: i64 = kind(n);
+        let d: i64 = if k == parse.R_LETREF { na(n) } else if k == parse.R_OPER && na(n) == parse.R_LETREF { nb(n) } else { 0 };
+        let mut i: i64 = 0;
+        if d != 0 {
+            while i < cnt(SEEN) && at(SEEN, i) != d { i = i + 1; }
+            if i == cnt(SEEN) { add(SEEN, d); if leads_to(ld(d + resolve.F_BODY), s) { return true; } }
+            i = 0;
+        }
+        if k == parse.N_LET { while i < nn(n) { if leads_to(ld(item(nb(n), i) + resolve.F_BODY), s) { return true; } i = i + 1; } i = 0; }
+        while resolve.part(n, i) != -1 { if leads_to(resolve.part(n, i), s) { return true; } i = i + 1; }
+        false
+    }
+}
+// Whether an operator is passed or called as a parameter somewhere in an expression. TLC's level does not see what it says.
+pub fn hides(n: i64) -> bool { @unsafe { if !resolve.CALLS_PARAMETER { return false; } SEEN = arr(0); } passes_operators(n) }
+fn passes_operators(n: i64) -> bool {
+    @unsafe {
+        if n == 0 { return false; }
+        let k: i64 = kind(n);
+        if k == parse.R_PARAM || k == parse.R_OPER || k == parse.N_LAMBDA { return true; }
+        let mut i: i64 = 0;
+        if (k == parse.R_CALL || k == parse.R_LETREF) && !is_cached(na(n)) {
+            while i < cnt(SEEN) && at(SEEN, i) != na(n) { i = i + 1; }
+            if i == cnt(SEEN) { add(SEEN, na(n)); if passes_operators(ld(na(n) + resolve.F_BODY)) { return true; } }
+            i = 0;
+        }
+        while resolve.part(n, i) != -1 { if passes_operators(resolve.part(n, i)) { return true; } i = i + 1; }
+        false
+    }
+}
+// Inside an instance TLC does not know the value of some constants that are defined there, and looks at what they say.
+pub fn has_value(d: i64) -> bool { @unsafe { is_cached(d) && (!PUT_IN || resolve.is_worked_out(d)) } }
+fn is_recursive(n: i64) -> bool { ld(na(n) + resolve.F_RECURSIVE) == 1 }
+fn is_built_in(n: i64, p: i64) -> bool { kind(n) == parse.R_PRIM && na(n) == p }
+fn built_in(like: i64, p: i64, x: i64) -> i64 { let list: i64 = grab(1); st(list, x); new_node(parse.R_PRIM, like, p, list, 0, 1) }
+
+// A parameter that stands for a formula means what was passed for it, seen from the place of the call. LETS is cut back to
+// that place, and opened gives what it was cut by.
+pub fn passed(n: i64) -> i64 {
+    @unsafe {
+        if kind(n) != parse.R_LOCAL { return 0; }
+        let mut i: i64 = cnt(LETS) - 1;
+        while i >= 0 {
+            let l: i64 = at(LETS, i);
+            let mut j: i64 = 0;
+            while (kind(l) == parse.R_CALL || kind(l) == parse.R_LETREF) && j < nn(l) {
+                if item(ld(na(l) + resolve.F_PARAMS), 2 * j) == na(n) { CALLED_AT = i; return item(nb(l), j); }
+                j = j + 1;
+            }
+            i = i - 1;
+        }
+        0
+    }
+}
+static mut CALLED_AT: i64 = 0;
+pub fn step_out() -> i64 { @unsafe { let r: i64 = arr(0); let mut i: i64 = CALLED_AT; while i < cnt(LETS) { add(r, at(LETS, i)); i = i + 1; } cut(LETS, CALLED_AT); r } }
+pub fn step_in(r: i64) { let mut i: i64 = 0; while i < cnt(r) { @unsafe { add(LETS, at(r, i)); } i = i + 1; } }
+
+// A node whose value is known.
+fn constant(like: i64, d: i64, v: i64) -> i64 {
+    let r: i64 = resolve.with_body(d, new_node(parse.R_PRIM, like, resolve.P_TRUE, 0, 0, 0));
+    st(r + resolve.F_CACHED, 1); st(r + resolve.F_VALUE, v); st(r + resolve.F_PARAMS, 0); st(r + resolve.F_COUNT, 0); st(r + resolve.F_OUTER, 0);
+    new_node(parse.R_CALL, like, r, 0, 0, 0)
+}
+
+// The bodies of a quantifier over constant sets, one for each choice of its names: a list of \E over sets of one member,
+// which only give the names. 0 when a set is not constant.
+static mut TEMPLATE: i64 = 0;       // any definition, for the shape of new ones
+// The set of a bound, which stands in one more set for each choice around it.
+fn set_for(n: i64) -> i64 {
+    @unsafe {
+        let mut v: i64 = eval.eval(n, 0);
+        let mut j: i64 = 0;
+        while j < cnt(LETS) { if kind(at(LETS, j)) == parse.N_EX { v = value.elem(value.shaped(v), 0); } j = j + 1; }
+        value.shaped(value.elements(v, "quantifier bound"))
+    }
+}
+fn try_set() -> i64 { @unsafe { eval.look_at(UNSET, UNSET, 0); set_for(TRIED); } 0 }
+// apart: a property is taken apart. There TLC catches only one of its two kinds of exception (TLCRuntimeException), and with the
+// other (EvalException) it ends. Where it makes a formula of an expression it catches both.
+fn instances(n: i64, apart: bool) -> i64 {
+    @unsafe {
+        let k: i64 = nn(n);
+        let sets: i64 = grab(k + 1);
+        let mut each: i64 = 1;
+        let mut i: i64 = 0;
+        while i < k {
+            let s: i64 = ld(item(nb(n), i) + 8);
+            if s == 0 { return 0; }
+            if apart {
+                @unsafe { TRIED = around(s, true, parse.N_MAP); }
+                link.ready();
+                if link.class_of_error(try_set) == value.E_SPEC { return 0; }
+            }
+            else if level(s) > 0 && !has_a_value(around(s, true, parse.N_MAP)) { return 0; }
+            eval.look_at(UNSET, UNSET, 0);
+            let area: i64 = eval.area();
+            EARLY = true;
+            let v: i64 = set_for(around(s, true, parse.N_MAP));
+            EARLY = false;
+            eval.area_back(area);
+            if value.loose(v) || value.kind_of(v) != value.SET { return 0; }
+            st(sets + i * 8, v);
+            each = each * value.size(v);
+            if each > 100000 { formula.too_large(); }
+            i = i + 1;
+        }
+        let list: i64 = arr(0);
+        let mut m: i64 = 0;
+        while m < each {
+            let bounds: i64 = grab(k);
+            let mut left: i64 = m;
+            i = 0;
+            while i < k {
+                let v: i64 = ld(sets + i * 8);
+                let one: i64 = grab(1);
+                st(one, constant(n, TEMPLATE, value.elem(v, left % value.size(v))));
+                left = left / value.size(v);
+                let old: i64 = item(nb(n), i);
+                let names: i64 = ld(old + 16);
+                let b: i64 = grab(3 + names);
+                let mut j: i64 = 0;
+                while j < 3 + names { st(b + j * 8, ld(old + j * 8)); j = j + 1; }
+                st(b + 8, new_node(parse.N_ENUM, n, 0, one, 0, 1));
+                st(bounds + i * 8, b);
+                i = i + 1;
+            }
+            add(list, new_node(parse.N_EX, n, 0, bounds, 0, k));
+            m = m + 1;
+        }
+        list
+    }
+}
+
+// Before the specification is taken apart.
+pub fn begin(spec: i64, invariants: i64, unset: i64) { @unsafe { LETS = arr(0); SPEC = spec; INVARIANTS = invariants; UNSET = unset; } }
+
+// A temporal part of the specification other than [][Next]_v.
+pub fn assumed(n: i64) { @unsafe { if PARTS == 0 { PARTS = arr(0); } add(PARTS, n); add(PARTS, names_around()); add(PARTS, if PUT_IN { 1 } else { 0 }); } }
+fn names_around() -> i64 { @unsafe { let from: i64 = formula.begin(); let mut i: i64 = 0; while i < cnt(LETS) { formula.give(at(LETS, i)); i = i + 1; } formula.taken(from) } }
+fn go_back_to(names: i64) { @unsafe { cut(LETS, 0); let mut i: i64 = 1; while i <= ld(names) { add(LETS, ld(names + i * 8)); i = i + 1; } } }
+
+// Takes the config's property s apart, whose definition is d.
+pub fn property(s: i64, d: i64) {
+    @unsafe {
+        if STEPS == 0 { STEPS = arr(0); STARTS = arr(0); TEMPORALS = arr(0); NAMES = arr(0); }
+        TEMPLATE = d;
+        LISTED = s;
+        FALSE_NAME = lex.name("FALSE");
+        cut(LETS, 0);
+        PUT_IN = false;
+        enter_body(d);
+        part(ld(d + resolve.F_BODY), s);
+    }
+}
+static mut LISTED: i64 = 0;         // the name in the config
+static mut FALSE_NAME: i64 = 0;
+
+fn part(given_part: i64, name: i64) {
+    @unsafe {
+        let mut n: i64 = given_part;
+        let o: i64 = if PUT_IN { 0 } else { meant(n) };
+        if o != 0 { n = o; }
+        let k: i64 = kind(n);
+        let mut i: i64 = 0;
+        if k == parse.N_LET { enter(n); part(na(n), name); leave(); return; }
+        let given: i64 = passed(n);
+        if given != 0 { let r: i64 = step_out(); part(given, name); step_in(r); return; }
+        if is_built_in(n, resolve.P_TRUE) { return; }
+        if is_built_in(n, resolve.P_FALSE) { config_error("The spec is trivially false because FALSE is false.", 0, ""); }
+        if is_name(n) {
+            let d: i64 = na(n);
+            if has_value(d) {
+                if ld(d + resolve.F_VALUE) != TRUE { config_error("The spec is trivially false because ", name_of(n), " is false."); }
+                return;
+            }
+            enter_depth(n);
+            let old: bool = enter_body(d);
+            part(ld(d + resolve.F_BODY), name_of(n));
+            PUT_IN = old;
+            DEPTH = DEPTH - 1;
+            return;
+        }
+        if is_application(n) && !is_recursive(n) && !stays_whole(n) {
+            enter(n);
+            let old: bool = enter_body(na(n));
+            part(ld(na(n) + resolve.F_BODY), name_of(n));
+            PUT_IN = old;
+            leave();
+            return;
+        }
+        if k == parse.N_ALL {
+            let list: i64 = instances(n, true);
+            if list != 0 {
+                if cnt(list) == 0 { tautology(); }
+                while i < cnt(list) { enter(at(list, i)); part(na(n), place_name(na(n))); leave(); i = i + 1; }
+                return;
+            }
+        }
+        if is_built_in(n, resolve.P_IMPLIES) && SPEC != 0 && kind(item(nb(n), 0)) == parse.R_CALL && na(item(nb(n), 0)) == SPEC { part(item(nb(n), 1), name); return; }
+        if k == parse.N_CONJ { while i < nn(n) { part(item(nb(n), i), place_name(item(nb(n), i))); i = i + 1; } return; }
+        if k == parse.N_BOX {
+            let a: i64 = na(n);
+            let w: i64 = with_lets(a);
+            if kind(a) == parse.N_SQUARE { add(STEPS, name); add(STEPS, w); }
+            else if level(a) < 2 {
+                add(INVARIANTS, if is_name(a) || kind(a) == parse.R_VAR { name_of(a) } else if kind(a) == parse.R_LOCAL { na(a) }
+                    else if is_built_in(a, resolve.P_FALSE) { FALSE_NAME } else { name });
+                add(INVARIANTS, w);
+            }
+            else { temporal(n); }
+            return;
+        }
+        let w: i64 = with_lets(n);
+        let l: i64 = level(n);
+        if l == 3 { temporal(n); return; }
+        if l == 2 {
+            say("Error: The formula "); lex.say_name(name); say(" at "); resolve.say_place(n);
+            say(" is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES.\n");
+            quit(151);
+        }
+        add(STARTS, name); add(STARTS, w);
+    }
+}
+static mut DEPTH: i64 = 0;
+fn enter_depth(n: i64) { @unsafe { DEPTH = DEPTH + 1; if DEPTH > 200 { refuse(n); } } }
+
+fn temporal(n: i64) {
+    @unsafe {
+        ON = true;
+        let mut p: i64 = 0;
+        while p < cnt(NAMES) && at(NAMES, p) != LISTED { p = p + 1; }
+        if p == cnt(NAMES) { add(NAMES, LISTED); }
+        add(TEMPORALS, p); add(TEMPORALS, n); add(TEMPORALS, names_around()); add(TEMPORALS, if PUT_IN { 1 } else { 0 });
+    }
+}
+
+// ---------- from the syntax to a formula ----------
+
+pub static mut EARLY: bool = false;     // while such a part is worked out, where an error has a status of its own
+fn work_out(n: i64) -> bool {
+    @unsafe {
+        eval.look_at(UNSET, UNSET, 0);
+        let area: i64 = eval.area();
+        EARLY = true;
+        let r: bool = holds(with_lets(n));
+        EARLY = false;
+        eval.area_back(area);
+        r
+    }
+}
+
+// 1 or 0 when a condition has this value without any state, else -1. TLC simply tries it, and an error tells that it has none.
+static mut TRIED: i64 = 0; static mut GIVEN: i64 = 0;
+fn try_it() -> i64 { @unsafe { eval.look_at(UNSET, UNSET, 0); GIVEN = value.shaped(eval.eval(TRIED, 0)); } 0 }
+fn has_a_value(n: i64) -> bool { @unsafe { TRIED = n; link.ready(); link.attempted(try_it, true) } }
+fn known(n: i64) -> i64 {
+    if level(n) == 0 { return if work_out(n) { 1 } else { 0 }; }
+    if !has_a_value(with_lets(n)) { return -1; }
+    @unsafe { if GIVEN == TRUE { 1 } else if GIVEN == FALSE { 0 } else { -1 } }
+}
+
+// Whether something stands at the same place with the same names around it.
+fn stands_at(p: i64, n: i64) -> bool {
+    @unsafe {
+        if ld(p) != n || ld(ld(p + 8)) != cnt(LETS) { return false; }
+        let mut i: i64 = 0;
+        while i < cnt(LETS) { if ld(ld(p + 8) + 8 + i * 8) != at(LETS, i) { return false; } i = i + 1; }
+        true
+    }
+}
+fn new_place(which: i64) -> i64 { @unsafe { add(PLACES, which); cnt(PLACES) - 1 } }
+fn new_predicate(n: i64, x: i64, late: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < predicates() && !stands_at(ld(PREDICATES) + (i * PREDICATE + PLACED) * 8, n) { i = i + 1; }
+        if i == predicates() { add(PREDICATES, x); add(PREDICATES, late); add(PREDICATES, 0); add(PREDICATES, n); add(PREDICATES, names_around()); }
+        formula.predicate(new_place(i))
+    }
+}
+fn new_action(n: i64, x: i64, form: i64, whole: i64, guarded: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < actions() && !stands_at(ld(ACTIONS) + (i * ACT + PLACED) * 8, n) { i = i + 1; }
+        if i == actions() { add(ACTIONS, x); add(ACTIONS, form); add(ACTIONS, whole); add(ACTIONS, n); add(ACTIONS, names_around()); add(ACTIONS, guarded); }
+        formula.action(new_place(i))
+    }
+}
+pub fn predicates() -> i64 { @unsafe { cnt(PREDICATES) / PREDICATE } }
+pub fn actions() -> i64 { @unsafe { cnt(ACTIONS) / ACT } }
+pub fn predicate(i: i64) -> i64 { @unsafe { at(PREDICATES, i * PREDICATE) } }
+pub fn action(i: i64) -> i64 { @unsafe { at(ACTIONS, i * ACT) } }
+pub fn is_late(i: i64) -> bool { @unsafe { at(PREDICATES, i * PREDICATE + LATE) == 1 } }
+pub fn is_used(i: i64, how: i64) -> bool { @unsafe { (at(PREDICATES, i * PREDICATE + USED) & how) != 0 } }
+pub fn is_whole(i: i64) -> bool { @unsafe { at(ACTIONS, i * ACT + WHOLE) == 1 } }
+pub fn is_guarded(i: i64) -> bool { @unsafe { at(ACTIONS, i * ACT + GUARDED) == 1 } }
+// The predicate that says where a guarded action counts, which stands at the same place, or -1.
+pub fn guard_of(a: i64) -> i64 {
+    @unsafe {
+        if !is_guarded(a) { return -1; }
+        let mut i: i64 = 0;
+        while i < predicates() {
+            if at(PREDICATES, i * PREDICATE + PLACED) == at(ACTIONS, a * ACT + PLACED) && ld(at(PREDICATES, i * PREDICATE + PLACED + 1)) == ld(at(ACTIONS, a * ACT + PLACED + 1)) {
+                let x: i64 = at(PREDICATES, i * PREDICATE + PLACED + 1); let y: i64 = at(ACTIONS, a * ACT + PLACED + 1);
+                let mut j: i64 = 1;
+                while j <= ld(x) && ld(x + j * 8) == ld(y + j * 8) { j = j + 1; }
+                if j > ld(x) { return i; }
+            }
+            i = i + 1;
+        }
+        -1
+    }
+}
+fn which(l: i64) -> i64 { @unsafe { at(PLACES, formula.what(l)) } }
+
+// What prints, or changes from one time to the next, is worked out each time that TLC works it out.
+static mut PRINTING: bool = false;
+fn look_for_print(x: i64) { if prints(x) { @unsafe { PRINTING = true; } } }
+// What an instance makes constant by what it puts in for a variable stays a predicate for TLC, which only knows the module.
+fn stays_state(n: i64) -> bool { @unsafe { PUT_IN && resolve.ANY_OWN && level(n) <= 0 && resolve.uses_own(n) } }
+// A part without anything temporal in it.
+fn leaf(n: i64, l: i64) -> i64 {
+    if l > 2 { cannot(n); }
+    if l <= 0 { return formula.constant(work_out(n)); }
+    let x: i64 = with_lets(n);
+    look_for_print(x);
+    if l == 1 { new_predicate(n, x, 0) } else { new_action(n, x, if kind(n) == parse.N_SQUARE { SQUARE } else { 0 }, 0, 0) }
+}
+
+// Whether v' = v only when the whole state stays, and v is nothing but variables, by themselves or in tuples. Then nobody
+// has to work v out. Anything else in it could fail or print.
+static mut NAMED: i64 = 0;
+fn only_variables(n: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        if kind(n) == parse.R_VAR { stb(NAMED + na(n), 1); return true; }
+        if is_name(n) && kind(n) == parse.R_CALL && !is_cached(na(n)) {
+            enter_depth(n);
+            let r: bool = only_variables(ld(na(n) + resolve.F_BODY));
+            DEPTH = DEPTH - 1;
+            return r;
+        }
+        if kind(n) != parse.N_TUP { return false; }
+        while i < nn(n) { if !only_variables(item(nb(n), i)) { return false; } i = i + 1; }
+        true
+    }
+}
+fn covers(v: i64) -> bool {
+    @unsafe {
+        let n: i64 = cnt(resolve.VARS);
+        NAMED = grab(n / 8 + 1);
+        if !only_variables(v) { return false; }
+        let mut i: i64 = 0;
+        while i < n { if ldb(NAMED + i) == 0 { return false; } i = i + 1; }
+        true
+    }
+}
+fn same_formula(a: i64, b: i64) -> bool { a == b || kind(a) == parse.R_CALL && kind(b) == parse.R_CALL && na(a) == na(b) && nn(a) == 0 && nn(b) == 0 }
+
+// <<A>>_v: v is compared first, as TLC does it.
+fn angle(n: i64, a: i64, v: i64, whole: i64, guarded: i64) -> i64 {
+    let changed: i64 = built_in(n, resolve.P_NOT, built_in(n, resolve.P_UNCHANGED, v));
+    let list: i64 = grab(2);
+    st(list, changed); st(list + 8, a);
+    let step: i64 = with_lets(new_node(parse.N_CONJ, n, 0, list, 0, 2));
+    look_for_print(step);
+    new_action(n, step, ANGLE, whole, guarded)
+}
+
+// WF_v(A) or SF_v(A).
+fn fairness(n: i64) -> i64 {
+    @unsafe {
+        let a: i64 = na(n);
+        let v: i64 = nb(n);
+        let whole: i64 = if !GENERAL && cnt(LETS) == 0 && same_formula(a, ACTION) && covers(v) { 1 } else { 0 };
+        let strong: bool = nc(n) != 0;
+        // The names around it have their meaning from outside the ENABLED, which matters in an instance.
+        let about: i64 = new_node(parse.N_ANGLE, n, a, v, 0, 0);
+        st(about + parse.MARK, ld(n + parse.MARK));
+        let enabled: i64 = new_predicate(n, with_lets(built_in(n, resolve.P_ENABLED, about)), whole);
+        let step: i64 = angle(n, a, v, whole, if strong { 0 } else { 1 });
+        if !strong { return formula.always(formula.eventually(formula.either(formula.negation(enabled), step))); }
+        if !GENERAL { return formula.strong(enabled, step); }
+        formula.either(formula.eventually(formula.always(formula.negation(enabled))), formula.always(formula.eventually(step)))
+    }
+}
+
+// The formula that a use of a definition is, or a call c of one that stands for n.
+fn opened(n: i64, c: i64) -> i64 {
+    @unsafe {
+        let given: bool = is_application(c);
+        enter_depth(n);
+        if given { enter(c); }
+        let old: bool = enter_body(na(c));
+        let r: i64 = formula_of(ld(na(c) + resolve.F_BODY));
+        PUT_IN = old;
+        if given { leave(); }
+        DEPTH = DEPTH - 1;
+        if formula.level(r) > 2 { r } else { leaf(n, formula.level(r)) }
+    }
+}
+
+// The formula that an expression is. This is astToLive of TLC's Liveness.
+fn formula_of(n: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(n);
+        if k == parse.N_LET { enter(n); let r: i64 = formula_of(na(n)); leave(); return r; }
+        if is_name(n) && is_cached(na(n)) && !stays_state(n) { return leaf(n, 0); }
+        if is_name(n) || is_application(n) {
+            let l: i64 = level(n);
+            if l < 3 && (is_recursive(n) || !hides(n)) { return leaf(n, if stays_state(n) { 1 } else { l }); }
+            return opened(n, n);
+        }
+        if k == parse.R_PARAM {
+            let o: i64 = meant(n);
+            if o != 0 && (!is_recursive(o) || level(o) > 2) { return opened(n, o); }
+        }
+        if k == parse.N_BOX { return formula.always(formula_of(na(n))); }
+        if k == parse.N_DIAMOND { return formula.eventually(formula_of(na(n))); }
+        if k == parse.N_FAIR { return fairness(n); }
+        if k == parse.N_ANGLE { return angle(n, na(n), nb(n), 0, 0); }
+        if is_built_in(n, resolve.P_LEADSTO) {
+            let x: i64 = formula_of(item(nb(n), 0));
+            return formula.always(formula.either(formula.negation(x), formula.eventually(formula_of(item(nb(n), 1)))));
+        }
+        let mut r: i64 = 0;
+        if is_built_in(n, resolve.P_NOT) { r = formula.negation(formula_of(item(nb(n), 0))); }
+        if is_built_in(n, resolve.P_IMPLIES) { let x: i64 = formula_of(item(nb(n), 0)); r = formula.either(formula.negation(x), formula_of(item(nb(n), 1))); }
+        if k == parse.N_IF {
+            let c: i64 = known(na(n));
+            if c >= 0 { return formula_of(if c == 1 { nb(n) } else { nc(n) }); }
+            let x: i64 = formula_of(na(n));
+            let y: i64 = formula_of(nb(n));
+            r = formula.either(formula.both(x, y), formula.both(formula.negation(x), formula_of(nc(n))));
+        }
+        let listed: bool = k == parse.N_CONJ || k == parse.N_DISJ;
+        if listed || (k == parse.N_ALL || k == parse.N_EX) && (level(n) > 2 || hides(n)) {
+            let list: i64 = if listed { 0 } else { instances(n, false) };
+            if !listed && list == 0 { return leaf(n, level(n)); }
+            let sort: i64 = if k == parse.N_CONJ || k == parse.N_ALL { formula.AND } else { formula.OR };
+            let from: i64 = formula.begin();
+            let mut i: i64 = 0;
+            while i < (if listed { nn(n) } else { cnt(list) }) {
+                if !listed { enter(at(list, i)); }
+                formula.give_flat(sort, formula_of(if listed { item(nb(n), i) } else { na(n) }));
+                if !listed { leave(); }
+                i = i + 1;
+            }
+            r = formula.joined(sort, formula.taken(from));
+            if formula.count(r) == 0 { return formula.constant(k == parse.N_ALL); }
+        }
+        if r != 0 && formula.level(r) > 2 { return r; }
+        leaf(n, if stays_state(n) { 1 } else if r == 0 { level(n) } else { formula.level(r) })
+    }
+}
+
+// Whether an expression, or a definition that it uses, writes something or changes from one time to the next.
+static mut SEEN: i64 = 0;
+fn prints(n: i64) -> bool { @unsafe { SEEN = arr(0); } writes(n) }
+fn writes(n: i64) -> bool {
+    @unsafe {
+        if n == 0 { return false; }
+        let k: i64 = kind(n);
+        let p: i64 = if k == parse.R_PRIM { na(n) } else if k == parse.R_OPER && na(n) == parse.R_PRIM { nb(n) } else { 0 };
+        if p >= resolve.P_PRINT && p <= resolve.P_SET && p != resolve.P_ASSERT || p == resolve.P_RANDOM || p == resolve.P_ANY || p == resolve.P_TIME { return true; }
+        let mut i: i64 = 0;
+        let d: i64 = if k == parse.R_CALL || k == parse.R_LETREF { na(n) } else if k == parse.R_OPER && (na(n) == parse.R_CALL || na(n) == parse.R_LETREF) { nb(n) } else { 0 };
+        if d != 0 && !is_cached(d) {
+            while i < cnt(SEEN) && at(SEEN, i) != d { i = i + 1; }
+            if i == cnt(SEEN) { add(SEEN, d); if writes(ld(d + resolve.F_BODY)) { return true; } }
+            i = 0;
+        }
+        while resolve.part(n, i) != -1 { if writes(resolve.part(n, i)) { return true; } i = i + 1; }
+        false
+    }
+}
+
+// ---------- cases ----------
+
+// A case: [its solution, the next case of that solution, tests of a state that hold from one on, the same for steps, what holds
+// again and again of a state, of a step, strong fairness, a test for what holds of a state from one on]. The others are lists.
+static mut CASES: i64 = 0;
+const CASE: i64 = 8;
+const SOLUTION_OF: i64 = 0; const NEXT_CASE: i64 = 1; const STAYS: i64 = 2; const STEPS_STAY: i64 = 3; const OFTEN: i64 = 4; const OFTEN_STEPS: i64 = 5; const STRONG: i64 = 6; const STAY_TEST: i64 = 7;
+// The cases with one formula for the tableau are one solution, as in TLC: [the formula or 0, its first case, its last case, its tableau or 0,
+// the node that every way ends in or -1, a test for each node, 1 when a finite behaviour can be enough, and what TLC works out for each step
+// and for each state, whatever case it is for].
+static mut SOLUTIONS: i64 = 0;
+const SOLUTION: i64 = 9;
+const FORMULA: i64 = 0; const FIRST_CASE: i64 = 1; const LAST_CASE: i64 = 2; const TABLEAU: i64 = 3; const LOOP: i64 = 4; const TESTS: i64 = 5; const FINITE: i64 = 6; const FOR_STEPS: i64 = 7; const FOR_STATES: i64 = 8;
+fn of_case(c: i64, x: i64) -> i64 { @unsafe { at(CASES, c * CASE + x) } }
+fn of_solution(s: i64, x: i64) -> i64 { @unsafe { at(SOLUTIONS, s * SOLUTION + x) } }
+fn solutions() -> i64 { @unsafe { cnt(SOLUTIONS) / SOLUTION } }
+
+static mut ASSUMED: i64 = 0;        // the fairness of the specification, as formulas
+static mut CLAIMED: i64 = 0;        // the properties: [place in NAMES, formula]
+
+// Marks what the predicates of a formula are used for.
+fn mark_used(l: i64, how: i64) {
+    let k: i64 = formula.kind(l);
+    if k == formula.BOOL || k == formula.ACTION { return; }
+    if k == formula.STATE { @unsafe { let p: i64 = which(l) * PREDICATE + USED; put(PREDICATES, p, at(PREDICATES, p) | how); } return; }
+    if k != formula.AND && k != formula.OR && k != formula.STRONG { mark_used(formula.what(l), how); return; }
+    let mut i: i64 = 0;
+    while i < formula.count(l) { mark_used(formula.part(l, i), how); i = i + 1; }
+}
+fn mark_all(list: i64, how: i64) { let mut i: i64 = 1; while i <= ld(list) { mark_used(ld(list + i * 8), how); i = i + 1; } }
+
+// The formulas of a list that speak about steps, or those that do not.
+fn about_steps(list: i64, steps: bool) -> i64 {
+    let from: i64 = formula.begin();
+    let mut i: i64 = 1;
+    while i <= ld(list) { if formula.acts(ld(list + i * 8)) == steps { formula.give(ld(list + i * 8)); } i = i + 1; }
+    formula.taken(from)
+}
+
+fn add_case(l: i64) {
+    @unsafe {
+        let tf: i64 = formula.sorted(l, formula.TEMPORAL);
+        let f: i64 = if ld(tf) == 0 { 0 } else if ld(tf) == 1 { ld(tf + 8) } else { formula.joined(formula.AND, tf) };
+        let c: i64 = cnt(CASES) / CASE;
+        let mut s: i64 = 0;
+        while s < solutions() && !formula.same(of_solution(s, FORMULA), f) { s = s + 1; }
+        if s == solutions() { add(SOLUTIONS, f); add(SOLUTIONS, c); add(SOLUTIONS, c); add(SOLUTIONS, 0); add(SOLUTIONS, -1); add(SOLUTIONS, 0); add(SOLUTIONS, 0); add(SOLUTIONS, 0); add(SOLUTIONS, 0); }
+        else { put(CASES, of_solution(s, LAST_CASE) * CASE + NEXT_CASE, c); put(SOLUTIONS, s * SOLUTION + LAST_CASE, c); }
+        let ends: i64 = formula.sorted(l, formula.ENDS_IN);
+        add(CASES, s); add(CASES, -1);
+        add(CASES, about_steps(ends, false)); add(CASES, about_steps(ends, true));
+        add(CASES, formula.sorted(l, formula.OFTEN_STATE)); add(CASES, formula.sorted(l, formula.OFTEN_STEP)); add(CASES, formula.sorted(l, formula.FAIR)); add(CASES, 0);
+        let mut i: i64 = STAYS;
+        while i < STAY_TEST { mark_all(of_case(c, i), IN_CONDITION); i = i + 1; }
+    }
+}
+
+// Gives the formulas of a list that have not been given since from.
+fn give_new(list: i64, from: i64) {
+    let mut i: i64 = 1;
+    while i <= ld(list) { if !formula.was_given(ld(list + i * 8), from) { formula.give(ld(list + i * 8)); } i = i + 1; }
+}
+fn list_work(s: i64) {
+    @unsafe {
+        let mut from: i64 = formula.begin();
+        let mut c: i64 = of_solution(s, FIRST_CASE);
+        while c >= 0 {
+            give_new(of_case(c, OFTEN_STEPS), from); give_new(of_case(c, STAYS), from); give_new(of_case(c, STEPS_STAY), from);
+            let mut i: i64 = 1;
+            while i <= ld(of_case(c, STRONG)) { give_new(formula.what(ld(of_case(c, STRONG) + i * 8)), from); i = i + 1; }
+            c = of_case(c, NEXT_CASE);
+        }
+        put(SOLUTIONS, s * SOLUTION + FOR_STEPS, formula.taken(from));
+        from = formula.begin();
+        c = of_solution(s, FIRST_CASE);
+        while c >= 0 { give_new(of_case(c, OFTEN), from); c = of_case(c, NEXT_CASE); }
+        put(SOLUTIONS, s * SOLUTION + FOR_STATES, formula.taken(from));
+    }
+}
+
+fn is_empty_case(c: i64) -> bool {
+    let mut i: i64 = STAYS;
+    while i < STAY_TEST { if ld(of_case(c, i)) > 0 { return false; } i = i + 1; }
+    true
+}
+
+fn next_of(tableau: i64, i: i64) -> i64 { ld(ld(ld(tableau) + 8 + i * 8) + formula.NODE_NEXT) }
+
+// Builds the tableau of a solution. When all ways through it end in one node after one step, and there is no promise, the
+// graph of the states does.
+fn add_tableau(s: i64) {
+    @unsafe {
+        let f: i64 = of_solution(s, FORMULA);
+        if f == 0 { return; }
+        let t: i64 = formula.tableau(f);
+        put(SOLUTIONS, s * SOLUTION + TABLEAU, t);
+        let n: i64 = ld(ld(t));
+        let mut end: i64 = if ld(ld(t + 16)) == 0 { -1 } else { -2 };
+        let mut accepts: bool = false;
+        let mut i: i64 = 0;
+        while i < n {
+            mark_all(ld(ld(ld(t) + 8 + i * 8) + formula.NODE_TESTS), IN_TABLEAU);
+            if formula.accepts(ld(t), i) { accepts = true; }
+            let next: i64 = next_of(t, i);
+            if ld(next) != 1 || end != -1 && end != ld(next + 8) { end = -2; } else { end = ld(next + 8); }
+            i = i + 1;
+        }
+        put(SOLUTIONS, s * SOLUTION + LOOP, end);
+        let mut c: i64 = of_solution(s, FIRST_CASE);
+        while c >= 0 && accepts { if is_empty_case(c) { put(SOLUTIONS, s * SOLUTION + FINITE, 1); CAN_BE_FINITE = true; } c = of_case(c, NEXT_CASE); }
+    }
+}
+static mut CAN_BE_FINITE: bool = false;
+
+// After all properties. next is what the specification does.
+pub fn finish(next: i64) {
+    @unsafe {
+        if !ON { return; }
+        ACTION = next;
+        WITH_KEYS = config.VIEW != 0 || config.SYMMETRY != 0;
+        PREDICATES = arr(0); ACTIONS = arr(0); PLACES = arr(0); CASES = arr(0); SOLUTIONS = arr(0); CLAIMED = arr(0);
+        let mut from: i64 = formula.begin();
+        let mut i: i64 = 0;
+        while i < many(PARTS) { go_back_to(at(PARTS, i + 1)); PUT_IN = at(PARTS, i + 2) == 1; formula.give_flat(formula.AND, formula_of(at(PARTS, i))); i = i + 3; }
+        ASSUMED = formula.taken(from);
+        i = 0;
+        while i < cnt(TEMPORALS) { go_back_to(at(TEMPORALS, i + 2)); add(CLAIMED, at(TEMPORALS, i)); PUT_IN = at(TEMPORALS, i + 3) == 1; add(CLAIMED, formula_of(at(TEMPORALS, i + 1))); i = i + 4; }
+        cut(LETS, 0);
+        from = formula.begin();
+        i = 0;
+        while i < cnt(CLAIMED) { formula.give(formula.negation(at(CLAIMED, i + 1))); i = i + 2; }
+        let broken: i64 = formula.joined(formula.OR, formula.taken(from));
+        from = formula.begin();
+        i = 1;
+        while i <= ld(ASSUMED) { formula.give(ld(ASSUMED + i * 8)); i = i + 1; }
+        formula.give(if formula.count(broken) == 1 { formula.part(broken, 0) } else { broken });
+        let l: i64 = formula.normal(formula.simple(formula.pushed(formula.joined(formula.AND, formula.taken(from)), false)));
+        if formula.is_false(l) { tautology(); }
+        i = 0;
+        while i < (if formula.kind(l) == formula.OR { formula.count(l) } else { 1 }) {
+            add_case(formula.flat(if formula.kind(l) == formula.OR { formula.part(l, i) } else { l }));
+            i = i + 1;
+        }
+        WORDS = predicates() / IN_A_WORD + 1;
+        i = 0;
+        while i < solutions() { add_tableau(i); list_work(i); i = i + 1; }
+        make_tests();
+        KEPT = arr(0); MEMO = arr(0);
+        ROW_A = grab(cnt(resolve.VARS) + 1); ROW_B = grab(cnt(resolve.VARS) + 1);
+    }
+    no_graph();
+}
+
+// ---------- tests ----------
+
+// The label of a state has a bit for each predicate that is not late. A test asks for a list of formulas about one state:
+// [the list, the bits to look at, the values they must have], or 0 instead of the bits when that does not say it.
+pub static mut WORDS: i64 = 0;
+pub const IN_A_WORD: i64 = 60;
+
+// Adds what a formula asks of the bits. False when it asks for something else.
+fn ask_bits(l: i64, look: i64, values: i64) -> bool {
+    let k: i64 = formula.kind(l);
+    let mut i: i64 = 0;
+    if k == formula.AND { while i < formula.count(l) { if !ask_bits(formula.part(l, i), look, values) { return false; } i = i + 1; } return true; }
+    if k == formula.BOOL { return formula.what(l) == 1; }
+    let no: bool = k == formula.NOT;
+    let x: i64 = if no { formula.what(l) } else { l };
+    if formula.kind(x) != formula.STATE { return false; }
+    let p: i64 = which(x);
+    if is_late(p) { return false; }
+    let w: i64 = p / IN_A_WORD * 8;
+    let bit: i64 = 1 << (p % IN_A_WORD);
+    if (ld(look + w) & bit) != 0 && ((ld(values + w) & bit) == 0) != no { return false; }
+    st(look + w, ld(look + w) | bit);
+    if !no { st(values + w, ld(values + w) | bit); }
+    true
+}
+fn test_of(list: i64) -> i64 {
+    @unsafe {
+        let r: i64 = grab(3);
+        let look: i64 = grab(WORDS); let values: i64 = grab(WORDS);
+        let mut i: i64 = 1;
+        while i <= ld(list) && ask_bits(ld(list + i * 8), look, values) { i = i + 1; }
+        st(r, list);
+        if i > ld(list) { st(r + 8, look); st(r + 16, values); }
+        r
+    }
+}
+fn joined_lists(x: i64, y: i64) -> i64 {
+    let from: i64 = formula.begin();
+    let mut i: i64 = 1;
+    while i <= ld(x) { formula.give(ld(x + i * 8)); i = i + 1; }
+    i = 1;
+    while i <= ld(y) { formula.give(ld(y + i * 8)); i = i + 1; }
+    formula.taken(from)
+}
+fn make_tests() {
+    @unsafe {
+        let mut s: i64 = 0;
+        while s < solutions() {
+            let t: i64 = of_solution(s, TABLEAU);
+            if t != 0 {
+                let from: i64 = formula.begin();
+                let mut i: i64 = 0;
+                while i < ld(ld(t)) { formula.give(test_of(ld(ld(ld(t) + 8 + i * 8) + formula.NODE_TESTS))); i = i + 1; }
+                put(SOLUTIONS, s * SOLUTION + TESTS, formula.taken(from));
+            }
+            // Where the states alone do, what the last node asks has to hold in the component too.
+            let end: i64 = of_solution(s, LOOP);
+            let mut c: i64 = of_solution(s, FIRST_CASE);
+            while c >= 0 {
+                let list: i64 = of_case(c, STAYS);
+                put(CASES, c * CASE + STAY_TEST, test_of(if t != 0 && end >= 0 { joined_lists(ld(test_at(s, end)), list) } else { list }));
+                c = of_case(c, NEXT_CASE);
+            }
+            s = s + 1;
+        }
+    }
+}
+fn test_at(s: i64, node: i64) -> i64 { ld(of_solution(s, TESTS) + 8 + node * 8) }
+
+fn passes(test: i64, p: i64) -> bool {
+    @unsafe {
+        let look: i64 = ld(test + 8);
+        let mut i: i64 = 0;
+        if look != 0 {
+            let values: i64 = ld(test + 16);
+            let bits: i64 = bits_of(p);
+            while i < WORDS { if (ld(bits + i * 8) & ld(look + i * 8)) != ld(values + i * 8) { return false; } i = i + 1; }
+            return true;
+        }
+        i = 1;
+        while i <= ld(ld(test)) { if !is_true(ld(ld(test) + i * 8), p) { return false; } i = i + 1; }
+        true
+    }
+}
+
+// ---------- one state ----------
+
+fn holds(n: i64) -> bool {
+    let v: i64 = eval.eval(n, 0);
+    if v == TRUE { return true; }
+    if v == FALSE { return false; }
+    value.failing();
+    say("A state predicate was evaluated to a non-boolean value.\n"); resolve.say_place(n);
+    value.failed(value.E_SPEC);
+    false
+}
+
+// The successors of the state being expanded that satisfy the constraints: a row of values for each.
+pub static mut KEPT: i64 = 0;
+pub fn successor(row: i64) {
+    @unsafe {
+        let n: i64 = cnt(resolve.VARS);
+        let mut i: i64 = 0;
+        while i < n { add(KEPT, ld(row + i * 8)); i = i + 1; }
+    }
+}
+pub fn begin_source() { @unsafe { cut(KEPT, 0); } }
+
+// While a state is worked out, a predicate or an action is worked out once: [by row, 0 for the state itself, then by successor:
+// the predicates and the actions of the step to it, 0 not yet, 1 false, 2 true].
+static mut SOURCE: i64 = 0;
+static mut MEMO: i64 = 0;
+static mut FRESH: i64 = 0;             // by row: 1 when it is worked out, 0 when it equals one before it
+fn begin_state(row: i64, rows: i64) {
+    @unsafe {
+        SOURCE = row;
+        let n: i64 = rows * (predicates() + actions());
+        cut(MEMO, 0);
+        mem.room(MEMO, n);
+        let mut i: i64 = 0;
+        while i < n { st(ld(MEMO) + i * 8, 0); i = i + 1; }
+    }
+}
+// Whether row j is one that TLC puts into its set of successors: not equal to one before it, nor to the state itself. To
+// find that out for very many rows would take longer than to work them out again.
+fn is_new_row(j: i64, rows: i64) -> bool {
+    @unsafe {
+        if j == 0 || rows > 64 && !PRINTING { return true; }
+        let n: i64 = cnt(resolve.VARS);
+        let mut k: i64 = 0;
+        while k < j {
+            let mut i: i64 = 0;
+            while i < n && ld(row_at(k) + i * 8) == ld(row_at(j) + i * 8) { i = i + 1; }
+            if i == n { return false; }
+            k = k + 1;
+        }
+        true
+    }
+}
+fn row_at(j: i64) -> i64 { @unsafe { if j == 0 { SOURCE } else { ld(KEPT) + (j - 1) * cnt(resolve.VARS) * 8 } } }
+fn worked_out(m: i64, n: i64, next: i64, j: i64) -> bool {
+    @unsafe {
+        let p: i64 = ld(MEMO) + m * 8;
+        if ld(p) == 0 || PRINTING {
+            let area: i64 = eval.area();
+            eval.look_at(if next == 0 { row_at(j) } else { SOURCE }, if next == 0 { UNSET } else { next }, 0);
+            let r: bool = holds(n);
+            eval.area_back(area);
+            st(p, if r { 2 } else { 1 });
+        }
+        ld(p) == 2
+    }
+}
+// Whether a formula holds in the state of row j, or of the step to it. -1 when that depends on the step, which is only
+// known when steps.
+fn now(l: i64, j: i64, state: i64, steps: bool) -> i64 {
+    let k: i64 = formula.kind(l);
+    if k == formula.BOOL { return formula.what(l); }
+    let each: i64 = predicates() + actions();
+    if k == formula.STATE { let p: i64 = which(l); return if worked_out(state * each + p, predicate(p), 0, state) { 1 } else { 0 }; }
+    if k == formula.ACTION {
+        if !steps { return -1; }
+        let a: i64 = which(l);
+        return if worked_out(j * each + predicates() + a, action(a), row_at(j), j) { 1 } else { 0 };
+    }
+    if k == formula.NOT { let x: i64 = now(formula.what(l), j, state, steps); return if x < 0 { x } else { 1 - x }; }
+    let mut r: i64 = if k == formula.AND { 1 } else { 0 };
+    let mut i: i64 = 0;
+    while i < formula.count(l) {
+        let x: i64 = now(formula.part(l, i), j, state, steps);
+        if x == (if k == formula.AND { 0 } else { 1 }) { return x; }
+        if x < 0 { r = x; }
+        i = i + 1;
+    }
+    r
+}
+// One after the other until one is false, as TLC does it for a node.
+fn node_now(list: i64, j: i64) {
+    let mut i: i64 = 1;
+    while i <= ld(list) && now(ld(list + i * 8), j, j, false) != 0 { i = i + 1; }
+}
+fn list_now(list: i64, j: i64, steps: bool) { let mut i: i64 = 1; while i <= ld(list) { now(ld(list + i * 8), j, 0, steps); i = i + 1; } }
+
+// What TLC works out for a step, or as much of it as belongs to the state, and what it works out for the state.
+fn steps_now(s: i64, j: i64, steps: bool) { list_now(of_solution(s, FOR_STEPS), j, steps); }
+fn states_now(s: i64) { list_now(of_solution(s, FOR_STATES), 0, false); }
+// The first nodes of a tableau in the states of row from to the one before to.
+fn nodes_now(s: i64, nodes: i64, from: i64, to: i64) {
+    let mut i: i64 = 0;
+    while i < nodes {
+        let mut j: i64 = from;
+        while j < to { node_now(ld(test_at(s, i)), j); j = j + 1; }
+        i = i + 1;
+    }
+}
+fn nodes_of(s: i64) -> i64 { if of_solution(s, TABLEAU) == 0 { 0 } else { ld(ld(of_solution(s, TABLEAU))) } }
+fn first_nodes(s: i64) -> i64 { if of_solution(s, TABLEAU) == 0 { 0 } else { ld(of_solution(s, TABLEAU) + 8) } }
+
+// Whether the predicate has been worked out for the last state.
+pub fn has_met(i: i64) -> bool { @unsafe { at(MEMO, i) != 0 } }
+fn write_label(p: i64) {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < WORDS { st(p + i * 8, 0); i = i + 1; }
+        i = 0;
+        while i < predicates() {
+            if ld(ld(MEMO) + i * 8) == 2 && !is_late(i) { let q: i64 = p + i / IN_A_WORD * 8; st(q, ld(q) | (1 << (i % IN_A_WORD))); }
+            i = i + 1;
+        }
+    }
+}
+
+// What TLC works out for a new initial state, before the invariants.
+pub fn first(row: i64) {
+    begin_state(row, 1);
+    let mut s: i64 = 0;
+    while s < solutions() { nodes_now(s, first_nodes(s), 0, 1); s = s + 1; }
+}
+
+// The label of a state, at p. An error in it is reported.
+pub fn label(row: i64, p: i64) { label_of(row, p, false); }
+// ahead: only what TLC works out before the state is expanded. What this prints has been printed.
+fn label_of(row: i64, p: i64, ahead: bool) {
+    let out: i64 = mem.hold();
+    begin_state(row, 1);
+    let mut s: i64 = 0;
+    while s < solutions() {
+        if !ahead { steps_now(s, 0, false); states_now(s); }
+        nodes_now(s, nodes_of(s), 0, 1);
+        s = s + 1;
+    }
+    write_label(p);
+    mem.out_cut(out);
+    mem.release();
+}
+
+// Works out what TLC works out when a state has all its successors, so that an error in it comes at its time. The state
+// itself is the last successor. The label of the state goes to p.
+pub fn close(row: i64, p: i64) {
+    @unsafe {
+        let rows: i64 = 1 + cnt(KEPT) / cnt(resolve.VARS);
+        begin_state(row, rows);
+        // Room for one word more for each row, behind the facts.
+        mem.room(MEMO, rows * (predicates() + actions()) + rows);
+        FRESH = ld(MEMO) + rows * (predicates() + actions()) * 8;
+        let mut r: i64 = 0;
+        while r < rows { st(FRESH + r * 8, if is_new_row(r, rows) { 1 } else { 0 }); r = r + 1; }
+        let mut s: i64 = 0;
+        while s < solutions() {
+            let mut j: i64 = 1;
+            while j <= rows { if ld(FRESH + j % rows * 8) == 1 { steps_now(s, j % rows, true); } j = j + 1; }
+            states_now(s);
+            let nodes: i64 = nodes_of(s);
+            let mut i: i64 = 0;
+            while i < nodes { j = 1; while j < rows { if ld(FRESH + j * 8) == 1 { node_now(ld(test_at(s, i)), j); } j = j + 1; } i = i + 1; }
+            nodes_now(s, nodes_of(s), 0, 1);
+            s = s + 1;
+        }
+        write_label(p);
+    }
+}
+
+// ---------- the graph ----------
+
+pub static mut EDGES: i64 = 0;      // the states that edges lead to, 4 bytes each, in the order they were found
+pub static mut ENDS: i64 = 0;       // by state: where its edges end, counted in edges
+pub static mut LABELS: i64 = 0;     // WORDS words for each state
+
+pub fn ld4(p: i64) -> i64 { @unsafe { *(p as usize as *mut u32) as i64 } }
+pub fn st4(p: i64, x: i64) { @unsafe { *(p as usize as *mut u32) = x as u32; } }
+
+pub fn no_graph() {
+    @unsafe {
+        if EDGES == 0 { EDGES = arr(65536); ENDS = arr(8192); LABELS = arr(8192); POINTS = arr(0); POINT_OF = arr(0); POINT_EDGES = arr(0); }
+        cut(EDGES, 0); cut(ENDS, 0); cut(LABELS, 0); cut(POINTS, 0); cut(POINT_OF, 0); cut(POINT_EDGES, 0);
+        COUNT = 0;
+    }
+}
+
+// For the search by the evaluator, which adds one edge after the other.
+static mut COUNT: i64 = 0;
+pub fn add_edge(to: i64) {
+    @unsafe {
+        cut(EDGES, COUNT / 2);
+        mem.room(EDGES, 1);
+        st4(ld(EDGES) + COUNT * 4, to);
+        COUNT = COUNT + 1;
+    }
+}
+// Ends the edges of a state, whose label is at p.
+pub fn end_edges(p: i64) {
+    @unsafe {
+        let s: i64 = cnt(ENDS);
+        add(ENDS, COUNT);
+        let mut i: i64 = 0;
+        while i < WORDS { add(LABELS, ld(p + i * 8)); i = i + 1; }
+        if !WITH_KEYS { return; }
+        i = from(s);
+        while i < COUNT { let q: i64 = new_point(row_at(1 + i - from(s)), edge(i)); keep_step(q, s, 1 + i - from(s)); add(POINT_EDGES, q); i = i + 1; }
+        let own: i64 = new_point(SOURCE, s);
+        i = grab(WORDS);
+        put(POINTS, own * POINT + 4, i);
+        let mut w: i64 = 0;
+        while w < WORDS { st(i + w * 8, ld(p + w * 8)); w = w + 1; }
+        put(POINTS, own * POINT + 2, from(s)); put(POINTS, own * POINT + 3, COUNT);
+        add(POINT_OF, own);
+    }
+}
+
+pub fn from(s: i64) -> i64 { if s == 0 { 0 } else { at(@unsafe { ENDS }, s - 1) } }
+pub fn to(s: i64) -> i64 { at(@unsafe { ENDS }, s) }
+pub fn edge(i: i64) -> i64 { ld4(ld(@unsafe { EDGES }) + i * 4) }
+
+// With a VIEW or SYMMETRY, a state of the graph stands for all that have its key, and TLC works predicates and actions
+// out on the one it has at hand. So a point is one of those: [its values, its place in the graph, where its edges begin and end, the
+// address of its label or 0, the state it was a successor of or -1, the actions of that step: by action 0 not known, 1 no,
+// 2 yes]. An edge leads to a point. Without keys a point is a state.
+static mut WITH_KEYS: bool = false;       // there are keys
+static mut POINTS: i64 = 0;
+const POINT: i64 = 7;
+static mut POINT_OF: i64 = 0;       // by state: the point it was expanded from
+static mut POINT_EDGES: i64 = 0;
+fn new_point(row: i64, s: i64) -> i64 {
+    @unsafe {
+        let n: i64 = cnt(resolve.VARS);
+        let r: i64 = grab(n + 1);
+        let mut i: i64 = 0;
+        while i < n { st(r + i * 8, ld(row + i * 8)); i = i + 1; }
+        add(POINTS, r); add(POINTS, s); add(POINTS, -1); add(POINTS, -1); add(POINTS, 0); add(POINTS, -1); add(POINTS, 0);
+        cnt(POINTS) / POINT - 1
+    }
+}
+// Keeps what is known about the step to point q, which is that of row j.
+fn keep_step(q: i64, s: i64, j: i64) {
+    @unsafe {
+        let n: i64 = actions();
+        let r: i64 = grab(n + 1);
+        let mut i: i64 = 0;
+        while i < n { st(r + i * 8, at(MEMO, j * (predicates() + n) + predicates() + i)); i = i + 1; }
+        put(POINTS, q * POINT + 5, s); put(POINTS, q * POINT + 6, r);
+    }
+}
+fn state_of(p: i64) -> i64 { @unsafe { if WITH_KEYS { at(POINTS, p * POINT + 1) } else { p } } }
+fn point_of(s: i64) -> i64 { @unsafe { if WITH_KEYS { at(POINT_OF, s) } else { s } } }
+fn first_edge(p: i64) -> i64 { @unsafe { if !WITH_KEYS { return from(p); } expand(p); at(POINTS, p * POINT + 2) } }
+fn last_edge(p: i64) -> i64 { @unsafe { if WITH_KEYS { at(POINTS, p * POINT + 3) } else { to(p) } } }
+fn point_at(e: i64) -> i64 { @unsafe { if WITH_KEYS { at(POINT_EDGES, e) } else { edge(e) } } }
+fn bits_of(p: i64) -> i64 {
+    @unsafe {
+        if !WITH_KEYS { return ld(LABELS) + p * WORDS * 8; }
+        if at(POINTS, p * POINT + 4) == 0 { let b: i64 = grab(WORDS); label(at(POINTS, p * POINT), b); put(POINTS, p * POINT + 4, b); }
+        at(POINTS, p * POINT + 4)
+    }
+}
+// The successors of a point that was never expanded itself.
+pub static mut EXPAND: fn() -> i64 = nothing;       // puts the successors of the values at B into KEPT, and by add_target where they are
+static mut TARGETS: i64 = 0;
+pub fn add_target(s: i64) { @unsafe { add(TARGETS, s); } }
+fn expand(p: i64) {
+    @unsafe {
+        if at(POINTS, p * POINT + 2) >= 0 { return; }
+        if TARGETS == 0 { TARGETS = arr(0); }
+        cut(TARGETS, 0); begin_source();
+        B = at(POINTS, p * POINT);
+        let f: fn() -> i64 = EXPAND;
+        f();
+        put(POINTS, p * POINT + 2, cnt(POINT_EDGES));
+        let mut i: i64 = 0;
+        while i < cnt(TARGETS) { if at(TARGETS, i) >= 0 { add(POINT_EDGES, new_point(row_at(1 + i), at(TARGETS, i))); } i = i + 1; }
+        put(POINTS, p * POINT + 3, cnt(POINT_EDGES));
+    }
+}
+
+// Facts that no label has. A hook reads A, B and K, see value.blood.
+pub static mut A: i64 = 0; pub static mut B: i64 = 0; pub static mut K: i64 = 0;
+pub static mut LOAD: fn() -> i64 = nothing;         // puts the values of state A into the row at B
+pub static mut IS_DISABLED: fn() -> i64 = nothing;  // 1 when the late predicate K is false in state A
+pub static mut IS_TAKEN: fn() -> i64 = nothing;     // 1 when the step from state A to B is one of action K
+static mut ROW_A: i64 = 0; static mut ROW_B: i64 = 0;
+pub fn load(p: i64, row: i64) {
+    @unsafe {
+        let mut i: i64 = 0;
+        if WITH_KEYS { while i < cnt(resolve.VARS) { st(row + i * 8, ld(at(POINTS, p * POINT) + i * 8)); i = i + 1; } return; }
+        A = p; B = row;
+        let f: fn() -> i64 = LOAD;
+        f();
+    }
+}
+
+// What these print has been printed in the search, except when TLC names the broken properties.
+static mut NAMING: bool = false;
+pub fn work_out_disabled() -> i64 {
+    @unsafe {
+        let out: i64 = mem.hold();
+        let area: i64 = eval.area();
+        let k: i64 = K;
+        load(A, ROW_A);
+        eval.look_at(ROW_A, UNSET, 0);
+        let r: bool = holds(predicate(k));
+        eval.area_back(area);
+        if !NAMING { mem.out_cut(out); }
+        mem.release();
+        if r { 0 } else { 1 }
+    }
+}
+pub fn work_out_taken() -> i64 {
+    @unsafe {
+        let out: i64 = mem.hold();
+        let area: i64 = eval.area();
+        let k: i64 = K; let b: i64 = B;
+        load(A, ROW_A);
+        load(b, ROW_B);
+        eval.look_at(ROW_A, ROW_B, 0);
+        let r: bool = holds(action(k));
+        eval.area_back(area);
+        if !NAMING { mem.out_cut(out); }
+        mem.release();
+        if r { 1 } else { 0 }
+    }
+}
+
+fn is_enabled(p: i64, i: i64) -> bool {
+    @unsafe {
+        // A step to another state is a step of the action.
+        let mut e: i64 = first_edge(p);
+        while e < last_edge(p) { if !WITH_KEYS && edge(e) != p { return true; } e = e + 1; }
+        A = p; K = i;
+        let f: fn() -> i64 = IS_DISABLED;
+        f() == 0
+    }
+}
+fn is_taken(p: i64, q: i64, a: i64) -> bool {
+    @unsafe {
+        let form: i64 = at(ACTIONS, a * ACT + FORM);
+        if p == q && form != 0 { return form == SQUARE; }
+        if is_whole(a) && !WITH_KEYS { return true; }
+        if WITH_KEYS && at(POINTS, q * POINT + 5) >= 0 && at(POINT_OF, at(POINTS, q * POINT + 5)) == p {
+            let known: i64 = ld(at(POINTS, q * POINT + 6) + a * 8);
+            if known != 0 { return known == 2; }
+        }
+        A = p; B = q; K = a;
+        let f: fn() -> i64 = IS_TAKEN;
+        f() == 1
+    }
+}
+// Whether a formula holds in a state.
+fn is_true(l: i64, p: i64) -> bool { true_of(l, p, -1) == 1 }
+// The same for one about the step from p to q, or -1 when there is no q and it depends on the step.
+fn true_of(l: i64, p: i64, q: i64) -> i64 {
+    let k: i64 = formula.kind(l);
+    if k == formula.BOOL { return formula.what(l); }
+    if k == formula.STATE {
+        let i: i64 = which(l);
+        if is_late(i) { return if is_enabled(p, i) { 1 } else { 0 }; }
+        return (ld(bits_of(p) + i / IN_A_WORD * 8) >> (i % IN_A_WORD)) & 1;
+    }
+    if k == formula.ACTION { return if q < 0 { -1 } else if is_taken(p, q, which(l)) { 1 } else { 0 }; }
+    if k == formula.NOT { let x: i64 = true_of(formula.what(l), p, q); return if x < 0 { x } else { 1 - x }; }
+    let mut r: i64 = if k == formula.AND { 1 } else { 0 };
+    let mut i: i64 = 0;
+    while i < formula.count(l) {
+        let x: i64 = true_of(formula.part(l, i), p, q);
+        if x == (if k == formula.AND { 0 } else { 1 }) { return x; }
+        if x < 0 { r = x; }
+        i = i + 1;
+    }
+    r
+}
+
+// ---------- the graph that is searched ----------
+
+// Either that of the states, or one whose nodes are a state together with a node of a tableau. Every state may repeat
+// itself. In the second graph that is an edge like the others, because the tableau goes on meanwhile.
+static mut ALONE: bool = false;         // it is that of the states
+static mut SOLVED: i64 = 0;             // the solution it is made for
+static mut SIZE: i64 = 0;
+static mut LINKS: i64 = 0; static mut LINKS_END: i64 = 0;   // like EDGES and ENDS, but the addresses of the first of them
+static mut LINK_POINTS: i64 = 0;        // with keys, by edge: the point it leads to
+static mut WIDTH: i64 = 1;              // how many nodes the tableau has
+static mut KEYS: i64 = 0;               // by node: its state * WIDTH + its node of the tableau
+static mut KEY_POINTS: i64 = 0;         // with keys, by node: its point
+static mut ROOTS: i64 = 0;              // how many nodes are first ones. They have the lowest numbers
+fn links_from(n: i64) -> i64 { if n == 0 { 0 } else { ld(@unsafe { LINKS_END } + n * 8 - 8) } }
+fn links_to(n: i64) -> i64 { ld(@unsafe { LINKS_END } + n * 8) }
+fn link(e: i64) -> i64 { ld4(@unsafe { LINKS } + e * 4) }
+fn node_state(n: i64) -> i64 { @unsafe { if ALONE { n } else { at(KEYS, n) / WIDTH } } }
+fn node_point(n: i64) -> i64 { @unsafe { if ALONE { n } else if WITH_KEYS { at(KEY_POINTS, n) } else { at(KEYS, n) / WIDTH } } }
+fn node_formulas(n: i64) -> i64 { @unsafe { ld(ld(of_solution(SOLVED, TABLEAU)) + 8 + at(KEYS, n) % WIDTH * 8) } }
+fn link_point(e: i64) -> i64 { @unsafe { if WITH_KEYS { at(LINK_POINTS, e) } else { node_state(link(e)) } } }
+
+// The states alone.
+fn use_states(n: i64) { @unsafe { ALONE = true; SIZE = n; LINKS = ld(EDGES); LINKS_END = ld(ENDS); } }
+
+// Building the other graph. Its links are first kept in the order in which its nodes were gone through.
+static mut IDS: i64 = 0;                // by key, 4 bytes: 1 + the number of the node
+static mut MADE: i64 = 0; static mut MADE_COUNT: i64 = 0;
+static mut BEGINS: i64 = 0; static mut CLOSES: i64 = 0;     // by node: where its links are in MADE
+static mut WAITING: i64 = 0;            // by state, 4 bytes: 1 + the last node that waits until the state is expanded
+static mut BEFORE: i64 = 0;             // by node: the one that waited before it
+static mut LATER: i64 = 0;              // nodes of states that have been expanded before
+static mut EXPANDED: i64 = 0;           // states below this one have been
+static mut IN_ORDER: bool = false;
+static mut ENOUGH: i64 = -1;            // a node from which every behaviour breaks a property
+
+fn node(s: i64, t: i64, p: i64) -> i64 {
+    @unsafe {
+        let key: i64 = s * WIDTH + t;
+        let old: i64 = ld4(IDS + key * 4);
+        if old != 0 { return old - 1; }
+        let n: i64 = cnt(KEYS);
+        add(KEYS, key);
+        if WITH_KEYS { add(KEY_POINTS, p); }
+        st4(IDS + key * 4, n + 1);
+        if IN_ORDER {
+            add(BEGINS, 0); add(CLOSES, 0); add(BEFORE, 0);
+            if s < EXPANDED { add(LATER, n); } else { put(BEFORE, n, ld4(WAITING + s * 4)); st4(WAITING + s * 4, n + 1); }
+        }
+        n
+    }
+}
+fn add_link(n: i64, p: i64) {
+    @unsafe {
+        if MADE_COUNT / 2 == ld(MADE + 16) { cut(MADE, MADE_COUNT / 2); mem.room(MADE, 1); }
+        st4(ld(MADE) + MADE_COUNT * 4, n);
+        MADE_COUNT = MADE_COUNT + 1;
+        if WITH_KEYS { add(LINK_POINTS, p); }
+    }
+}
+fn node_passes(t: i64, p: i64) -> bool { let tests: i64 = of_solution(@unsafe { SOLVED }, TESTS); tests == 0 || passes(ld(tests + 8 + t * 8), p) }
+
+// Of several edges to one place TLC keeps the first that fits. Without a tableau it does so only when the place has been
+// expanded before state s.
+fn is_kept(e: i64, first: i64, t: i64, s: i64) -> bool {
+    if of_solution(@unsafe { SOLVED }, TABLEAU) == 0 && state_of(point_at(e)) >= s { return true; }
+    let mut i: i64 = first;
+    while i < e { if state_of(point_at(i)) == state_of(point_at(e)) && node_passes(t, point_at(i)) { return false; } i = i + 1; }
+    true
+}
+
+// Adds the links of a node. late: its state had been expanded before the node was found.
+fn go_through(n: i64, p: i64, late: bool) {
+    @unsafe {
+        let s: i64 = at(KEYS, n) / WIDTH;
+        let t: i64 = at(KEYS, n) % WIDTH;
+        let tableau: i64 = of_solution(SOLVED, TABLEAU);
+        let next: i64 = if tableau == 0 { 0 } else { next_of(tableau, t) };
+        let many_next: i64 = if tableau == 0 { 1 } else { ld(next) };
+        let first: i64 = first_edge(p);
+        let end: i64 = last_edge(p);
+        let mut e: i64 = first;
+        while e <= end {
+            // The state itself is the last.
+            let q: i64 = if e == end { p } else { point_at(e) };
+            let to: i64 = if e == end { s } else { state_of(q) };
+            // A step to the state itself comes last in any case, and generated code may leave out the others.
+            if !WITH_KEYS && e < end && q == p { e = e + 1; continue; }
+            let mut i: i64 = 0;
+            while i < many_next {
+                let t1: i64 = if tableau == 0 { 0 } else { ld(next + 8 + i * 8) };
+                // TLC goes through a node that is found late from its own state on, and that step then comes first.
+                if node_passes(t1, q) && (!WITH_KEYS || e == end || is_kept(e, first, t1, s) && !(late && to == s && node_passes(t1, p))) {
+                    if late && e == end && ENOUGH < 0 && of_solution(SOLVED, FINITE) == 1 && formula.accepts(ld(tableau), t1) { ENOUGH = n; }
+                    add_link(node(to, t1, q), q);
+                }
+                i = i + 1;
+            }
+            e = e + 1;
+        }
+    }
+}
+
+// The graph for solution s, whose first states are initial. In TLC's order it can stop at the state whose expansion shows that
+// a finite behaviour is enough, which it returns, or -1.
+fn combine(s: i64, states: i64, initial: i64, in_order: bool) -> i64 {
+    @unsafe {
+        if KEYS == 0 { KEYS = arr(0); KEY_POINTS = arr(0); MADE = arr(0); LINK_POINTS = arr(0); BEGINS = arr(0); CLOSES = arr(0); BEFORE = arr(0); LATER = arr(0); }
+        ALONE = false; SOLVED = s; ENOUGH = -1; IN_ORDER = in_order; EXPANDED = 0;
+        cut(KEYS, 0); cut(KEY_POINTS, 0); cut(LINK_POINTS, 0); cut(BEGINS, 0); cut(CLOSES, 0); cut(BEFORE, 0); cut(LATER, 0);
+        MADE_COUNT = 0;
+        WIDTH = if nodes_of(s) == 0 { 1 } else { nodes_of(s) };
+        let places: i64 = KNOWN_STATES * WIDTH * 4;
+        IDS = mem.pages(places + 8);
+        if in_order { WAITING = mem.pages(KNOWN_STATES * 4 + 8); }
+        let mut i: i64 = 0;
+        while i < initial {
+            let mut t: i64 = 0;
+            while t < (if of_solution(s, TABLEAU) == 0 { 1 } else { first_nodes(s) }) { if node_passes(t, point_of(i)) { node(i, t, point_of(i)); } t = t + 1; }
+            i = i + 1;
+        }
+        ROOTS = cnt(KEYS);
+        let mut found: i64 = -1;
+        if !in_order {
+            i = 0;
+            while i < cnt(KEYS) { go_through(i, at(KEYS, i) / WIDTH, false); add(CLOSES, MADE_COUNT); i = i + 1; }
+        }
+        i = 0;
+        while in_order && i < states && found < 0 {
+            EXPANDED = i + 1;
+            let mut n: i64 = ld4(WAITING + i * 4);
+            while n > 0 {
+                put(BEGINS, n - 1, MADE_COUNT);
+                if WITH_KEYS { put(KEY_POINTS, n - 1, point_of(i)); }
+                go_through(n - 1, point_of(i), false);
+                put(CLOSES, n - 1, MADE_COUNT);
+                n = at(BEFORE, n - 1);
+            }
+            while cnt(LATER) > 0 {
+                let l: i64 = at(LATER, cnt(LATER) - 1);
+                cut(LATER, cnt(LATER) - 1);
+                put(BEGINS, l, MADE_COUNT);
+                go_through(l, if WITH_KEYS { at(KEY_POINTS, l) } else { at(KEYS, l) / WIDTH }, true);
+                put(CLOSES, l, MADE_COUNT);
+            }
+            if ENOUGH >= 0 { found = i; }
+            i = i + 1;
+        }
+        mem.unmap(IDS, places + 8);
+        if in_order { mem.unmap(WAITING, KNOWN_STATES * 4 + 8); put_in_order(); }
+        SIZE = cnt(KEYS); LINKS = ld(MADE); LINKS_END = ld(CLOSES);
+        found
+    }
+}
+// Puts the links in the order of the nodes.
+fn put_in_order() {
+    @unsafe {
+        let links: i64 = arr(MADE_COUNT / 2 + 1);
+        let points: i64 = arr(if WITH_KEYS { MADE_COUNT } else { 0 });
+        let mut c: i64 = 0;
+        let mut n: i64 = 0;
+        while n < cnt(KEYS) {
+            let mut e: i64 = at(BEGINS, n);
+            while e < at(CLOSES, n) { st4(ld(links) + c * 4, ld4(ld(MADE) + e * 4)); if WITH_KEYS { add(points, at(LINK_POINTS, e)); } c = c + 1; e = e + 1; }
+            put(CLOSES, n, c);
+            n = n + 1;
+        }
+        mem.unmap(ld(MADE), ld(MADE + 16) * 8); mem.unmap(ld(LINK_POINTS), ld(LINK_POINTS + 16) * 8);
+        MADE = links; LINK_POINTS = points;
+    }
+}
+
+// ---------- components ----------
+
+const DONE: i64 = 4294967295;
+static mut MARKS: i64 = 0;          // by node, 4 bytes: 0 not seen, its number on the way, or DONE
+static mut WAY: i64 = 0;            // the nodes of components that are not complete
+static mut FRAMES: i64 = 0;         // [node, next link, lowest number it can go back to, its own number]
+static mut SEEN_SO_FAR: i64 = 0;
+static mut CASE_NOW: i64 = -1;      // the case whose steps count, or -1
+fn mark_of(s: i64) -> i64 { ld4(@unsafe { MARKS } + s * 4) }
+fn set_mark(s: i64, x: i64) { st4(@unsafe { MARKS } + s * 4, x); }
+
+// Whether every step that the case allows from one on may go from node n along link e. The state itself when e is -1.
+fn may_go(n: i64, e: i64) -> bool {
+    @unsafe {
+        if CASE_NOW < 0 { return true; }
+        let list: i64 = of_case(CASE_NOW, STEPS_STAY);
+        let mut i: i64 = 1;
+        while i <= ld(list) {
+            let p: i64 = node_point(n);
+            if true_of(ld(list + i * 8), p, if e < 0 { p } else { link_point(e) }) == 0 { return false; }
+            i = i + 1;
+        }
+        true
+    }
+}
+
+fn visit(s: i64) {
+    @unsafe {
+        SEEN_SO_FAR = SEEN_SO_FAR + 1;
+        set_mark(s, SEEN_SO_FAR);
+        add(WAY, s);
+        mem.room(FRAMES, 4);
+        let p: i64 = ld(FRAMES) + cnt(FRAMES) * 8;
+        st(p, s); st(p + 8, links_from(s)); st(p + 16, SEEN_SO_FAR); st(p + 24, SEEN_SO_FAR);
+        cut(FRAMES, cnt(FRAMES) + 4);
+    }
+}
+
+// Tarjan's algorithm from node s through the nodes that are not DONE, which all are DONE afterwards. Components of more
+// than one node go to found: [size, nodes...].
+fn components(s: i64, found: i64) {
+    @unsafe {
+        if mark_of(s) != 0 { return; }
+        let all: bool = CASE_NOW < 0 || ld(of_case(CASE_NOW, STEPS_STAY)) == 0;
+        visit(s);
+        while cnt(FRAMES) > 0 {
+            let p: i64 = ld(FRAMES) + (cnt(FRAMES) - 4) * 8;
+            let v: i64 = ld(p);
+            let end: i64 = links_to(v);
+            let mut e: i64 = ld(p + 8);
+            let mut low: i64 = ld(p + 16);
+            let mut next: i64 = -1;
+            while e < end {
+                let t: i64 = link(e);
+                let m: i64 = mark_of(t);
+                e = e + 1;
+                if m >= low && m != 0 || !all && !may_go(v, e - 1) { continue; }
+                if m == 0 { next = t; break; }
+                low = m;
+            }
+            st(p + 8, e); st(p + 16, low);
+            if next >= 0 { visit(next); continue; }
+            cut(FRAMES, cnt(FRAMES) - 4);
+            if cnt(FRAMES) > 0 { let q: i64 = ld(FRAMES) + (cnt(FRAMES) - 4) * 8 + 16; if low < ld(q) { st(q, low); } }
+            if low == ld(p + 24) {
+                let mut i: i64 = cnt(WAY) - 1;
+                while at(WAY, i) != v { i = i - 1; }
+                let n: i64 = cnt(WAY) - i;
+                if n > 1 { add(found, n); }
+                while i < cnt(WAY) { set_mark(at(WAY, i), DONE); if n > 1 { add(found, at(WAY, i)); } i = i + 1; }
+                cut(WAY, cnt(WAY) - n);
+            }
+        }
+    }
+}
+
+// ---------- a behaviour that breaks a property ----------
+
+pub static mut LASSO: i64 = 0;      // its states, or with keys its points
+pub static mut BACK: i64 = 0;       // the place in LASSO where the last state goes back to, or -1 when it repeats itself
+pub static mut STOPPED: i64 = -1;   // the state whose expansion showed that LASSO is enough by itself, or -1
+static mut REACHED_FROM: i64 = 0;   // by node, 4 bytes: 1 + the node before it on the shortest way, DONE for a first node
+static mut QUEUE: i64 = 0;
+static mut INSIDE: i64 = 0;         // by node, a byte: 1 in the component that is looked at
+static mut FIRSTS: i64 = 0; static mut KNOWN_STATES: i64 = 0;
+
+fn reached_from(s: i64) -> i64 { ld4(@unsafe { REACHED_FROM } + s * 4) }
+fn reach(s: i64, x: i64) { @unsafe { st4(REACHED_FROM + s * 4, x); add(QUEUE, s); } }
+fn forget_ways() { @unsafe { let mut i: i64 = 0; while i < cnt(QUEUE) { st4(REACHED_FROM + at(QUEUE, i) * 4, 0); i = i + 1; } cut(QUEUE, 0); } }
+
+// Adds the way to s, without the node it starts from when skip.
+fn add_way(s: i64, skip: bool) {
+    @unsafe {
+        let n: i64 = cnt(LASSO);
+        let mut x: i64 = s;
+        while reached_from(x) != DONE { add(LASSO, x); x = reached_from(x) - 1; }
+        if !skip { add(LASSO, x); }
+        let mut i: i64 = n;
+        let mut j: i64 = cnt(LASSO) - 1;
+        while i < j { let y: i64 = at(LASSO, i); put(LASSO, i, at(LASSO, j)); put(LASSO, j, y); i = i + 1; j = j - 1; }
+    }
+}
+
+// Whether a behaviour can begin in a node, and whether it can go on to one.
+fn can_begin(s: i64) -> bool {
+    @unsafe {
+        if !ALONE { return s < ROOTS; }
+        if s >= FIRSTS { return false; }
+        let first: i64 = first_nodes(SOLVED);
+        let mut i: i64 = 0;
+        while i < first { if passes(test_at(SOLVED, i), s) { return true; } i = i + 1; }
+        first == 0
+    }
+}
+fn can_go_to(s: i64) -> bool { @unsafe { !ALONE || of_solution(SOLVED, LOOP) < 0 || passes(test_at(SOLVED, of_solution(SOLVED, LOOP)), s) } }
+
+// All nodes that a behaviour of the solution can come to.
+fn reach_all() {
+    @unsafe {
+        forget_ways();
+        let mut s: i64 = 0;
+        while s < (if ALONE { FIRSTS } else { ROOTS }) { if can_begin(s) { reach(s, DONE); } s = s + 1; }
+        let mut i: i64 = 0;
+        while i < cnt(QUEUE) {
+            s = at(QUEUE, i);
+            let mut e: i64 = links_from(s);
+            while e < links_to(s) { let t: i64 = link(e); if reached_from(t) == 0 && can_go_to(t) { reach(t, s + 1); } e = e + 1; }
+            i = i + 1;
+        }
+    }
+}
+
+// What a component must have: [what sort, formula]. WANTED in one of its states or steps, KEEPS a promise in one of its nodes,
+// TAKES a step of strong fairness when its action is possible somewhere.
+static mut NEEDS: i64 = 0;
+const WANTED: i64 = 0; const KEEPS: i64 = 1; const TAKES: i64 = 2; const NOTHING: i64 = 3;
+fn needs() -> i64 { @unsafe { cnt(NEEDS) / 2 } }
+fn need_all(list: i64, sort: i64) { let mut i: i64 = 1; while i <= ld(list) { @unsafe { add(NEEDS, sort); add(NEEDS, ld(list + i * 8)); } i = i + 1; } }
+
+fn stays(n: i64) -> bool { passes(of_case(@unsafe { CASE_NOW }, STAY_TEST), node_point(n)) }
+// Whether a node can repeat itself for ever.
+fn repeats(n: i64) -> bool {
+    if @unsafe { ALONE } { return may_go(n, -1); }
+    let mut e: i64 = links_from(n);
+    // With keys there can be several such steps, and TLC looks only at the first.
+    while e < links_to(n) { if link(e) == n { return may_go(n, e); } e = e + 1; }
+    false
+}
+
+// Whether need k holds because of node n, and then the node that the step for it leads to, n when it needs none, or -1.
+// Only steps inside the component count.
+fn witness(n: i64, k: i64) -> i64 {
+    @unsafe {
+        let sort: i64 = at(NEEDS, 2 * k);
+        let f: i64 = at(NEEDS, 2 * k + 1);
+        if sort == NOTHING { return n; }
+        if sort == KEEPS { return if formula.keeps(node_formulas(n), f) { n } else { -1 }; }
+        let l: i64 = if sort == TAKES { formula.part(f, 1) } else { f };
+        let p: i64 = node_point(n);
+        let r: i64 = true_of(l, p, -1);
+        if r >= 0 { return if r == 1 { n } else { -1 }; }
+        let mut e: i64 = links_from(n);
+        while e < links_to(n) {
+            let t: i64 = link(e);
+            if ldb(INSIDE + t) == 1 && true_of(l, p, link_point(e)) == 1 && may_go(n, e) { return t; }
+            e = e + 1;
+        }
+        -1
+    }
+}
+
+// Whether all needs hold in a node that repeats itself.
+fn enough_alone(n: i64) -> bool {
+    @unsafe {
+        let p: i64 = node_point(n);
+        let mut k: i64 = 0;
+        while k < needs() {
+            let f: i64 = at(NEEDS, 2 * k + 1);
+            let sort: i64 = at(NEEDS, 2 * k);
+            if sort == KEEPS { if !formula.keeps(node_formulas(n), f) { return false; } }
+            else if sort == TAKES { if is_true(formula.part(f, 0), p) && true_of(formula.part(f, 1), p, p) == 0 { return false; } }
+            else if true_of(f, p, p) == 0 { return false; }
+            k = k + 1;
+        }
+        true
+    }
+}
+
+// Whether one of the needs is weak fairness of an action that every step to another state is one of.
+fn wants_whole() -> bool {
+    @unsafe {
+        let mut k: i64 = 0;
+        while k < needs() {
+            let f: i64 = at(NEEDS, 2 * k + 1);
+            if at(NEEDS, 2 * k) == WANTED && formula.kind(f) == formula.OR && formula.count(f) == 2 {
+                let x: i64 = formula.part(f, 0); let y: i64 = formula.part(f, 1);
+                if formula.kind(x) == formula.NOT && formula.kind(formula.what(x)) == formula.STATE && is_late(which(formula.what(x))) && formula.kind(y) == formula.ACTION && is_whole(which(y)) { return true; }
+            }
+            k = k + 1;
+        }
+        false
+    }
+}
+static mut LAST_STATES: i64 = 0;        // the states without a step to another one, once they have been looked for
+fn find_last_states() {
+    @unsafe {
+        if LAST_STATES != 0 { return; }
+        LAST_STATES = arr(0);
+        let ends: i64 = ld(ENDS); let edges: i64 = ld(EDGES);
+        let mut e: i64 = 0;
+        let mut s: i64 = 0;
+        while s < SIZE {
+            let end: i64 = ld(ends + s * 8);
+            while e < end && ld4(edges + e * 4) == s { e = e + 1; }
+            if e == end { add(LAST_STATES, s); }
+            e = end;
+            s = s + 1;
+        }
+    }
+}
+
+fn set_inside(list: i64, p: i64, x: i64) { let mut i: i64 = 0; while i < at(list, p) { stb(@unsafe { INSIDE } + at(list, p + 1 + i), x); i = i + 1; } }
+fn found_in(list: i64, p: i64, k: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < at(list, p) { if witness(at(list, p + 1 + i), k) >= 0 { return true; } i = i + 1; }
+    false
+}
+// Where the action of a strong fairness is possible but no step of the component is one, those states have to go, and what is
+// left is looked at again: the smaller components go to the end of the list.
+fn enough_together(list: i64, p: i64) -> bool {
+    @unsafe {
+        let n: i64 = at(list, p);
+        let mut good: bool = true;
+        let mut k: i64 = 0;
+        while k < needs() && good { if at(NEEDS, 2 * k) != TAKES && !found_in(list, p, k) { good = false; } k = k + 1; }
+        if !good { return false; }
+        let mut out: i64 = 0;
+        k = 0;
+        while k < needs() {
+            if at(NEEDS, 2 * k) == TAKES && !found_in(list, p, k) {
+                let f: i64 = formula.part(at(NEEDS, 2 * k + 1), 0);
+                let mut i: i64 = 1;
+                while i <= n {
+                    let s: i64 = at(list, p + i);
+                    if ldb(INSIDE + s) == 1 && is_true(f, node_point(s)) { stb(INSIDE + s, 2); out = out + 1; }
+                    i = i + 1;
+                }
+            }
+            k = k + 1;
+        }
+        if out == 0 { return true; }
+        let mut i: i64 = 1;
+        while i <= n { let s: i64 = at(list, p + i); if ldb(INSIDE + s) == 1 { set_mark(s, 0); } i = i + 1; }
+        SEEN_SO_FAR = 0;
+        i = 1;
+        while i <= n { components(at(list, p + i), list); i = i + 1; }
+        false
+    }
+}
+
+// Goes on in the component from the last node of LASSO to the nearest one that is a witness for k, or with k -1 to goal.
+fn go_on(k: i64, goal: i64) {
+    @unsafe {
+        let here: i64 = at(LASSO, cnt(LASSO) - 1);
+        forget_ways();
+        reach(here, DONE);
+        let mut i: i64 = 0;
+        loop {
+            let s: i64 = at(QUEUE, i);
+            let w: i64 = if k >= 0 { witness(s, k) } else if s == goal { s } else { -1 };
+            if w >= 0 { add_way(s, true); if w != s { add(LASSO, w); } return; }
+            let mut e: i64 = links_from(s);
+            while e < links_to(s) { let t: i64 = link(e); if ldb(INSIDE + t) == 1 && reached_from(t) == 0 && may_go(s, e) { reach(t, s + 1); } e = e + 1; }
+            i = i + 1;
+        }
+    }
+}
+// Whether the loop so far, from place p of LASSO on, has a witness for k.
+fn has_witness(p: i64, k: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = p;
+        while i < cnt(LASSO) {
+            let w: i64 = witness(at(LASSO, i), k);
+            if w == at(LASSO, i) || w >= 0 && i + 1 < cnt(LASSO) && w == at(LASSO, i + 1) { return true; }
+            i = i + 1;
+        }
+        false
+    }
+}
+
+fn one_step(s: i64) -> i64 {
+    let mut e: i64 = links_from(s);
+    while e < links_to(s) { let t: i64 = link(e); if t != s && ldb(@unsafe { INSIDE } + t) == 1 && may_go(s, e) { return t; } e = e + 1; }
+    s
+}
+
+// The loop through the component at p of list, after the shortest way to one of its nodes. False when there is no way.
+fn loop_through(list: i64, p: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(QUEUE) && ldb(INSIDE + at(QUEUE, i)) == 0 { i = i + 1; }
+        if i == cnt(QUEUE) { return false; }
+        let start: i64 = at(QUEUE, i);
+        // Strong fairness of an action that is possible nowhere here needs no step.
+        let mut k: i64 = 0;
+        while k < needs() { if at(NEEDS, 2 * k) == TAKES && !found_in(list, p, k) { put(NEEDS, 2 * k, NOTHING); } k = k + 1; }
+        cut(LASSO, 0);
+        add_way(start, false);
+        BACK = cnt(LASSO) - 1;
+        k = 0;
+        while k < needs() { if !has_witness(BACK, k) { go_on(k, 0); } k = k + 1; }
+        // All may hold in the first node, but it could not repeat itself, or another need failed there alone.
+        if cnt(LASSO) == BACK + 1 { add(LASSO, one_step(start)); }
+        if at(LASSO, cnt(LASSO) - 1) != start { go_on(-1, start); }
+        cut(LASSO, cnt(LASSO) - 1);
+        true
+    }
+}
+
+// Looks for a behaviour that fits a case. all has the components of the whole graph.
+fn fits(c: i64, all: i64, some: i64) -> bool {
+    @unsafe {
+        CASE_NOW = c;
+        cut(NEEDS, 0);
+        need_all(of_case(c, OFTEN), WANTED); need_all(of_case(c, OFTEN_STEPS), WANTED);
+        if of_solution(SOLVED, TABLEAU) != 0 && !ALONE { need_all(ld(of_solution(SOLVED, TABLEAU) + 16), KEEPS); }
+        need_all(of_case(c, STRONG), TAKES);
+        let mut reached: bool = false;
+        let mut s: i64 = 0;
+        // With keys a step inside one node can be one of an action.
+        while WITH_KEYS && s < SIZE {
+            if stays(s) && repeats(s) {
+                cut(some, 0); add(some, 1); add(some, s);
+                set_inside(some, 0, 1);
+                if enough_together(some, 0) { reach_all(); if loop_through(some, 0) { return true; } }
+                set_inside(some, 0, 0);
+            }
+            s = s + 1;
+        }
+        // Only a state without a step to another one can stay when the whole next-state action is fair.
+        let few: bool = ALONE && wants_whole();
+        if few { find_last_states(); }
+        while s < (if few { cnt(LAST_STATES) } else { SIZE }) {
+            let n: i64 = if few { at(LAST_STATES, s) } else { s };
+            if stays(n) && repeats(n) && enough_alone(n) {
+                if !reached { reach_all(); reached = true; }
+                if reached_from(n) != 0 { cut(LASSO, 0); add_way(n, false); BACK = -1; return true; }
+            }
+            s = s + 1;
+        }
+        let mut a: i64 = 0;
+        while a < cnt(all) {
+            let n: i64 = at(all, a);
+            cut(some, 0);
+            let mut i: i64 = 1;
+            while i <= n { if stays(at(all, a + i)) { set_mark(at(all, a + i), 0); } i = i + 1; }
+            i = 1;
+            SEEN_SO_FAR = 0;
+            while i <= n { components(at(all, a + i), some); i = i + 1; }
+            let mut q: i64 = 0;
+            while q < cnt(some) {
+                set_inside(some, q, 1);
+                if enough_together(some, q) {
+                    if !reached { reach_all(); reached = true; }
+                    if loop_through(some, q) { return true; }
+                }
+                set_inside(some, q, 0);
+                q = q + at(some, q) + 1;
+            }
+            a = a + n + 1;
+        }
+        false
+    }
+}
+
+// Makes a trace of the nodes in LASSO: their states, without those that only repeat the one before.
+fn show_states() {
+    @unsafe {
+        let nodes: i64 = LASSO;
+        let states: i64 = arr(cnt(nodes));
+        let mut back: i64 = -1;
+        let mut i: i64 = 0;
+        while i < cnt(nodes) {
+            let s: i64 = node_state(at(nodes, i));
+            if cnt(states) == 0 || at(states, cnt(states) - 1) != s { add(states, s); }
+            if i == BACK { back = cnt(states) - 1; }
+            i = i + 1;
+        }
+        while back >= 0 && cnt(states) - 1 > back && at(states, cnt(states) - 1) == at(states, back) { cut(states, cnt(states) - 1); }
+        if back == cnt(states) - 1 { back = -1; }
+        LASSO = states; BACK = back;
+        if WITH_KEYS { follow(); }
+    }
+}
+// With keys each state of a trace is a successor of the one before, with the key that the graph asks for.
+fn follow() {
+    @unsafe {
+        let mut i: i64 = 0;
+        let mut p: i64 = 0;
+        while i < cnt(LASSO) {
+            let s: i64 = at(LASSO, i);
+            if i == 0 { p = point_of(s); }
+            else {
+                let mut e: i64 = first_edge(p);
+                while e < last_edge(p) && state_of(point_at(e)) != s { e = e + 1; }
+                p = if e < last_edge(p) { point_at(e) } else { point_of(s) };
+            }
+            put(LASSO, i, p);
+            i = i + 1;
+        }
+    }
+}
+
+fn new_marks(n: i64) {
+    @unsafe {
+        if MARKS != 0 { mem.unmap(MARKS, MARKED * 4 + 8); mem.unmap(REACHED_FROM, MARKED * 4 + 8); mem.unmap(INSIDE, MARKED + 8); }
+        MARKED = n;
+        MARKS = mem.pages(n * 4 + 8); REACHED_FROM = mem.pages(n * 4 + 8); INSIDE = mem.pages(n + 8);
+        cut(QUEUE, 0);
+    }
+}
+static mut MARKED: i64 = 0;
+fn all_components(all: i64) { @unsafe { cut(all, 0); CASE_NOW = -1; SEEN_SO_FAR = 0; let mut s: i64 = 0; while s < SIZE { components(s, all); s = s + 1; } } }
+
+fn begin_check(known: i64, initial: i64) {
+    @unsafe {
+        KNOWN_STATES = known; FIRSTS = initial;
+        WAY = arr(0); FRAMES = arr(0); QUEUE = arr(0); LASSO = arr(0); NEEDS = arr(0);
+    }
+}
+
+// States that have not been expanded yet get the part of their label that TLC has worked out, which is that for the tableaus.
+fn know_ahead(known: i64) {
+    @unsafe {
+        let mut s: i64 = cnt(if WITH_KEYS { POINT_OF } else { LABELS }) / (if WITH_KEYS { 1 } else { WORDS });
+        let p: i64 = grab(WORDS);
+        while s < known {
+            A = s; B = ROW_A;
+            let f: fn() -> i64 = LOAD;
+            f();
+            let mut i: i64 = 0;
+            if WITH_KEYS { add(POINT_OF, new_point(ROW_A, s)); }
+            else {
+                label_of(ROW_A, p, true);
+                while i < WORDS { add(LABELS, ld(p + i * 8)); i = i + 1; }
+            }
+            s = s + 1;
+        }
+    }
+}
+
+// Whether a finite behaviour breaks a property, however it goes on. TLC notices that when it has expanded a state, one after the
+// other, so this comes before errors that it finds later. The states below expanded have been.
+// Whether an error in a step of state s changes TLC's status. TLC still closes the state. When the step that stays there leads
+// to a new node of a tableau, it goes on from that node and makes the successors again, with the same error. To say where that
+// was, it closes the state once more, with the nodes that it has by then. Only an error in this round counts.
+const TOO_FAR: i64 = 1000000;       // behind so many states the graph is too large for a question about the status
+pub fn comes_again(s: i64, initial: i64) -> bool {
+    @unsafe {
+        if s > TOO_FAR || initial > TOO_FAR { return false; }
+        let mut known: i64 = if initial > s { initial } else { s + 1 };
+        let mut e: i64 = 0;
+        while s > 0 && e < to(s - 1) { if edge(e) >= known { known = edge(e) + 1; } e = e + 1; }
+        begin_check(known, initial);
+        know_ahead(known);
+        let mut errors: i64 = 0;
+        let mut i: i64 = 0;
+        while i < solutions() {
+            if of_solution(i, TABLEAU) != 0 {
+                combine(i, s, initial, true);
+                FOUND = arr(0); ENOUGH = -1;
+                let mut n: i64 = 0;
+                while n < cnt(KEYS) { if at(KEYS, n) / WIDTH == s { add(FOUND, at(KEYS, n) % WIDTH); } n = n + 1; }
+                let mut again: bool = true;
+                while again {
+                    // A round goes through the nodes that were there before it, in the order in which they were found.
+                    let there: i64 = cnt(FOUND);
+                    again = false;
+                    n = 0;
+                    while n < there && !again { again = goes_on_from(at(FOUND, n), s, false); n = n + 1; }
+                    // Once a finite behaviour is enough, TLC keeps the status of the first error.
+                    if again && ENOUGH < 0 { errors = errors + 1; }
+                    if errors == 2 { return true; }
+                }
+            }
+            i = i + 1;
+        }
+        false
+    }
+}
+static mut FOUND: i64 = 0;          // the nodes of the tableau that TLC has for the state
+// late: the node is new. TLC goes through it from its state on, unless a node behind it shows that a finite behaviour is enough.
+fn goes_on_from(t: i64, s: i64, late: bool) -> bool {
+    @unsafe {
+        let tableau: i64 = of_solution(SOLVED, TABLEAU);
+        let next: i64 = next_of(tableau, t);
+        let mut i: i64 = 1;
+        while i <= ld(next) {
+            let t1: i64 = ld(next + i * 8);
+            if node_passes(t1, point_of(s)) {
+                if late && ENOUGH < 0 && of_solution(SOLVED, FINITE) == 1 && formula.accepts(ld(tableau), t1) { ENOUGH = 0; return false; }
+                let mut n: i64 = 0;
+                while n < cnt(FOUND) && at(FOUND, n) != t1 { n = n + 1; }
+                if n == cnt(FOUND) { add(FOUND, t1); if goes_on_from(t1, s, true) { return true; } }
+            }
+            i = i + 1;
+        }
+        late
+    }
+}
+pub fn stops(expanded: i64, initial: i64) -> bool {
+    @unsafe {
+        if !CAN_BE_FINITE || expanded == 0 { return false; }
+        // The states that are known then.
+        let mut known: i64 = initial;
+        let mut e: i64 = 0;
+        while e < to(expanded - 1) { if edge(e) >= known { known = edge(e) + 1; } e = e + 1; }
+        begin_check(known, initial);
+        know_ahead(known);
+        let mut best: i64 = -1;
+        let mut s: i64 = 0;
+        while s < solutions() {
+            if of_solution(s, FINITE) == 1 {
+                let found: i64 = combine(s, if STOPPED < 0 { expanded } else { STOPPED }, initial, true);
+                if found >= 0 { best = s; STOPPED = found; }
+            }
+            s = s + 1;
+        }
+        if best < 0 { return false; }
+        combine(best, STOPPED + 1, initial, true);
+        new_marks(SIZE);
+        reach_all();
+        add_way(ENOUGH, false);
+        BACK = -1;
+        show_states();
+        true
+    }
+}
+
+// Whether a behaviour breaks a property: LASSO and BACK are then one. The graph has n states, of which the first ones
+// are initial.
+pub fn check(n: i64, initial: i64) -> bool {
+    @unsafe {
+        if n == 0 { return false; }
+        if stops(n, initial) { return true; }
+        begin_check(n, initial);
+        let all: i64 = arr(0); let some: i64 = arr(0); let of_states: i64 = arr(0);
+        let mut ready: bool = false;
+        let mut s: i64 = 0;
+        while s < solutions() {
+            // Nothing begins in a tableau without a node.
+            if of_solution(s, TABLEAU) != 0 && nodes_of(s) == 0 { s = s + 1; continue; }
+            let short: bool = !GENERAL && !WITH_KEYS && (of_solution(s, TABLEAU) == 0 || of_solution(s, LOOP) >= 0);
+            if short {
+                use_states(n); SOLVED = s;
+                if !ready { new_marks(n); all_components(of_states); ready = true; }
+            } else {
+                combine(s, n, initial, WITH_KEYS);
+                new_marks(SIZE);
+                all_components(all);
+                ready = false;
+            }
+            let mut c: i64 = of_solution(s, FIRST_CASE);
+            while c >= 0 { if fits(c, if short { of_states } else { all }, some) { show_states(); return true; } c = of_case(c, NEXT_CASE); }
+            s = s + 1;
+        }
+        false
+    }
+}
+
+// Whether a formula holds of LASSO from place i on, by its definition.
+static mut SHOWN: i64 = 0;          // by place in LASSO and predicate: 0 not worked out, 1 false, 2 true
+fn holds_from(l: i64, i: i64) -> bool {
+    @unsafe {
+        let k: i64 = formula.kind(l);
+        let n: i64 = cnt(LASSO);
+        let back: i64 = if BACK < 0 { n - 1 } else { BACK };
+        if k == formula.NOT { return !holds_from(formula.what(l), i); }
+        if k == formula.AND || k == formula.OR {
+            let mut j: i64 = 0;
+            while j < formula.count(l) { if holds_from(formula.part(l, j), i) == (k == formula.OR) { return k == formula.OR; } j = j + 1; }
+            return k == formula.AND;
+        }
+        if k == formula.ALL || k == formula.EV {
+            let mut j: i64 = if i < back { i } else { back };
+            while j < n { if holds_from(formula.what(l), j) == (k == formula.EV) { return k == formula.EV; } j = j + 1; }
+            return k == formula.ALL;
+        }
+        if k == formula.STRONG {
+            let mut possible: bool = false;
+            let mut j: i64 = back;
+            while j < n { if holds_from(formula.part(l, 1), j) { return true; } if holds_from(formula.part(l, 0), j) { possible = true; } j = j + 1; }
+            return !possible;
+        }
+        let p: i64 = at(LASSO, i);
+        let q: i64 = at(LASSO, if i + 1 < n { i + 1 } else { back });
+        // The search works out only what it needs, and a label does not tell what that was. So here each condition is worked
+        // out where the formula asks for it, once for each state. What prints does so each time.
+        if k == formula.STATE {
+            let m: i64 = i * predicates() + which(l);
+            if at(SHOWN, m) == 0 || PRINTING {
+                A = p; B = q; K = which(l);
+                NAMING = PRINTING;
+                put(SHOWN, m, if work_out_disabled() == 0 { 2 } else { 1 });
+                NAMING = false;
+            }
+            return at(SHOWN, m) == 2;
+        }
+        if k == formula.ACTION && PRINTING {
+            A = p; B = q; K = which(l);
+            NAMING = true;
+            let r: bool = work_out_taken() == 1;
+            NAMING = false;
+            return r;
+        }
+        true_of(l, p, q) == 1
+    }
+}
+// Whether TLC says that a behaviour that stops may only be there because nothing is fair. It does not for a property such
+// as <>P, where stopping is no surprise.
+pub fn needs_fairness() -> bool {
+    @unsafe {
+        if many(PARTS) > 0 { return false; }
+        let mut c: i64 = of_solution(SOLVED, FIRST_CASE);
+        while c >= 0 { if !is_empty_case(c) { return true; } c = of_case(c, NEXT_CASE); }
+        let promises: i64 = if of_solution(SOLVED, TABLEAU) == 0 { grab(1) } else { ld(of_solution(SOLVED, TABLEAU) + 16) };
+        let mut i: i64 = 1;
+        while i <= ld(promises) { if formula.has_box(formula.what(ld(promises + i * 8))) { return true; } i = i + 1; }
+        false
+    }
+}
+// 1 when LASSO breaks no property or is not fair. That is a fault of this program, and -compare says so.
+pub static mut DOUBTFUL: i64 = 0;
+
+// "P was" or "P and Q were", as TLC names what LASSO breaks.
+pub fn say_broken() {
+    @unsafe {
+        let broken: i64 = arr(0);
+        SHOWN = arr(cnt(LASSO) * predicates());
+        let mut i: i64 = 1;
+        while i <= ld(ASSUMED) && STOPPED < 0 && !WITH_KEYS { if !holds_from(ld(ASSUMED + i * 8), 0) { DOUBTFUL = 1; } i = i + 1; }
+        let mut p: i64 = 0;
+        while p < cnt(NAMES) {
+            i = 0;
+            while i < cnt(CLAIMED) && !(at(CLAIMED, i) == p && !holds_from(at(CLAIMED, i + 1), 0)) { i = i + 2; }
+            if i < cnt(CLAIMED) { add(broken, at(NAMES, p)); }
+            p = p + 1;
+        }
+        // With keys the behaviour of the graph need not be one of the spec, and then TLC names nothing.
+        if cnt(broken) == 0 && WITH_KEYS { say("Error: Temporal properties were violated.\n\n"); return; }
+        if cnt(broken) == 0 { DOUBTFUL = 1; add(broken, at(NAMES, 0)); }
+        let n: i64 = cnt(broken);
+        say(if n == 1 { "Error: Temporal property " } else { "Error: Temporal properties " });
+        p = 0;
+        while p < n {
+            if p > 0 { say(if p < n - 1 { ", " } else if n == 2 { " and " } else { ", and " }); }
+            lex.say_name(at(broken, p));
+            p = p + 1;
+        }
+        say(if n == 1 { " was violated.\n\n" } else { " were violated.\n\n" });
+    }
+}

@@ -1,0 +1,2873 @@
+// The shape of every variable, found from the resolved spec alone. docs/engine.md, section 2, has the rules.
+//
+// Init and Next run on descriptions of values instead of values, until nothing changes. A guard makes a
+// description narrower, and an assignment joins one into its variable. What comes out only decides how many
+// bits a value gets: a value that does not fit is found when it is written. So a mistake here costs time and
+// never an answer, and nothing here may report, print or meet a string.
+
+mod mem;
+mod lex;
+mod parse;
+mod resolve;
+mod value;
+mod eval;
+mod link;
+mod shape;
+use mem.{ld, st, arr, cnt, cut, at, add, say};
+use parse.{kind, na, nb, nc, nn, item, new_node};
+use parse.{N_INT, N_STR, N_CONJ, N_DISJ, N_ALL, N_EX, N_CHOOSE, N_FILTER, N_MAP, N_ENUM, N_FCN, N_FSET};
+use parse.{N_REC, N_RSET, N_TUP, N_PROD, N_EXCEPT, N_AT, N_APPLY, N_DOT, N_IF, N_CASE, N_LET, N_PRIME, N_SQUARE, N_ANGLE, N_LAMBDA};
+use parse.{R_LOCAL, R_VAR, R_CALL, R_LETREF, R_PRIM, R_PARAM, R_OPER, R_MODEL};
+use resolve.{F_PARAMS, F_COUNT, F_OUTER, F_BODY, F_CACHED, F_VALUE};
+use value.{kind_of, lazy, load, int, elem, size, top, drop_to, push_word, make, make2, NONE, TRUE, FALSE, EMPTY_SET, EMPTY_TUP};
+
+// ---------- what is known about a value ----------
+
+// 0 when there can be no value, or [kind, a, b, grown, first, round, from one, parts...].
+const ANY: i64 = 1;     // any value; a says why nothing is known
+const SAME: i64 = 2;    // always the value a: plain, or a set that is too large to list
+const LIST: i64 = 3;    // one of the b members of the stored set a, two at least
+const NUM: i64 = 4;     // a number from a to b
+const SET: i64 = 5;     // a set of at most b members, which a describes; a is 0 when there are none
+const FCN: i64 = 6;     // a function: its domain a, a stored set, with b arguments; a part for each. grown is 1 when only Init says so
+const SEQ: i64 = 7;     // a sequence of at most b elements, which a describes
+const GROWN: i64 = 24;  // NUM, SET, SEQ: in how many rounds it grew. LIST and SAME: the same as lift() makes it
+const FIRST: i64 = 32;  // SET, SEQ: the most before it grew. NUM: 1 when it covers a number of more than 8 bits
+                        // that an initial state has or the spec writes down, so that 8 bits are no good guess
+const ROUND_AT: i64 = 40;   // the round it last grew in
+const FROM_ONE: i64 = 48;   // SET: 1 when it is 1..n for some n
+const PARTS: i64 = 56;
+
+const LOWEST: i64 = -2147483648;
+const HIGHEST: i64 = 2147483647;
+const MANY: i64 = 1048576;      // more members than anything counts
+const LONGEST: i64 = 256;       // members of a list
+const MOST_SETS: i64 = 64;      // subsets or sequences that are listed instead of described
+
+// Why nothing is known.
+pub const Y_KINDS: i64 = 1; pub const Y_LONG: i64 = 2; pub const Y_DOMAIN: i64 = 3; pub const Y_OPERATOR: i64 = 4;
+pub const Y_GROWS: i64 = 5; pub const Y_ELEMENT: i64 = 6; pub const Y_NONE: i64 = 7; pub const Y_CLOCK: i64 = 8;
+pub const Y_WORK: i64 = 9;
+pub fn say_why(y: i64) {
+    say(if y == Y_KINDS { "values that TLC cannot compare" } else if y == Y_LONG { "more than 256 values with nothing in common" }
+        else if y == Y_DOMAIN { "a function whose domain changes" } else if y == Y_OPERATOR { "an operator that gives any value" }
+        else if y == Y_GROWS { "elements that keep growing" } else if y == Y_ELEMENT { "elements that are functions or too wide" }
+        else if y == Y_CLOCK { "an operator that changes from one time to the next" } else if y == Y_WORK { "finding out more takes too long" } else { "no value was found" });
+}
+
+// All that the analysis may do, in units of about 3 ns: one for each word of memory, and more for what takes longer.
+// Without a limit a spec could keep it busy for ever. When it is used up, link.leave ends the analysis.
+const ALL_WORK: i64 = 2500000;
+const LAST_WORK: i64 = 500000;     // for making shapes of what was found by then
+static mut LEFT: i64 = 0;
+fn spend(n: i64) { @unsafe { LEFT = LEFT - n; if LEFT < 0 { link.leave(); } } }
+
+static mut HEAP: i64 = 0;       // where descriptions, bindings and copies live until the analysis ends
+static mut HEAP_FREE: i64 = 0;
+static mut HEAP_READY: i64 = 0;
+const BLOCK: i64 = 65536;
+fn words(n: i64) -> i64 {
+    @unsafe {
+        spend(n);
+        let p: i64 = HEAP_FREE;
+        HEAP_FREE = p + n * 8;
+        // Memory comes in blocks, because a page fault for each page costs more than all else that is done with it.
+        while HEAP_FREE > HEAP_READY { mem.ready(HEAP_READY, BLOCK); HEAP_READY = HEAP_READY + BLOCK; }
+        p
+    }
+}
+// A part that the evaluator works out ahead.
+fn closed(n: i64, e: i64) -> i64 {
+    @unsafe {
+        let v: i64 = link.closed_within(n, e, LEFT / 16);
+        spend(50 + 16 * link.USED);
+        v
+    }
+}
+// The list with the members of a set as well, or 0.
+fn joined_lists(p: i64, q: i64) -> i64 {
+    @unsafe {
+        shape.LOOKED = 0;
+        let l: i64 = shape.joined(p, q, LONGEST);
+        spend(size(p) + size(q) + shape.LOOKED);
+        l
+    }
+}
+fn new(k: i64, a: i64, b: i64, parts: i64) -> i64 {
+    let r: i64 = words(PARTS / 8 + parts);
+    st(r, k); st(r + 8, a); st(r + 16, b); st(r + GROWN, 0); st(r + FIRST, 0); st(r + ROUND_AT, 0); st(r + FROM_ONE, 0);
+    r
+}
+// Equal descriptions are one node, so that comparing two is comparing addresses. This gives the node that is
+// already there. One that grew keeps its own counts and is not looked up.
+static mut NODES: i64 = 0;      // hash table of nodes
+static mut NODE_COUNT: i64 = 0;
+const NODE_SLOTS: i64 = 32768;
+fn one(r: i64) -> i64 {
+    @unsafe {
+        let k: i64 = ld(r);
+        let n: i64 = if k == FCN { b_of(r) } else { 0 };
+        if k == FCN && ld(r + GROWN) != 0 || NODE_COUNT * 2 > NODE_SLOTS { return r; }
+        let mut h: i64 = k + a_of(r) * 40503 + b_of(r) * 9973 + ld(r + FROM_ONE) + ld(r + FIRST) * 7;
+        let mut i: i64 = 0;
+        while i < n { h = (h ^ (h >> 29)) * 1000003 + part(r, i); i = i + 1; }
+        h = h ^ (h >> 31);
+        let mut q: i64 = (h ^ (h >> 15)) & (NODE_SLOTS - 1);
+        loop {
+            let p: i64 = ld(NODES + q * 8);
+            if p == 0 { break; }
+            if ld(p) == k && a_of(p) == a_of(r) && b_of(p) == b_of(r) && ld(p + FROM_ONE) == ld(r + FROM_ONE) && ld(p + FIRST) == ld(r + FIRST) {
+                i = 0;
+                while i < n && part(p, i) == part(r, i) { i = i + 1; }
+                if i == n {
+                    if HEAP_FREE == r + PARTS + n * 8 { HEAP_FREE = r; }
+                    return p;
+                }
+            }
+            q = (q + 1) & (NODE_SLOTS - 1);
+        }
+        st(NODES + q * 8, r);
+        NODE_COUNT = NODE_COUNT + 1;
+        r
+    }
+}
+fn a_of(d: i64) -> i64 { ld(d + 8) }
+fn b_of(d: i64) -> i64 { ld(d + 16) }
+fn part(d: i64, i: i64) -> i64 { ld(d + PARTS + i * 8) }
+fn set_part(d: i64, i: i64, x: i64) { st(d + PARTS + i * 8, x); }
+
+static mut BOOLS: i64 = 0; static mut YES: i64 = 0; static mut NO: i64 = 0;
+static mut NUMBERS: i64 = 0;        // by n: the stored set 1..n, or 0
+static mut NAME_X: i64 = 0; static mut LISTING: i64 = 0;
+
+fn any(why: i64) -> i64 { one(new(ANY, why, 0, 0)) }
+fn range(low: i64, high: i64) -> i64 {
+    let l: i64 = if low < LOWEST { LOWEST } else { low };
+    let h: i64 = if high > HIGHEST { HIGHEST } else { high };
+    if l > h { return 0; }
+    one(new(NUM, l, h, 0))
+}
+// A range of numbers that are really there, not only by an estimate.
+fn seen(low: i64, high: i64) -> i64 {
+    let r: i64 = new(NUM, low, high, 0);
+    if low < -128 || high > (if low < 0 { 127 } else { 255 }) { st(r + FIRST, 1); }
+    one(r)
+}
+fn set_of(e: i64, most: i64) -> i64 { row_of(SET, e, most, 0, 0) }
+fn sequence(e: i64, most: i64) -> i64 { row_of(SEQ, e, most, 0, 0) }
+// first: the most that one had before it grew, or 0.
+fn row_of(k: i64, e: i64, most: i64, first: i64, from_one: i64) -> i64 {
+    let r: i64 = new(k, e, if e == 0 || most < 0 { 0 } else if most > MANY { MANY } else { most }, 0);
+    st(r + FIRST, first); st(r + FROM_ONE, from_one);
+    one(r)
+}
+// The numbers 1..n as a stored set.
+fn numbers(n: i64) -> i64 {
+    @unsafe {
+        if n <= 0 { return EMPTY_SET; }
+        if n > LONGEST { return value.plain(make2(value.RANGE, int(1), int(n))); }
+        if ld(NUMBERS + n * 8) == 0 { st(NUMBERS + n * 8, value.plain(make2(value.RANGE, int(1), int(n)))); }
+        ld(NUMBERS + n * 8)
+    }
+}
+fn numbered(d: i64) -> bool { ld(d) == FCN && a_of(d) == numbers(b_of(d)) }
+
+// A value with all its parts worked out, or NONE when that fails or is too much.
+fn worked_out(v: i64) -> i64 {
+    if !lazy(v) { return v; }
+    let p: i64 = @unsafe { closed(LISTING, eval.bind_value(NAME_X, v, 0)) };
+    // It may still hold an empty function that is told apart from <<>>. A shape gives both the same bits.
+    if p != NONE && lazy(p) && !value.holds_rule(p, 0) && !value.holds_unordered(p) { value.plain(p) } else { p }
+}
+fn know(v: i64) -> i64 {
+    @unsafe {
+        if v == TRUE { return YES; }
+        if v == FALSE { return NO; }
+        if v == value.EMPTY_FCN { return know(EMPTY_TUP); }
+        if lazy(v) {
+            let k: i64 = kind_of(v);
+            let mut p: i64 = v;
+            if k == value.RANGE { if load(elem(v, 1)) - load(elem(v, 0)) < LONGEST { p = value.plain(v); } }
+            else if !value.is_set(v) || k == value.SET || (k == value.FILTER && count(members(v)) <= LONGEST) {
+                p = worked_out(v);
+                if p == NONE || (lazy(p) && !value.is_set(p)) { return if value.is_set(v) { one(new(SAME, v, 0, 0)) } else { any(Y_OPERATOR) }; }
+            }
+            return one(new(SAME, p, 0, 0));
+        }
+        one(new(SAME, v, 0, 0))
+    }
+}
+// A set value as the domain of functions: listed when it is small, also a product such as Nodes \X Keys.
+fn know_domain(v: i64) -> i64 {
+    if !lazy(v) || !value.is_set(v) || count(members(v)) > LONGEST { return know(v); }
+    let p: i64 = worked_out(v);
+    know(if p == NONE { v } else { p })
+}
+// One of the members of a stored set.
+fn listed(s: i64) -> i64 {
+    let n: i64 = size(s);
+    if n == 0 { return 0; }
+    if n == 1 { return know(elem(s, 0)); }
+    if n <= LONGEST { return one(new(LIST, s, n, 0)); }
+    // The members of a longer one are too many to look at each. The first and the last are the smallest and the largest.
+    let mut r: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 64 { r = join(r, know(elem(s, i * (n - 1) / 63))); i = i + 1; }
+    r
+}
+// What the members of a set value are, without listing it.
+fn members(s: i64) -> i64 {
+    let k: i64 = kind_of(s);
+    if k == value.SET { return listed(s); }
+    if k == value.RANGE { return range(load(elem(s, 0)), load(elem(s, 1))); }
+    if k == value.ALL { return if load(s) == 2 { any(Y_LONG) } else { range(if load(s) == 0 { 0 } else { LOWEST }, HIGHEST) }; }
+    if k == value.POWER { let e: i64 = members(elem(s, 0)); return set_of(e, count(e)); }
+    if k == value.SEQS { return sequence(members(elem(s, 0)), MANY); }
+    if k == value.CUP { return unite(members(elem(s, 0)), members(elem(s, 1))); }
+    if k == value.CAP { return meet(members(elem(s, 0)), members(elem(s, 1))); }
+    if k == value.DIFF { return without(members(elem(s, 0)), elem(s, 1)); }
+    if k == value.FILTER { return members(ld(load(s) + 16)); }
+    if k == value.UNIONS { return members_of_each(members(elem(s, 0))); }
+    if k == value.FSET {
+        let d: i64 = know_domain(elem(s, 0));
+        if ld(d) != SAME || lazy(a_of(d)) || size(a_of(d)) > LONGEST { return any(Y_LONG); }
+        return function_with(a_of(d), members(elem(s, 1)));
+    }
+    if k == value.RSET || k == value.PROD {
+        let n: i64 = if k == value.RSET { size(s) / 2 } else { size(s) };
+        let mut dom: i64 = numbers(n);
+        if k == value.RSET {
+            let t: i64 = top();
+            let mut i: i64 = 0;
+            while i < n { push_word(elem(s, i)); i = i + 1; }
+            dom = make(value.SET, t);
+        }
+        let r: i64 = new(FCN, dom, n, n);
+        let mut i: i64 = 0;
+        while i < n {
+            let e: i64 = members(elem(s, size(s) - n + i));
+            if e == 0 { return 0; }
+            set_part(r, i, e);
+            i = i + 1;
+        }
+        return one(r);
+    }
+    any(Y_OPERATOR)
+}
+fn function_with(dom: i64, e: i64) -> i64 {
+    let n: i64 = size(dom);
+    if e == 0 && n > 0 { return 0; }
+    let r: i64 = new(FCN, dom, n, n);
+    let mut i: i64 = 0;
+    while i < n { set_part(r, i, e); i = i + 1; }
+    one(r)
+}
+// The members of the sets that a description allows.
+fn members_of_each(d: i64) -> i64 {
+    if d == 0 { return 0; }
+    let l: i64 = of_kind(d, value.SET);
+    if l == 0 { return 0; }
+    if ld(l) == SET { return a_of(l); }
+    if ld(l) == ANY { return l; }
+    0
+}
+
+// lift() of what an operator can take, when a list has other values too. An operator on the others is an error,
+// so what goes on is one of these. k: INT, SET, or FCN for functions and sequences.
+fn of_kind(d: i64, k: i64) -> i64 {
+    let l: i64 = lift(d);
+    if ld(l) != LIST { return l; }
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < b_of(l) {
+        let v: i64 = elem(a_of(l), i);
+        if (if k == value.FCN { value.is_fcn(v) } else { kind_of(v) == k }) { push_word(v); }
+        i = i + 1;
+    }
+    let r: i64 = listed(make(value.SET, t));
+    if r == 0 { 0 } else { lift(r) }
+}
+
+// The same as a number range, a set, a function or a sequence, where all values allow it.
+fn lift(d: i64) -> i64 {
+    let k: i64 = ld(d);
+    if k != SAME && k != LIST { return d; }
+    if ld(d + GROWN) == 0 { st(d + GROWN, lifted(d, k)); }
+    ld(d + GROWN)
+}
+fn lifted(d: i64, k: i64) -> i64 {
+    let v: i64 = a_of(d);
+    if k == SAME {
+        let q: i64 = kind_of(v);
+        if q == value.INT { return seen(load(v), load(v)); }
+        if q == value.FCN || q == value.TUP {
+            let n: i64 = value.length(v);
+            if n > LONGEST { return any(Y_LONG); }
+            let r: i64 = new(FCN, if q == value.TUP { numbers(n) } else { value.arguments(v) }, n, n);
+            let mut i: i64 = 0;
+            while i < n { set_part(r, i, know(value.result(v, i))); i = i + 1; }
+            return one(r);
+        }
+        if value.is_set(v) {
+            let e: i64 = members(v);
+            return row_of(SET, e, if lazy(v) { count(e) } else { size(v) }, 0, if q == value.SET && v == numbers(size(v)) { 1 } else { 0 });
+        }
+        return d;
+    }
+    let n: i64 = b_of(d);
+    let q: i64 = kind_of(elem(v, 0));
+    if q == value.INT && kind_of(elem(v, n - 1)) == value.INT { return seen(load(elem(v, 0)), load(elem(v, n - 1))); }
+    if q < value.SET || q > value.TUP { return d; }
+    // Sets, or functions with one domain, or sequences.
+    let mut i: i64 = 0;
+    let mut tuples: bool = q == value.TUP;
+    while i < n {
+        let x: i64 = elem(v, i);
+        if (kind_of(x) == value.SET) != (q == value.SET) { return d; }
+        if kind_of(x) != value.TUP { tuples = false; }
+        i = i + 1;
+    }
+    if q != value.SET && !tuples {
+        i = 1;
+        while i < n { if !same_domain(elem(v, 0), elem(v, i)) { return d; } i = i + 1; }
+    }
+    let mut r: i64 = 0;
+    i = 0;
+    while i < n { r = join(r, lift(know(elem(v, i)))); i = i + 1; }
+    r
+}
+fn same_domain(f: i64, g: i64) -> bool {
+    let n: i64 = value.length(f);
+    if n != value.length(g) { return false; }
+    let mut i: i64 = 0;
+    while i < n { if value.argument(f, i) != value.argument(g, i) { return false; } i = i + 1; }
+    true
+}
+
+// How many values a description allows, at most MANY.
+fn count(d: i64) -> i64 {
+    if d == 0 { return 0; }
+    let k: i64 = ld(d);
+    let mut n: i64 = 1;
+    let mut i: i64 = 0;
+    if k == SAME { return 1; }
+    if k == LIST { return b_of(d); }
+    if k == NUM { n = b_of(d) - a_of(d) + 1; }
+    else if k == ANY { n = MANY; }
+    else if k == FCN { while i < b_of(d) && n < MANY { n = n * count(part(d, i)); i = i + 1; } }
+    else {
+        let c: i64 = count(a_of(d));
+        if k == SET { n = if c > 20 { MANY } else { 1 << c }; }
+        else {
+            let mut p: i64 = 1;
+            if c <= 1 { return if c == 0 { 1 } else { smaller(b_of(d) + 1, MANY) }; }
+            while i < b_of(d) && n < MANY { p = p * c; n = n + p; i = i + 1; }
+        }
+    }
+    if n > MANY { MANY } else { n }
+}
+
+// All the values that a description allows as a stored set, or 0 when they are too many.
+fn as_list(d: i64) -> i64 {
+    let k: i64 = ld(d);
+    if k == LIST { return a_of(d); }
+    if k == SAME { return if lazy(a_of(d)) { 0 } else { value.make1(value.SET, a_of(d)) }; }
+    let c: i64 = count(d);
+    if c > LONGEST || ((k == SET || k == SEQ) && c > MOST_SETS) { return 0; }
+    spend(c * 4);
+    if k == NUM { return value.plain(make2(value.RANGE, int(a_of(d)), int(b_of(d)))); }
+    if k == SET {
+        if a_of(d) == 0 { return value.make1(value.SET, EMPTY_SET); }
+        let l: i64 = as_list(a_of(d));
+        return if l == 0 { 0 } else { value.plain(value.make1(value.POWER, l)) };
+    }
+    if k == SEQ {
+        let l: i64 = if a_of(d) == 0 { EMPTY_SET } else { as_list(a_of(d)) };
+        if l == 0 { return 0; }
+        let t: i64 = top();
+        push_word(EMPTY_TUP);
+        let mut n: i64 = 1;
+        while n <= b_of(d) {
+            let all: i64 = value.plain(make2(value.FSET, numbers(n), l));
+            let mut i: i64 = 0;
+            while i < size(all) { push_word(elem(all, i)); i = i + 1; }
+            n = n + 1;
+        }
+        return value.set(t);
+    }
+    // A function: the set of records or tuples with these parts
+    let n: i64 = b_of(d);
+    if n == 0 { return value.make1(value.SET, EMPTY_TUP); }
+    let tuple: bool = numbered(d);
+    let lists: i64 = words(n);
+    let mut i: i64 = 0;
+    while i < n {
+        let l: i64 = as_list(part(d, i));
+        if l == 0 { return 0; }
+        st(lists + i * 8, l);
+        i = i + 1;
+    }
+    let t: i64 = top();
+    i = 0;
+    while !tuple && i < n { push_word(elem(a_of(d), i)); i = i + 1; }
+    i = 0;
+    while i < n { push_word(ld(lists + i * 8)); i = i + 1; }
+    value.plain(make(if tuple { value.PROD } else { value.RSET }, t))
+}
+
+// ---------- either of two ----------
+
+// What holds for both. The first one itself when it already covers the second, so a caller sees whether
+// anything changed. Numbers, sets, functions and sequences are joined part by part.
+fn join(a: i64, b: i64) -> i64 {
+    if a == b || b == 0 { return a; }
+    let r: i64 = joined(a, b);
+    if a != 0 && ld(r) != FCN { unmarked(r) } else { r }
+}
+// While coming down a marked copy stands for what a step leaves as it was. With something else joined in it is
+// that no longer, also when it covers the other one.
+const MARKED: i64 = -1;
+fn unmarked(d: i64) -> i64 {
+    if ld(d + ROUND_AT) != MARKED { return d; }
+    let r: i64 = new(ld(d), a_of(d), b_of(d), 0);
+    st(r + FIRST, ld(d + FIRST)); st(r + FROM_ONE, ld(d + FROM_ONE));
+    one(r)
+}
+fn joined(a: i64, b: i64) -> i64 {
+    if a == 0 || ld(b) == ANY { return if a != 0 && ld(a) == ANY { a } else { b }; }
+    if ld(a) == ANY || (ld(a) == SAME && ld(b) == SAME && a_of(a) == a_of(b)) { return a; }
+    let p: i64 = lift(a);
+    let q: i64 = lift(b);
+    let k: i64 = ld(p);
+    if k == ld(q) {
+        if k == ANY { return p; }
+        if k == NUM {
+            if a_of(q) >= a_of(p) && b_of(q) <= b_of(p) { return p; }
+            let r: i64 = new(NUM, smaller(a_of(q), a_of(p)), larger(b_of(q), b_of(p)), 0);
+            st(r + FIRST, larger(ld(p + FIRST), ld(q + FIRST)));
+            return one(r);
+        }
+        if k == SET || k == SEQ {
+            let e: i64 = unite(a_of(p), a_of(q));
+            if e == a_of(p) && b_of(q) <= b_of(p) && ld(p + FROM_ONE) <= ld(q + FROM_ONE) { return p; }
+            return row_of(k, e, larger(b_of(q), b_of(p)), larger(ld(p + FIRST), ld(q + FIRST)), ld(p + FROM_ONE) & ld(q + FROM_ONE));
+        }
+        if k == FCN && a_of(p) == a_of(q) { return by_part(p, q, 0); }
+    }
+    if (k == SEQ || k == FCN) && (ld(q) == SEQ || ld(q) == FCN) {
+        let s: i64 = as_sequence(p);
+        let t: i64 = as_sequence(q);
+        if s != 0 && t != 0 { return join(s, t); }
+    }
+    mixture(a, b)
+}
+fn as_sequence(d: i64) -> i64 {
+    if ld(d) == SEQ { return d; }
+    if !numbered(d) { return 0; }
+    sequence(any_part(d), b_of(d))
+}
+fn any_part(d: i64) -> i64 {
+    let mut e: i64 = 0;
+    let mut i: i64 = 0;
+    while i < b_of(d) { e = unite(e, part(d, i)); i = i + 1; }
+    e
+}
+// Joins, meets or grows two functions with one domain. The first one itself when nothing changes.
+fn by_part(p: i64, q: i64, how: i64) -> i64 {
+    let n: i64 = b_of(p);
+    let mut r: i64 = p;
+    let mut i: i64 = 0;
+    while i < n {
+        let old: i64 = part(p, i);
+        let x: i64 = if how == 0 { either(old, part(q, i)) } else { meet(old, part(q, i)) };
+        if x == 0 { return 0; }
+        if x != old {
+            if r == p { r = copied(p); }
+            set_part(r, i, x);
+        }
+        i = i + 1;
+    }
+    if r == p { p } else { one(r) }
+}
+fn copied(p: i64) -> i64 {
+    let n: i64 = b_of(p);
+    let r: i64 = new(FCN, a_of(p), n, n);
+    st(r + GROWN, ld(p + GROWN));
+    let mut i: i64 = 0;
+    while i < n { set_part(r, i, part(p, i)); i = i + 1; }
+    r
+}
+fn with_part(p: i64, i: i64, x: i64) -> i64 {
+    if part(p, i) == x { return p; }
+    let r: i64 = copied(p);
+    set_part(r, i, x);
+    one(r)
+}
+// Values with nothing in common stand in one list, when TLC can compare them.
+fn mixture(a: i64, b: i64) -> i64 {
+    let p: i64 = as_list(a);
+    let q: i64 = as_list(b);
+    if p == 0 || q == 0 { return any(if ld(lift(a)) == FCN && ld(lift(b)) == FCN { Y_DOMAIN } else { Y_LONG }); }
+    let l: i64 = joined_lists(p, q);
+    if l == 0 { return any(if size(p) + size(q) > LONGEST { Y_LONG } else { Y_KINDS }); }
+    if l == p && ld(a) == LIST { a } else { listed(l) }
+}
+// The same for members of sets and elements of sequences, which stand in a list as long as that is possible.
+fn unite(a: i64, b: i64) -> i64 {
+    if a == b || b == 0 { return a; }
+    let r: i64 = united(a, b);
+    if a != 0 && ld(r) != FCN { unmarked(r) } else { r }
+}
+fn united(a: i64, b: i64) -> i64 {
+    if a == 0 || ld(b) == ANY { return if a != 0 && ld(a) == ANY { a } else { b }; }
+    if ld(a) == ANY { return a; }
+    let p: i64 = as_list(a);
+    let q: i64 = if p == 0 { 0 } else { as_list(b) };
+    if q != 0 {
+        let l: i64 = joined_lists(p, q);
+        if l == p { return a; }
+        if l != 0 { return listed(l); }
+    }
+    join(a, b)
+}
+// For the two sides of an IF: a few whole values stay whole values.
+fn either(a: i64, b: i64) -> i64 {
+    if a != 0 && b != 0 && (ld(a) == SAME || ld(a) == LIST) && (ld(b) == SAME || ld(b) == LIST) { return unite(a, b); }
+    join(a, b)
+}
+
+// ---------- both of two ----------
+
+// Whether a plain value is one that a description allows.
+fn fits(v: i64, d: i64) -> bool {
+    if d == 0 { return false; }
+    let k: i64 = ld(d);
+    if k == ANY || lazy(v) { return true; }
+    if k == SAME { return if lazy(a_of(d)) { fits(v, lift(d)) } else { v == a_of(d) }; }
+    let n: i64 = b_of(d);
+    let q: i64 = kind_of(v);
+    let mut i: i64 = 0;
+    if k == LIST { while i < n { if elem(a_of(d), i) == v { return true; } i = i + 1; } return false; }
+    if k == NUM { return q == value.INT && load(v) >= a_of(d) && load(v) <= n; }
+    if k == SET || k == SEQ {
+        if q != (if k == SET { value.SET } else { value.TUP }) || size(v) > n { return false; }
+        while i < size(v) { if !fits(elem(v, i), a_of(d)) { return false; } i = i + 1; }
+        return true;
+    }
+    if !value.is_fcn(v) || value.length(v) != n { return false; }
+    while i < n {
+        if value.argument(v, i) != elem(a_of(d), i) || !fits(value.result(v, i), part(d, i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+fn inside(v: i64, s: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < size(s) { if elem(s, i) == v { return true; } i = i + 1; }
+    false
+}
+
+const FITS: i64 = 0; const NOT_INSIDE: i64 = 1; const PART_FITS: i64 = 2;
+// The values of a list that pass a test: x fits a description, is in a set value or not, or x[c] fits a description.
+fn kept(d: i64, test: i64, x: i64, c: i64) -> i64 {
+    let v: i64 = a_of(d);
+    let single: bool = ld(d) == SAME;
+    let n: i64 = if single { 1 } else { b_of(d) };
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < n {
+        let m: i64 = if single { v } else { elem(v, i) };
+        spend(if kind_of(m) < value.SET || lazy(m) { 2 } else { 4 + 2 * size(m) });
+        let good: bool = if test == FITS { fits(m, x) } else if test == NOT_INSIDE { !inside(m, x) }
+            else { let r: i64 = result_at(m, c); r != NONE && fits(r, x) };
+        if good { push_word(m); }
+        i = i + 1;
+    }
+    if (top() - t) / 8 == n { drop_to(t); return d; }
+    listed(make(value.SET, t))
+}
+fn result_at(f: i64, x: i64) -> i64 {
+    if !value.is_fcn(f) || lazy(f) { return NONE; }
+    let mut i: i64 = 0;
+    if kind_of(f) == value.TUP {
+        i = load(x) - 1;
+        return if kind_of(x) == value.INT && i >= 0 && i < size(f) { elem(f, i) } else { NONE };
+    }
+    while i < value.length(f) { if value.argument(f, i) == x { return value.result(f, i); } i = i + 1; }
+    NONE
+}
+
+// What both descriptions allow; the first one itself when the second allows all of it.
+fn meet(a: i64, b: i64) -> i64 {
+    if a == b { return a; }
+    if a == 0 || b == 0 { return 0; }
+    if ld(b) == ANY { return a; }
+    // A domain that only Init suggests gives way to any other one.
+    if ld(b) == FCN && ld(b + GROWN) == 1 && (ld(lift(a)) != FCN || a_of(lift(a)) != a_of(b)) { return a; }
+    if ld(a) == FCN && ld(a + GROWN) == 1 && (ld(lift(b)) != FCN || a_of(lift(b)) != a_of(a)) { return b; }
+    if ld(a) == ANY { return b; }
+    if (ld(a) == SAME && !lazy(a_of(a))) || ld(a) == LIST { return kept(a, FITS, b, 0); }
+    if (ld(b) == SAME && !lazy(a_of(b))) || ld(b) == LIST { return kept(b, FITS, a, 0); }
+    let p: i64 = lift(a);
+    let q: i64 = lift(b);
+    let k: i64 = ld(p);
+    if k == NUM && ld(q) == NUM {
+        if a_of(p) >= a_of(q) && b_of(p) <= b_of(q) { return a; }
+        return range(larger(a_of(p), a_of(q)), smaller(b_of(p), b_of(q)));
+    }
+    if k == ld(q) && (k == SET || k == SEQ) {
+        let e: i64 = meet(a_of(p), a_of(q));
+        if e == a_of(p) && b_of(p) <= b_of(q) { return a; }
+        return row_of(k, e, smaller(b_of(p), b_of(q)), ld(p + FIRST), 0);
+    }
+    if k == FCN && ld(q) == FCN {
+        if a_of(p) != a_of(q) { return 0; }
+        let r: i64 = by_part(p, q, 1);
+        // Once an invariant names the domain it is certain.
+        if r != 0 && ld(p + GROWN) == 1 && ld(q + GROWN) == 0 { let c: i64 = copied(r); st(c + GROWN, 0); return one(c); }
+        return if r == p { a } else { r };
+    }
+    // A sequence that has a fixed length
+    if k == SEQ && numbered(q) && b_of(q) <= b_of(p) { return each_meets(q, a_of(p)); }
+    if ld(q) == SEQ && numbered(p) && b_of(p) <= b_of(q) { return each_meets(p, a_of(q)); }
+    0
+}
+fn each_meets(f: i64, e: i64) -> i64 {
+    let mut r: i64 = f;
+    let mut i: i64 = 0;
+    while i < b_of(f) {
+        let x: i64 = meet(part(f, i), e);
+        if x == 0 { return 0; }
+        r = with_part(r, i, x);
+        i = i + 1;
+    }
+    r
+}
+// Those that are also members of a set s, itself a description.
+fn within(a: i64, s: i64) -> i64 {
+    if a == 0 || s == 0 { return 0; }
+    if ld(s) == ANY { return a; }
+    meet(a, members_of_each(s))
+}
+// Those that are not in a set value.
+fn without(a: i64, s: i64) -> i64 {
+    if a == 0 || kind_of(s) != value.SET || size(s) > LONGEST { return a; }
+    if (ld(a) == SAME && !lazy(a_of(a))) || ld(a) == LIST { return kept(a, NOT_INSIDE, s, 0); }
+    if ld(a) == NUM {
+        let mut low: i64 = a_of(a);
+        let mut high: i64 = b_of(a);
+        while low <= high && inside(int(low), s) { low = low + 1; }
+        while low <= high && inside(int(high), s) { high = high - 1; }
+        return if low == a_of(a) && high == b_of(a) { a } else { range(low, high) };
+    }
+    a
+}
+
+// ---------- growing ----------
+
+static mut ROUND: i64 = 0;
+const NUMBER_ROUNDS: i64 = 6;   // rounds in which a range may grow before it becomes a guess
+const LENGTH_ROUNDS: i64 = 3;   // the same for how many elements there can be
+const ELEMENT_ROUNDS: i64 = 16; // the same for the members of a set, which must not grow for ever
+
+fn grew(r: i64, old: i64) -> i64 {
+    @unsafe {
+        let again: bool = ld(old + ROUND_AT) != ROUND;
+        st(r + GROWN, ld(old + GROWN) + (if again { 1 } else { 0 }));
+        st(r + ROUND_AT, ROUND);
+        ld(r + GROWN)
+    }
+}
+// Joins b into the description of a variable. What keeps growing takes the limit that the invariants give, or
+// becomes endless, and shaped() then guesses.
+fn grow(a: i64, b: i64, limit: i64) -> i64 {
+    if a == b || b == 0 { return a; }
+    if a == 0 { return settled(b); }
+    if ld(a) == ANY { return a; }
+    let p: i64 = lift(a);
+    let q: i64 = lift(b);
+    let k: i64 = ld(p);
+    if k == ld(q) && k == FCN && a_of(p) == a_of(q) {
+        let same: bool = limit != 0 && ld(limit) == FCN && a_of(limit) == a_of(p);
+        let mut r: i64 = p;
+        let mut i: i64 = 0;
+        while i < b_of(p) {
+            let x: i64 = grow(part(p, i), part(q, i), if same { part(limit, i) } else { 0 });
+            if x != part(p, i) {
+                if r == p { r = copied(p); }
+                set_part(r, i, x);
+            }
+            i = i + 1;
+        }
+        return if r == p && ld(a) == SAME && ld(b) == SAME { a } else { r };
+    }
+    let made: i64 = join(a, b);
+    if made == a || made == p || ld(made) == ANY || ld(made) == FCN { return made; }
+    // It counts how often it grew, so it is a node of its own.
+    let r: i64 = new(ld(made), a_of(made), b_of(made), 0);
+    st(r + FROM_ONE, ld(made + FROM_ONE)); st(r + FIRST, ld(made + FIRST));
+    if k == NUM && ld(r) == NUM && grew(r, p) > NUMBER_ROUNDS {
+        let known: bool = limit != 0 && ld(limit) == NUM;
+        if a_of(r) < a_of(p) { st(r + 8, if known { a_of(limit) } else { LOWEST }); }
+        if b_of(r) > b_of(p) { st(r + 16, if known { b_of(limit) } else { HIGHEST }); }
+    }
+    if (k == SET || k == SEQ || k == FCN) && ld(r) == (if k == FCN { SEQ } else { k }) {
+        let old: i64 = if k == FCN { as_sequence(p) } else { p };
+        let times: i64 = grew(r, old);
+        st(r + FIRST, if ld(old + FIRST) > 0 { ld(old + FIRST) } else { b_of(old) });
+        if b_of(r) > b_of(old) && times > LENGTH_ROUNDS { st(r + 16, if limit != 0 && ld(limit) == k { b_of(limit) } else { MANY }); }
+        if a_of(r) != a_of(old) && times > ELEMENT_ROUNDS { st(r + 8, any(Y_GROWS)); }
+    }
+    r
+}
+// A description as a variable holds it: functions by their parts.
+fn settled(d: i64) -> i64 {
+    if ld(d) == SAME { return d; }
+    let l: i64 = lift(d);
+    if ld(l) == NUM && !endless(l) { return seen(a_of(l), b_of(l)); }
+    if ld(l) != FCN { return l; }
+    let mut r: i64 = l;
+    let mut i: i64 = 0;
+    while i < b_of(l) {
+        let x: i64 = settled(part(l, i));
+        if x != part(l, i) {
+            if r == l { r = copied(l); }
+            set_part(r, i, x);
+        }
+        i = i + 1;
+    }
+    if r == l { l } else { one(r) }
+}
+
+// ---------- names ----------
+
+// Bindings begin as those of the evaluator do, so it can work out a closed part with them. A name of which only
+// a description is known looks like an operator to it. It fails there, and closed() gives nothing.
+// Behind them: the description, the scene it was found in, and a mark.
+const H_VALUE: i64 = 0; const H_LATER: i64 = 1; const H_LETDEF: i64 = 2; const H_OPER: i64 = 3;
+const B_WHAT: i64 = 64; const B_SCENE: i64 = 72; const B_MARK: i64 = 80;
+const B_READ: i64 = 88; const B_CUR: i64 = 96;     // the variables that the description was made from, and CUR then
+const DESCRIBED: i64 = 3;   // marks: a name with a description; for H_LATER 1 closed, 2 not
+fn bind(s: i64, how: i64, x: i64, env: i64, rest: i64) -> i64 {
+    let b: i64 = words(13);
+    st(b, s); st(b + 8, how); st(b + 16, x); st(b + 24, env); st(b + 32, rest); st(b + 40, NONE); st(b + 48, 0); st(b + 56, 0);
+    st(b + B_WHAT, 0); st(b + B_SCENE, 0); st(b + B_MARK, 0);
+    b
+}
+fn bind_to(s: i64, d: i64, rest: i64) -> i64 {
+    let known: bool = d != 0 && ld(d) == SAME;
+    let b: i64 = if known { bind(s, H_VALUE, a_of(d), 0, rest) } else { bind(s, H_OPER, 0, 0, rest) };
+    st(b + B_WHAT, d);
+    if !known { st(b + B_MARK, DESCRIBED); }
+    b
+}
+fn find(e: i64, s: i64) -> i64 {
+    let mut b: i64 = e;
+    while b != 0 {
+        if ld(b) == s { return b; }
+        b = ld(b + 32);
+    }
+    0
+}
+fn described(b: i64) -> bool { ld(b + 8) == H_VALUE || ld(b + B_MARK) == DESCRIBED }
+
+// A scene is what is known of the state at one place. One inside another knows more, so what a name was found to
+// stand for in the outer one still holds in the inner one, but not the other way round.
+static mut SCENE: i64 = 0;
+static mut SCENES: i64 = 0;     // how many there have been
+static mut CHAIN: i64 = 0;      // the scenes around the place looked at, outermost first
+static mut CHAIN_LENGTH: i64 = 0;
+static mut LIVE: i64 = 0;       // a byte for each scene: 1 while it is in the chain
+const MOST_SCENES: i64 = 750001;     // as many as all the work allows
+fn new_scene() {
+    @unsafe {
+        spend(4);
+        SCENES = SCENES + 1;
+        SCENE = SCENES;
+        st(CHAIN + CHAIN_LENGTH * 8, SCENE);
+        CHAIN_LENGTH = CHAIN_LENGTH + 1;
+        mem.stb(LIVE + SCENE, 1);
+    }
+}
+fn leave_scenes(length: i64) {
+    @unsafe {
+        while CHAIN_LENGTH > length {
+            CHAIN_LENGTH = CHAIN_LENGTH - 1;
+            mem.stb(LIVE + ld(CHAIN + CHAIN_LENGTH * 8), 0);
+        }
+        SCENE = if length == 0 { 0 } else { ld(CHAIN + length * 8 - 8) };
+    }
+}
+// Whether what was found in a scene holds here. What reads the successor only holds until that changes.
+fn holds_here(scene: i64, n: i64) -> bool {
+    @unsafe { scene == SCENE || (mem.ldb(LIVE + scene) == 1 && (look(n) & PRIMES) == 0) }
+}
+
+// What a name stands for.
+fn meaning(b: i64) -> i64 {
+    @unsafe {
+        if b == 0 { return any(Y_OPERATOR); }
+        if described(b) { return ld(b + B_WHAT); }
+        let how: i64 = ld(b + 8);
+        if how == H_OPER { return any(Y_OPERATOR); }
+        let x: i64 = if how == H_LATER { ld(b + 16) } else { ld(ld(b + 16) + F_BODY) };
+        if x == 0 { return any(Y_OPERATOR); }
+        if PRIMED == 0 && INITIAL == 0 && ld(b + B_WHAT) != 0 && holds_here(ld(b + B_SCENE), x) && same_variables(ld(b + B_READ), ld(b + B_CUR)) {
+            READ_NOW = READ_NOW | ld(b + B_READ);
+            return ld(b + B_WHAT);
+        }
+        let read: i64 = READ_NOW;
+        READ_NOW = 0;
+        let r: i64 = value_at(x, ld(b + 24));
+        if PRIMED == 0 && FUEL >= 0 { st(b + B_WHAT, r); st(b + B_SCENE, SCENE); st(b + B_READ, READ_NOW); st(b + B_CUR, CUR); }
+        READ_NOW = READ_NOW | read;
+        r
+    }
+}
+
+// Whether the variables in a mask are what they were in another CUR.
+fn same_variables(mask: i64, cur: i64) -> bool {
+    @unsafe {
+        if cur == CUR { return true; }
+        let mut i: i64 = 0;
+        while (mask >> i) != 0 {
+            if ((mask >> i) & 1) == 1 && (i == 62 || ld(cur + i * 8) != ld(CUR + i * 8)) { return false; }
+            i = i + 1;
+        }
+    }
+    true
+}
+
+fn bind_args(params: i64, args: i64, n: i64, e: i64, rest: i64) -> i64 {
+    let mut env: i64 = rest;
+    let mut i: i64 = 0;
+    while i < n {
+        let s: i64 = item(params, 2 * i);
+        let a: i64 = item(args, i);
+        let k: i64 = kind(a);
+        let b: i64 = if k == R_LOCAL { find(e, na(a)) } else if k == R_OPER && na(a) == R_PARAM { find(e, nb(a)) } else { 0 };
+        if k == R_OPER || k == N_LAMBDA {
+            env = if b != 0 { bind(s, H_OPER, ld(b + 16), ld(b + 24), env) } else { bind(s, H_OPER, a, e, env) };
+        }
+        else if b != 0 && described(b) { env = bind_to(s, ld(b + B_WHAT), env); }
+        // What is passed on stays the expression that it is, so that a primed variable is still seen as one.
+        else if b != 0 && ld(b + 8) == H_LATER { env = bind(s, H_LATER, ld(b + 16), ld(b + 24), env); }
+        else { env = bind(s, H_LATER, a, e, env); }
+        i = i + 1;
+    }
+    env
+}
+// The names of one bound, given what is known of the member.
+fn bind_bound(b: i64, d: i64, e: i64) -> i64 {
+    if ld(b) == 0 { return bind_to(ld(b + 24), d, e); }
+    let mut env: i64 = e;
+    let mut i: i64 = 0;
+    while i < ld(b + 16) { env = bind_to(ld(b + 24 + i * 8), result_of(d, know(int(i + 1))), env); i = i + 1; }
+    env
+}
+fn let_env(n: i64, e: i64) -> i64 {
+    let mut env: i64 = e;
+    let mut i: i64 = 0;
+    while i < nn(n) { env = bind(item(nb(n), i), H_LETDEF, item(nb(n), i), 0, env); i = i + 1; }
+    let mut b: i64 = env;
+    while b != e { st(b + 24, env); b = ld(b + 32); }
+    env
+}
+
+// What open_call finds: the body of a call, its environment, its parameters, and the names around it.
+static mut BODY: i64 = 0; static mut ENV: i64 = 0; static mut PARAMS: i64 = 0; static mut PARAM_COUNT: i64 = 0; static mut REST: i64 = 0;
+fn opened(d: i64, args: i64, n: i64, e: i64, rest: i64) -> bool {
+    @unsafe {
+        ENV = bind_args(ld(d + F_PARAMS), args, n, e, rest);
+        BODY = ld(d + F_BODY); PARAMS = ld(d + F_PARAMS); PARAM_COUNT = n; REST = rest;
+        BODY != 0
+    }
+}
+// As with_at in eval.blood: the @ of the caller, also in the body of a LET operator or of one that was passed on.
+fn with_at(e: i64, rest: i64) -> i64 {
+    let a: i64 = find(e, 0);
+    if a == 0 { return rest; }
+    let old: i64 = find(rest, 0);
+    if old == a || old != 0 && ld(old + 8) == ld(a + 8) && ld(old + 16) == ld(a + 16) && ld(old + B_WHAT) == ld(a + B_WHAT) { return rest; }
+    bind_to(0, ld(a + B_WHAT), rest)
+}
+fn passes_operator(args: i64, n: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < n { let k: i64 = kind(item(args, i)); if k == R_OPER || k == N_LAMBDA { return true; } i = i + 1; }
+    false
+}
+fn around(e: i64, d: i64) -> i64 { let b: i64 = find(e, d); if b == 0 { 0 } else { ld(b + 24) } }
+// Returns false for a built-in operator that was passed as an argument, which is then in BODY, and for what has no body.
+fn open_call(n: i64, e: i64) -> bool {
+    @unsafe {
+        let k: i64 = kind(n);
+        if k == R_CALL { return opened(na(n), nb(n), nn(n), e, if passes_operator(nb(n), nn(n)) { with_at(e, 0) } else { 0 }); }
+        if k == R_LETREF { return opened(na(n), nb(n), nn(n), e, if nn(n) > 0 { with_at(e, around(e, na(n))) } else { around(e, na(n)) }); }
+        BODY = 0;
+        let b: i64 = find(e, na(n));
+        if b == 0 || ld(b + 16) == 0 { return false; }
+        let o: i64 = ld(b + 16);
+        if kind(o) == N_LAMBDA {
+            let rest: i64 = with_at(e, ld(b + 24));
+            ENV = bind_args(nb(o), nb(n), nn(n), e, rest);
+            BODY = na(o); PARAMS = nb(o); PARAM_COUNT = nn(n); REST = rest;
+            return true;
+        }
+        if na(o) == R_PRIM { BODY = nb(o); return false; }
+        opened(nb(o), nb(n), nn(n), e, with_at(e, if na(o) == R_LETREF { around(ld(b + 24), nb(o)) } else { 0 }))
+    }
+}
+
+// ---------- which parts are closed ----------
+
+// Two words of each node belong to this module. The first says what it reads: a bit for each name that is bound
+// outside it, and whether it reads the state or has an effect. Names share the bits when there are many.
+const SEEN: i64 = 80;
+const FOUND: i64 = 88;      // of a node without names from outside: its description
+const PRIMES: i64 = 1152921504606846976;    // it reads the successor
+pub const READS: i64 = 2305843009213693952;
+const DONE: i64 = 4611686018427387904;
+pub const NAMES: i64 = 1152921504606846975;
+const NAME_BITS: i64 = 60;
+static mut NAME_NUMBER: i64 = 0;    // by name: 1 + the number it got here
+static mut NAMED: i64 = 0;
+static mut BUSY: i64 = 0;           // how many nodes are being looked at
+static mut BACK_TO: i64 = 0;        // the outermost of them that was met again
+
+pub fn name_bit(s: i64) -> i64 {
+    @unsafe {
+        if s >= 1048576 { return 0; }
+        if ld(NAME_NUMBER + s * 8) == 0 { NAMED = NAMED + 1; st(NAME_NUMBER + s * 8, NAMED); }
+        1 << ((ld(NAME_NUMBER + s * 8) - 1) % NAME_BITS)
+    }
+}
+// Takes names off that are bound here. With shared bits another name could go with them, so then they stay.
+fn unbound(f: i64, bits: i64) -> i64 { if @unsafe { NAMED > NAME_BITS } { f } else { f & (bits ^ -1) } }
+fn param_bits(params: i64, n: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n { r = r | name_bit(item(params, 2 * i)); i = i + 1; }
+    r
+}
+fn has_effect(p: i64) -> bool {
+    p == resolve.P_ENABLED || p == resolve.P_UNCHANGED || p == resolve.P_PRINT || p == resolve.P_PRINTT || changes(p) || p == resolve.P_UNSUPPORTED
+}
+fn changes(p: i64) -> bool { p == resolve.P_TIME || p == resolve.P_GET || p == resolve.P_SET || p == resolve.P_RANDOM || p == resolve.P_ANY }
+fn of_definition(d: i64) -> i64 {
+    if ld(d + F_CACHED) == 1 || ld(d + F_BODY) == 0 { return 0; }
+    unbound(look(ld(d + F_BODY)), param_bits(ld(d + F_PARAMS), ld(d + F_COUNT)))
+}
+
+pub fn look(n: i64) -> i64 {
+    @unsafe {
+        let f: i64 = ld(n + SEEN);
+        if f > 0 { return f; }
+        if f < 0 { if 0 - f < BACK_TO { BACK_TO = 0 - f; } return DONE; }
+        spend(10);
+        let outer: i64 = BACK_TO;
+        BUSY = BUSY + 1;
+        let mine: i64 = BUSY;
+        BACK_TO = mine;
+        st(n + SEEN, 0 - mine);
+        let k: i64 = kind(n);
+        let mut r: i64 = DONE;
+        if k == R_VAR || k == N_PRIME || k == N_SQUARE || k == N_ANGLE || k == parse.N_BOX || k == parse.N_DIAMOND || k == parse.N_FAIR || k == parse.N_TEMPORAL { r = r | READS; }
+        if k == N_PRIME || k == N_SQUARE || k == N_ANGLE || k == R_PRIM && na(n) == resolve.P_UNCHANGED { r = r | PRIMES; }
+        if k == R_LOCAL || k == R_PARAM { r = r | name_bit(na(n)); }
+        else if k == N_AT { r = r | name_bit(0); }
+        else if k == R_OPER {
+            if na(n) == R_PARAM { r = r | name_bit(nb(n)); }
+            else if na(n) == R_PRIM { if has_effect(nb(n)) { r = r | READS; } }
+            else { r = r | of_definition(nb(n)); }
+        }
+        else if k == R_PRIM && has_effect(na(n)) { r = r | READS; }
+        else if k == R_CALL || k == R_LETREF { r = r | of_definition(na(n)); }
+        // A binder names its members in part 0 only.
+        let mut bound: i64 = 0;
+        if k == N_ALL || k == N_EX || k == N_CHOOSE || k == N_FILTER || k == N_MAP || k == N_FCN {
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                let b: i64 = item(nb(n), i);
+                let mut j: i64 = 0;
+                while j < ld(b + 16) { bound = bound | name_bit(ld(b + 24 + j * 8)); j = j + 1; }
+                i = i + 1;
+            }
+        } else if k == N_LAMBDA { bound = param_bits(nb(n), nn(n)); }
+        let mut i: i64 = 0;
+        while resolve.part(n, i) != -1 {
+            let x: i64 = resolve.part(n, i);
+            // In [f EXCEPT ![i] = e] only e has an @ of its own. One in f or i is that of an EXCEPT around it.
+            if x != 0 { r = r | (if i == 0 { unbound(look(x), bound) } else if k == N_EXCEPT && new_value(n, x) { unbound(look(x), name_bit(0)) } else { look(x) }); }
+            i = i + 1;
+        }
+        // ENABLED A says something about this state only.
+        if k == R_PRIM && na(n) == resolve.P_ENABLED { r = r & (PRIMES ^ -1); }
+        BUSY = BUSY - 1;
+        // Inside a definition that uses itself only the outermost node has seen everything. The others are looked at again.
+        st(n + SEEN, if BACK_TO < mine { 0 } else { r });
+        if outer < BACK_TO { BACK_TO = outer; }
+        r
+    }
+}
+
+fn new_value(n: i64, x: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < nn(n) { if ld(item(nb(n), i)) == x { return true; } i = i + 1; }
+    false
+}
+
+// Whether every name that a part reads has a value.
+fn all_known(f: i64, e: i64) -> bool {
+    let mut left: i64 = f & NAMES;
+    let mut b: i64 = e;
+    while b != 0 && left != 0 {
+        let bit: i64 = name_bit(ld(b));
+        if (left & bit) != 0 {
+            left = left & (bit ^ -1);
+            if !known(b) { return false; }
+        }
+        b = ld(b + 32);
+    }
+    true
+}
+fn known(b: i64) -> bool {
+    let how: i64 = ld(b + 8);
+    if how == H_VALUE { return true; }
+    let mark: i64 = ld(b + B_MARK);
+    if mark == DESCRIBED { return false; }
+    if mark == 0 {
+        let f: i64 = look(ld(b + 16));
+        st(b + B_MARK, if (f & READS) == 0 && all_known(f, ld(b + 24)) { 1 } else { 2 });
+    }
+    ld(b + B_MARK) == 1
+}
+
+// ---------- expressions ----------
+
+static mut CUR: i64 = 0;            // what is known of the variables in the state looked at
+static mut NXT: i64 = 0;            // the same for the successor, or the initial state, being made; 0 without a value yet
+static mut VARS: i64 = 0;
+static mut PRIMED: i64 = 0;
+static mut INITIAL: i64 = 0;
+static mut DEAD: i64 = 0;           // 1 when the path looked at cannot be taken
+static mut READ_NOW: i64 = 0;       // a bit for each variable read
+static mut UNSTEADY: i64 = 0;       // 1 when the spec uses something that changes from one time to the next
+static mut DEEP: i64 = 0;
+// How much more may be looked at for the condition being worked out. Conditions only make things narrower, so one
+// that takes long is not worth it. Below 0 everything is ANY and nothing is remembered.
+static mut FUEL: i64 = 0;
+const PLENTY: i64 = 1000000000;
+const FOR_A_CONDITION: i64 = 150;
+const FOR_AN_INVARIANT: i64 = 10000;
+static mut VAGUE: i64 = 0;          // 1 when a condition said less than it means
+static mut NOTHING_KNOWN: i64 = 0;
+
+fn variable(i: i64) -> i64 {
+    @unsafe {
+        if PRIMED == 1 || INITIAL == 1 { return ld(NXT + i * 8); }
+        READ_NOW = READ_NOW | (1 << (if i > 62 { 62 } else { i }));
+        ld(CUR + i * 8)
+    }
+}
+
+// What the value of an expression can be; 0 when it has none.
+fn value_at(n: i64, e: i64) -> i64 {
+    @unsafe {
+        FUEL = FUEL - 1;
+        spend(8);
+        if FUEL < 0 { return NOTHING_KNOWN; }
+        let k: i64 = kind(n);
+        if k == R_VAR { return variable(na(n)); }
+        if k == R_LOCAL { return meaning(find(e, na(n))); }
+        if k == N_AT { return meaning(find(e, 0)); }
+        let f: i64 = look(n);
+        if (f & READS) == 0 {
+            if (f & NAMES) == 0 {
+                if ld(n + FOUND) == 0 {
+                    let v: i64 = if k == N_INT { int(na(n)) } else if k == N_STR { value.str_of(na(n)) } else if k == R_MODEL { value.model(na(n)) }
+                        else if k == R_CALL && ld(na(n) + F_CACHED) != 0 { ld(na(n) + F_VALUE) } else if worth(n, e) { closed(n, e) } else { NONE };
+                    st(n + FOUND, if v != NONE { know(v) } else { 1 });
+                }
+                if ld(n + FOUND) != 1 { return ld(n + FOUND); }
+            } else if all_known(f, e) && worth(n, e) {
+                let v: i64 = closed(n, e);
+                if v != NONE { return know(v); }
+            }
+        }
+        DEEP = DEEP + 1;
+        let r: i64 = if DEEP > 1000 { any(Y_OPERATOR) } else { walked(n, e, k) };
+        DEEP = DEEP - 1;
+        r
+    }
+}
+// A filter of a large set would be tried for each member, each time anew.
+fn worth(n: i64, e: i64) -> bool {
+    if kind(n) != N_FILTER { return true; }
+    let s: i64 = value_at(ld(item(nb(n), 0) + 8), e);
+    s != 0 && count(members_of_each(s)) <= LONGEST
+}
+
+fn walked(n: i64, e: i64, k: i64) -> i64 {
+    @unsafe {
+        if k == R_PRIM { return prim(na(n), nb(n), e); }
+        if k == R_LETREF && nn(n) == 0 { return meaning(find(e, na(n))); }
+        if k == R_CALL || k == R_LETREF || k == R_PARAM {
+            if open_call(n, e) { return enter(BODY, ENV, PARAMS, PARAM_COUNT, REST); }
+            return if k == R_PARAM && BODY != 0 { prim(BODY, nb(n), e) } else { any(Y_OPERATOR) };
+        }
+        if k == N_APPLY {
+            let x: i64 = value_at(nc(n), e);
+            if x == 0 { return 0; }
+            if rule_of(na(n), e) { return apply_rule(BODY, ENV, x); }
+            return result_of(value_at(na(n), e), x);
+        }
+        if k == N_DOT { return result_of(value_at(na(n), e), know(value.str_of(nc(n)))); }
+        if k == N_IF || k == N_CASE { return branches(n, e, k); }
+        if k == N_LET { return value_at(na(n), let_env(n, e)); }
+        if k == N_PRIME {
+            let was: i64 = PRIMED;
+            PRIMED = 1;
+            let r: i64 = value_at(na(n), e);
+            PRIMED = was;
+            return r;
+        }
+        if k == N_REC || k == N_TUP { return record(n, e, k); }
+        if k == N_EXCEPT {
+            let mut f: i64 = value_at(na(n), e);
+            let mut i: i64 = 0;
+            while i < nn(n) && f != 0 { f = updated(f, item(nb(n), i), 0, e); i = i + 1; }
+            return f;
+        }
+        if k == N_FCN { return function_of(n, e); }
+        if k == N_FILTER {
+            let s: i64 = value_at(ld(item(nb(n), 0) + 8), e);
+            if s == 0 || ld(s) == ANY { return s; }
+            let m: i64 = passing(n, e, s);
+            return set_of(m, most_of(s));
+        }
+        if k == N_CHOOSE {
+            if ld(item(nb(n), 0) + 8) == 0 { return any(Y_OPERATOR); }
+            return passing(n, e, value_at(ld(item(nb(n), 0) + 8), e));
+        }
+        if k == N_ENUM {
+            let mut r: i64 = 0;
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                let x: i64 = value_at(item(nb(n), i), e);
+                if x == 0 { return 0; }
+                r = unite(r, x);
+                i = i + 1;
+            }
+            return set_of(r, nn(n));
+        }
+        if k == N_MAP {
+            let mut env: i64 = e;
+            let mut most: i64 = 1;
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                let s: i64 = value_at(ld(item(nb(n), i) + 8), e);
+                let m: i64 = if s == 0 { 0 } else { members_of_each(s) };
+                if m == 0 { return if s == 0 { 0 } else { set_of(0, 0) }; }
+                most = most * most_of(s);
+                if most > MANY { most = MANY; }
+                env = bind_bound(item(nb(n), i), m, env);
+                i = i + 1;
+            }
+            let r: i64 = value_at(na(n), env);
+            return set_of(r, most);
+        }
+        if k == N_FSET {
+            let d: i64 = value_at(na(n), e);
+            let r: i64 = value_at(nb(n), e);
+            if d == 0 || r == 0 { return 0; }
+            return set_of(functions(d, members_of_each(r)), MANY);
+        }
+        if k == N_RSET || k == N_PROD {
+            let c: i64 = nn(n);
+            let r: i64 = new(FCN, if k == N_RSET { names_of(n) } else { numbers(c) }, c, c);
+            let mut i: i64 = 0;
+            while i < c {
+                let s: i64 = value_at(if k == N_RSET { field(n, elem(a_of(r), i)) } else { item(nb(n), i) }, e);
+                let m: i64 = if s == 0 { 0 } else { members_of_each(s) };
+                if m == 0 { return if s == 0 { 0 } else { set_of(0, 0) }; }
+                set_part(r, i, m);
+                i = i + 1;
+            }
+            return set_of(one(r), MANY);
+        }
+        // Everything else is a predicate.
+        BOOLS
+    }
+}
+fn most_of(s: i64) -> i64 { let l: i64 = lift(s); if ld(l) == SET { b_of(l) } else { MANY } }
+
+// Functions from a set to members that are described.
+fn functions(from: i64, e: i64) -> i64 {
+    let d: i64 = if ld(from) == SAME { know_domain(a_of(from)) } else { from };
+    if ld(d) == SAME && !lazy(a_of(d)) && size(a_of(d)) <= LONGEST { return function_with(a_of(d), e); }
+    let l: i64 = lift(d);
+    if ld(l) == LIST {
+        // One of several domains, each a set
+        let mut r: i64 = 0;
+        let mut i: i64 = 0;
+        while i < b_of(l) { r = join(r, functions(know(elem(a_of(l), i)), e)); i = i + 1; }
+        return r;
+    }
+    if ld(l) == SET && ld(l + FROM_ONE) == 1 { return sequence(e, b_of(l)); }
+    if ld(l) == SET && a_of(l) == 0 { return know(EMPTY_TUP); }
+    any(Y_DOMAIN)
+}
+
+// The names of a record or a set of records in order. They are kept with the node, unless it is one that keeps
+// its own description there.
+fn names_of(n: i64) -> i64 {
+    let free: bool = (look(n) & (READS | NAMES)) != 0;
+    if free && ld(n + FOUND) != 0 { return ld(n + FOUND); }
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < nn(n) { push_word(value.str_of(item(nb(n), 2 * i))); i = i + 1; }
+    let s: i64 = value.set(t);
+    if free { st(n + FOUND, s); }
+    s
+}
+fn field(n: i64, v: i64) -> i64 {
+    let mut i: i64 = 0;
+    while item(nb(n), 2 * i) != load(v) { i = i + 1; }
+    item(nb(n), 2 * i + 1)
+}
+fn record(n: i64, e: i64, k: i64) -> i64 {
+    let c: i64 = nn(n);
+    let r: i64 = new(FCN, if k == N_REC { names_of(n) } else { numbers(c) }, c, c);
+    let mut i: i64 = 0;
+    while i < c {
+        let x: i64 = value_at(if k == N_REC { field(n, elem(a_of(r), i)) } else { item(nb(n), i) }, e);
+        if x == 0 { return 0; }
+        set_part(r, i, x);
+        i = i + 1;
+    }
+    whole(r)
+}
+// A function whose parts are all known is a known value.
+fn whole(f: i64) -> i64 {
+    let n: i64 = b_of(f);
+    let mut i: i64 = 0;
+    while i < n { if ld(part(f, i)) != SAME || lazy(a_of(part(f, i))) { return one(f); } i = i + 1; }
+    let t: i64 = top();
+    i = 0;
+    if !numbered(f) { while i < n { push_word(elem(a_of(f), i)); i = i + 1; } }
+    i = 0;
+    while i < n { push_word(a_of(part(f, i))); i = i + 1; }
+    let v: i64 = make(if numbered(f) { value.TUP } else { value.FCN }, t);
+    let l: i64 = one(f);
+    let r: i64 = one(new(SAME, v, 0, 0));
+    st(r + GROWN, l);
+    r
+}
+
+const ONE_BY_ONE: i64 = 16;     // arguments that a body is looked at for, each by itself
+fn function_of(n: i64, e: i64) -> i64 {
+    let k: i64 = nn(n);
+    let mut d: i64 = 0;
+    let sets: i64 = words(k);
+    if k == 1 { d = value_at(ld(item(nb(n), 0) + 8), e); }
+    else {
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < k {
+            let s: i64 = value_at(ld(item(nb(n), i) + 8), e);
+            if s == 0 || ld(s) != SAME { drop_to(t); return if s == 0 { 0 } else { any(Y_DOMAIN) }; }
+            push_word(a_of(s));
+            st(sets + i * 8, s);
+            i = i + 1;
+        }
+        d = know_domain(make(value.PROD, t));
+    }
+    if d == 0 { return 0; }
+    if ld(d) == SAME { d = know_domain(a_of(d)); }
+    if ld(d) != SAME || lazy(a_of(d)) || size(a_of(d)) > LONGEST {
+        let l: i64 = lift(d);
+        // One of several domains
+        if ld(l) == LIST { return any(Y_DOMAIN); }
+        if ld(l) == ANY { return l; }
+        if ld(l) != SET || k != 1 { return any(Y_DOMAIN); }
+        if a_of(l) == 0 { return know(EMPTY_TUP); }
+        if ld(l + FROM_ONE) == 0 { return any(if ld(d) == SAME { Y_LONG } else { Y_DOMAIN }); }
+        return sequence(value_at(na(n), bind_bound(item(nb(n), 0), a_of(l), e)), b_of(l));
+    }
+    let dom: i64 = a_of(d);
+    let c: i64 = size(dom);
+    let r: i64 = new(FCN, dom, c, c);
+    let mut i: i64 = 0;
+    let together: i64 = if c <= ONE_BY_ONE { 1 } else { c };
+    while i < c {
+        let mut env: i64 = e;
+        if together == 1 { env = bind_argument(n, know(elem(dom, i)), e); }
+        else if k == 1 { env = bind_bound(item(nb(n), 0), listed(dom), e); }
+        else {
+            let mut j: i64 = 0;
+            while j < k { env = bind_bound(item(nb(n), j), members_of_each(ld(sets + j * 8)), env); j = j + 1; }
+        }
+        let x: i64 = value_at(na(n), env);
+        if x == 0 { return 0; }
+        let end: i64 = i + together;
+        while i < end { set_part(r, i, x); i = i + 1; }
+    }
+    whole(r)
+}
+fn bind_argument(n: i64, x: i64, e: i64) -> i64 {
+    if nn(n) == 1 { return bind_bound(item(nb(n), 0), x, e); }
+    let mut env: i64 = e;
+    let mut i: i64 = 0;
+    while i < nn(n) { env = bind_bound(item(nb(n), i), result_of(x, know(int(i + 1))), env); i = i + 1; }
+    env
+}
+
+// Follows an expression to [x \in S |-> e], so that only the value that is asked for is looked at.
+fn rule_of(n: i64, e: i64) -> bool {
+    @unsafe {
+        let mut m: i64 = n;
+        let mut env: i64 = e;
+        let mut steps: i64 = 0;
+        while steps < 20 {
+            let k: i64 = kind(m);
+            if k == N_FCN { BODY = m; ENV = env; return true; }
+            let b: i64 = if k == R_LOCAL || k == R_LETREF && nn(m) == 0 { find(env, na(m)) } else { 0 };
+            if b != 0 && ld(b + 8) == H_LATER { m = ld(b + 16); env = ld(b + 24); }
+            else if b != 0 && ld(b + 8) == H_LETDEF { m = ld(ld(b + 16) + F_BODY); env = ld(b + 24); }
+            else if k == R_CALL && nn(m) == 0 && ld(na(m) + F_CACHED) != 1 { m = ld(na(m) + F_BODY); env = 0; }
+            else { return false; }
+            if m == 0 { return false; }
+            steps = steps + 1;
+        }
+        false
+    }
+}
+fn apply_rule(n: i64, e: i64, x: i64) -> i64 {
+    let mut c: i64 = 0;
+    let mut i: i64 = 0;
+    while i < nn(n) { c = c + ld(item(nb(n), i) + 16); i = i + 1; }
+    let names: i64 = words(2 * c);
+    c = 0;
+    i = 0;
+    while i < nn(n) {
+        let b: i64 = item(nb(n), i);
+        let mut j: i64 = 0;
+        while j < ld(b + 16) { st(names + c * 16, ld(b + 24 + j * 8)); st(names + c * 16 + 8, 0); c = c + 1; j = j + 1; }
+        i = i + 1;
+    }
+    enter(na(n), bind_argument(n, x, e), names, c, e)
+}
+
+// The bodies being looked at: [body, environment, parameters, how many, names around it, what it can give so far,
+// 1 when it was used again, 1 when an argument grew, arguments so far].
+static mut ACTIVE: i64 = 0;
+static mut ACTIVE_COUNT: i64 = 0;
+const CALL_WORDS: i64 = 9;      // the last one: how often the body has been looked at again
+static mut REACHED: i64 = 0;    // the outermost active body that was used again
+
+// What calls gave: [body, how many parameters, what it gave, the variables it read, arguments..., what those
+// variables were...]. So a recursive operator is walked once for the same arguments.
+static mut MEMORY: i64 = 0;     // by a hash of the body and the arguments
+const MEMORY_SLOTS: i64 = 4096;
+const MOST_PARAMS: i64 = 8;
+const M_WORDS: i64 = 4;
+
+// The slot for a call, or 0 when its arguments are no descriptions. They are then in ARGUMENTS.
+static mut ARGUMENTS: i64 = 0;
+fn memory_slot(b: i64, env: i64, params: i64, n: i64) -> i64 {
+    @unsafe {
+        if INITIAL == 1 || PRIMED == 1 || n > MOST_PARAMS || VARS > 62 || (look(b) & PRIMES) != 0 { return 0; }
+        // A body that sees names from around it would need those in the key too.
+        if unbound(look(b) & NAMES, param_bits(params, n)) != 0 { return 0; }
+        let mine: i64 = words(n);
+        let mut h: i64 = b;
+        let mut i: i64 = 0;
+        while i < n {
+            let a: i64 = find(env, item(params, 2 * i));
+            if a == 0 || ld(a + 8) == H_OPER && !described(a) { return 0; }
+            let d: i64 = meaning(a);
+            st(mine + i * 8, d);
+            h = (h ^ (h >> 23)) * 1000003 + d;
+            i = i + 1;
+        }
+        ARGUMENTS = mine;
+        MEMORY + ((h ^ (h >> 17) ^ (h >> 33)) & (MEMORY_SLOTS - 1)) * 8
+    }
+}
+fn remembered(slot: i64, b: i64, n: i64, given: i64) -> bool {
+    @unsafe {
+        let m: i64 = ld(slot);
+        if m == 0 || ld(m) != b || ld(m + 8) != n { return false; }
+        let mut i: i64 = 0;
+        while i < n { if ld(m + (M_WORDS + i) * 8) != ld(given + i * 8) { return false; } i = i + 1; }
+        let mut p: i64 = m + (M_WORDS + n) * 8;
+        i = 0;
+        while (ld(m + 24) >> i) != 0 {
+            if ((ld(m + 24) >> i) & 1) == 1 { if ld(p) != ld(CUR + i * 8) { return false; } p = p + 8; }
+            i = i + 1;
+        }
+        READ_NOW = READ_NOW | ld(m + 24);
+        true
+    }
+}
+fn remember(slot: i64, b: i64, n: i64, given: i64, cur: i64, read: i64, r: i64) {
+    @unsafe {
+        let m: i64 = words(M_WORDS + n);
+        st(m, b); st(m + 8, n); st(m + 16, r); st(m + 24, read);
+        let mut i: i64 = 0;
+        while i < n { st(m + (M_WORDS + i) * 8, ld(given + i * 8)); i = i + 1; }
+        i = 0;
+        while (read >> i) != 0 { if ((read >> i) & 1) == 1 { st(words(1), ld(cur + i * 8)); } i = i + 1; }
+        st(slot, m);
+    }
+}
+
+// What a body gives. One that uses itself is looked at again with everything its calls pass, until that no
+// longer changes. Inside, a call gives what is known so far.
+fn enter(b: i64, env: i64, params: i64, n: i64, rest: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = ACTIVE_COUNT - 1;
+        while i >= 0 {
+            if ld(at(ACTIVE, i)) == b { if i < REACHED { REACHED = i; } return use_again(at(ACTIVE, i), env); }
+            i = i - 1;
+        }
+        let slot: i64 = memory_slot(b, env, params, n);
+        let given: i64 = ARGUMENTS;
+        if slot != 0 && remembered(slot, b, n, given) { return ld(ld(slot) + 16); }
+        let cur: i64 = CUR; let read: i64 = READ_NOW; let reached: i64 = REACHED;
+        READ_NOW = 0;
+        REACHED = ACTIVE_COUNT;
+        let c: i64 = words(CALL_WORDS + n);
+        st(c, b); st(c + 8, env); st(c + 16, params); st(c + 24, n); st(c + 32, rest); st(c + 40, 0); st(c + 48, 0); st(c + 56, 0); st(c + 64, 0);
+        i = 0;
+        while i < n { st(c + (CALL_WORDS + i) * 8, 0); i = i + 1; }
+        cut(ACTIVE, ACTIVE_COUNT);
+        add(ACTIVE, c);
+        ACTIVE_COUNT = ACTIVE_COUNT + 1;
+        let chain: i64 = CHAIN_LENGTH;
+        let old_round: i64 = ROUND;
+        ROUND = 0;
+        let mut r: i64 = value_at(b, env);
+        let mut times: i64 = 0;
+        while ld(c + 48) == 1 && times < 20 {
+            ROUND = times + 1;
+            st(c + 64, ROUND);
+            let so_far: i64 = ld(c + 40);
+            let more: i64 = if r == 0 { so_far } else { widened(so_far, r, times) };
+            if more == so_far && ld(c + 56) == 0 { break; }
+            st(c + 40, more); st(c + 56, 0);
+            // The same body with every argument that it was given.
+            let mut again: i64 = rest;
+            i = 0;
+            while i < n {
+                let s: i64 = item(params, 2 * i);
+                let a: i64 = ld(c + (CALL_WORDS + i) * 8);
+                let old: i64 = find(env, s);
+                again = if a == 0 { bind(s, ld(old + 8), ld(old + 16), ld(old + 24), again) } else { bind_to(s, a, again) };
+                if a == 0 { st(again + B_WHAT, ld(old + B_WHAT)); st(again + B_MARK, ld(old + B_MARK)); }
+                i = i + 1;
+            }
+            leave_scenes(chain);
+            new_scene();
+            r = value_at(b, again);
+            times = times + 1;
+        }
+        ROUND = old_round;
+        if times == 20 { r = any(Y_GROWS); }
+        if ld(c + 48) == 1 { leave_scenes(chain); }
+        ACTIVE_COUNT = ACTIVE_COUNT - 1;
+        // What was made from the unfinished answer of a body further out is not the last word.
+        if slot != 0 && FUEL >= 0 && REACHED >= ACTIVE_COUNT { remember(slot, b, n, given, cur, READ_NOW, r); }
+        READ_NOW = READ_NOW | read;
+        if reached < REACHED { REACHED = reached; }
+        r
+    }
+}
+// Lists of whole values stay lists for some rounds, because most of them come to an end.
+fn widened(a: i64, b: i64, times: i64) -> i64 { if a == 0 { b } else if times < 4 { either(a, b) } else { grow(a, b, 0) } }
+fn use_again(c: i64, env: i64) -> i64 {
+    @unsafe {
+        st(c + 48, 1);
+        // What follows from an answer that is not complete yet must not be taken for the final one.
+        new_scene();
+        let mut i: i64 = 0;
+        while i < ld(c + 24) {
+            let s: i64 = item(ld(c + 16), 2 * i);
+            let b: i64 = find(env, s);
+            let p: i64 = c + (CALL_WORDS + i) * 8;
+            // An operator that is passed on stays the same.
+            if b != 0 && (ld(b + 8) != H_OPER || described(b)) {
+                let was: i64 = ld(p);
+                let first: i64 = if was == 0 { meaning(find(ld(c + 8), s)) } else { was };
+                let now: i64 = widened(first, meaning(b), ld(c + 64));
+                if now != was { st(p, now); if now != first || was == 0 { st(c + 56, 1); } }
+            }
+            i = i + 1;
+        }
+        ld(c + 40)
+    }
+}
+
+// f[x]
+fn result_of(f: i64, x: i64) -> i64 {
+    if f == 0 || x == 0 { return 0; }
+    if ld(f) == ANY { return f; }
+    let exact: bool = ld(x) == SAME && !lazy(a_of(x));
+    if ld(f) == SAME && value.is_fcn(a_of(f)) && exact {
+        let v: i64 = result_at(a_of(f), a_of(x));
+        return if v == NONE { 0 } else { know(v) };
+    }
+    if ld(f) == LIST && exact {
+        // The same field of many records
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < b_of(f) {
+            let v: i64 = result_at(elem(a_of(f), i), a_of(x));
+            let mut p: i64 = t;
+            while p < top() && ld(p) != v { p = p + 8; }
+            if v != NONE && p == top() { push_word(v); }
+            i = i + 1;
+        }
+        return of_stack(t);
+    }
+    let l: i64 = lift(f);
+    if ld(l) == SEQ { return if ld(x) == NUM || ld(lift(x)) == NUM || ld(x) == ANY { a_of(l) } else { 0 }; }
+    if ld(l) == ANY { return l; }
+    if ld(l) != FCN { return if ld(l) == LIST { any(Y_LONG) } else { 0 }; }
+    let mut r: i64 = 0;
+    let mut i: i64 = 0;
+    while i < b_of(l) {
+        if part(l, i) != r && fits(elem(a_of(l), i), x) { r = join(r, part(l, i)); }
+        i = i + 1;
+    }
+    r
+}
+// One of the values between t and the top of the stack, which are all different.
+fn of_stack(t: i64) -> i64 {
+    let n: i64 = (top() - t) / 8;
+    if n == 0 { return 0; }
+    if !shape.agree(t, 0) { drop_to(t); return any(Y_KINDS); }
+    listed(value.set(t))
+}
+
+// f with the value at the path u, from its step j on, replaced.
+fn updated(f: i64, u: i64, j: i64, e: i64) -> i64 {
+    if j == ld(u + 8) { return value_at(ld(u), bind_to(0, f, e)); }
+    let l: i64 = lift(f);
+    if ld(l) == ANY { return l; }
+    let x: i64 = if ld(u + 16 + j * 16) == 1 { know(value.str_of(ld(u + 24 + j * 16))) } else { value_at(ld(u + 24 + j * 16), e) };
+    if x == 0 { return 0; }
+    if ld(l) == SEQ {
+        if a_of(l) == 0 { return f; }
+        let y: i64 = updated(a_of(l), u, j + 1, e);
+        let m: i64 = unite(a_of(l), y);
+        return if m == a_of(l) { unmarked(l) } else { row_of(SEQ, m, b_of(l), ld(l + FIRST), 0) };
+    }
+    if ld(l) != FCN { return any(Y_DOMAIN); }
+    let exact: bool = ld(x) == SAME;
+    let mut r: i64 = l;
+    let mut old: i64 = 0;       // the last part, and what became of it: neighbours are often the same
+    let mut made: i64 = 0;
+    let mut i: i64 = 0;
+    while i < b_of(l) {
+        if fits(elem(a_of(l), i), x) {
+            if part(l, i) != old { old = part(l, i); made = updated(old, u, j + 1, e); }
+            if made == 0 && exact { return 0; }
+            let now: i64 = if exact { made } else { join(old, made) };
+            if now != old {
+                if r == l { r = copied(l); }
+                set_part(r, i, now);
+            }
+        }
+        i = i + 1;
+    }
+    if r == l { f } else { one(r) }
+}
+
+// The members of a set s that can pass the predicate of a filter or a CHOOSE.
+fn passing(n: i64, e: i64, s: i64) -> i64 {
+    @unsafe {
+        let m: i64 = if s == 0 { 0 } else { members_of_each(s) };
+        if m == 0 { return 0; }
+        let b: i64 = item(nb(n), 0);
+        let chain: i64 = CHAIN_LENGTH; let cur: i64 = CUR; let nxt: i64 = NXT; let vague: i64 = VAGUE;
+        VAGUE = 0;
+        new_scene();
+        let env: i64 = assume(na(n), bind_bound(b, m, e), true);
+        let r: i64 = if DEAD == 1 { 0 } else if ld(b) == 0 { ld(find(env, ld(b + 24)) + B_WHAT) } else { VAGUE = 1; m };
+        let unsure: bool = VAGUE == 1;
+        DEAD = 0;
+        leave_scenes(chain);
+        CUR = cur; NXT = nxt; VAGUE = vague;
+        if FUEL < 0 { return r; }
+        // What the guards could not decide is worked out for each member, when they are few.
+        let f: i64 = look(na(n));
+        if !unsure || r == 0 || ld(r) != LIST || b_of(r) > 64 || (f & READS) != 0 || !all_known(f, bind_bound(b, know(elem(a_of(r), 0)), e)) { return r; }
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < b_of(r) {
+            let v: i64 = elem(a_of(r), i);
+            if closed(na(n), bind_bound(b, know(v), e)) != FALSE { push_word(v); }
+            i = i + 1;
+        }
+        listed(make(value.SET, t))
+    }
+}
+
+fn branches(n: i64, e: i64, k: i64) -> i64 {
+    @unsafe {
+        let chain: i64 = CHAIN_LENGTH; let cur: i64 = CUR; let nxt: i64 = NXT;
+        let sides: i64 = if k == N_IF { 2 } else { nn(n) + (if nc(n) != 0 { 1 } else { 0 }) };
+        let mut r: i64 = 0;
+        let mut i: i64 = 0;
+        while i < sides {
+            new_scene();
+            let mut env: i64 = e;
+            let mut x: i64 = 0;
+            if k == N_IF { env = assume(na(n), e, i == 0); x = if i == 0 { nb(n) } else { nc(n) }; }
+            else if i < nn(n) { env = assume(item(nb(n), 2 * i), e, true); x = item(nb(n), 2 * i + 1); }
+            else { x = nc(n); }
+            if DEAD == 0 { r = either(r, value_at(x, env)); }
+            DEAD = 0;
+            CUR = cur; NXT = nxt;
+            leave_scenes(chain);
+            i = i + 1;
+        }
+        r
+    }
+}
+
+// ---------- built-in operators ----------
+
+static mut LOW: i64 = 0; static mut HIGH: i64 = 0;
+// Puts the range of a number into LOW and HIGH. Returns false when it is no number.
+fn number(d: i64) -> bool {
+    @unsafe {
+        if d == 0 { return false; }
+        let l: i64 = of_kind(d, value.INT);
+        if l == 0 { return false; }
+        if ld(l) == ANY { LOW = LOWEST; HIGH = HIGHEST; return true; }
+        LOW = a_of(l); HIGH = b_of(l);
+        ld(l) == NUM
+    }
+}
+// Sums that keep what has no end without an end.
+fn below(x: i64, y: i64) -> i64 { if x == LOWEST || y == LOWEST { LOWEST } else { x + y } }
+fn above(x: i64, y: i64) -> i64 { if x == HIGHEST || y == HIGHEST { HIGHEST } else { x + y } }
+fn minus(x: i64) -> i64 { if x == LOWEST { HIGHEST } else if x == HIGHEST { LOWEST } else { 0 - x } }
+fn smaller(x: i64, y: i64) -> i64 { if x < y { x } else { y } }
+fn larger(x: i64, y: i64) -> i64 { if x > y { x } else { y } }
+
+fn arithmetic(p: i64, x: i64, y: i64) -> i64 {
+    @unsafe {
+        if !number(x) { return 0; }
+        let l: i64 = LOW; let h: i64 = HIGH;
+        if !number(y) { return 0; }
+        let m: i64 = LOW; let i: i64 = HIGH;
+        if p == resolve.P_ADD { return exactly(range(below(l, m), above(h, i))); }
+        if p == resolve.P_SUB { return exactly(range(below(l, minus(i)), above(h, minus(m)))); }
+        if p == resolve.P_RANGE {
+            return row_of(SET, range(l, i), i - l + 1, 0, if l == 1 && h == 1 { 1 } else { 0 });
+        }
+        if p == resolve.P_MUL {
+            let a: i64 = l * m; let b: i64 = l * i; let c: i64 = h * m; let d: i64 = h * i;
+            return exactly(range(smaller(smaller(a, b), smaller(c, d)), larger(larger(a, b), larger(c, d))));
+        }
+        if p == resolve.P_MOD {
+            if i <= 0 { return 0; }
+            return exactly(range(0, if l >= 0 { smaller(h, i - 1) } else { i - 1 }));
+        }
+        let far: i64 = larger(larger(h, minus(l)), 0);
+        if p == resolve.P_DIV {
+            if m >= 1 && l >= 0 { return exactly(range(l / i, h / m)); }
+            return range(minus(far), far);
+        }
+        range(if l < 0 { LOWEST } else { 0 }, HIGHEST)
+    }
+}
+fn exactly(d: i64) -> i64 { if d != 0 && a_of(d) == b_of(d) { know(int(a_of(d))) } else { d } }
+
+fn concat(a: i64, b: i64) -> i64 {
+    let c: i64 = of_kind(a, value.FCN);
+    let d: i64 = of_kind(b, value.FCN);
+    let p: i64 = if c == 0 { lift(a) } else { c };
+    let q: i64 = if d == 0 { lift(b) } else { d };
+    if ld(p) == ANY || ld(q) == ANY { return if ld(p) == ANY { p } else { q }; }
+    if ld(p) == FCN && ld(q) == FCN && numbered(p) && numbered(q) && b_of(p) + b_of(q) <= LONGEST {
+        let n: i64 = b_of(p) + b_of(q);
+        let r: i64 = new(FCN, numbers(n), n, n);
+        let mut i: i64 = 0;
+        while i < n { set_part(r, i, if i < b_of(p) { part(p, i) } else { part(q, i - b_of(p)) }); i = i + 1; }
+        return whole(r);
+    }
+    let s: i64 = row(p);
+    let t: i64 = row(q);
+    if s == 0 || t == 0 { return if ld(p) == SAME || ld(p) == LIST { any(Y_OPERATOR) } else { 0 }; }
+    sequence(unite(a_of(s), a_of(t)), b_of(s) + b_of(t))
+}
+fn row(l: i64) -> i64 { if ld(l) == SEQ || ld(l) == FCN { as_sequence(l) } else { 0 } }
+
+fn prim(p: i64, args: i64, e: i64) -> i64 {
+    @unsafe {
+        if p == resolve.P_ENABLED || p == resolve.P_UNCHANGED || p == resolve.P_NOT || p == resolve.P_IMPLIES || p == resolve.P_EQUIV { return BOOLS; }
+        if (p >= resolve.P_EQ && p <= resolve.P_NOTIN) || p == resolve.P_SUBSETEQ || (p >= resolve.P_LT && p <= resolve.P_GE) || p == resolve.P_FINITE { return BOOLS; }
+        if p == resolve.P_PRINTT || p == resolve.P_ASSERT || p == resolve.P_TRUE { return YES; }
+        if p == resolve.P_FALSE { return NO; }
+        if p == resolve.P_PRINT { return value_at(item(args, 1), e); }
+        if changes(p) {
+            UNSTEADY = 1;
+            if p != resolve.P_RANDOM { return any(Y_CLOCK); }
+            let s: i64 = value_at(item(args, 0), e);
+            return if s == 0 { 0 } else { members_of_each(s) };
+        }
+        if p > resolve.P_TLCEVAL { return any(Y_DOMAIN); }
+        if p == resolve.P_NAT || p == resolve.P_INT || p == resolve.P_BOOLEAN || p == resolve.P_STRING || p == resolve.P_UNSUPPORTED { return any(Y_OPERATOR); }
+        let x: i64 = value_at(item(args, 0), e);
+        if x == 0 { return 0; }
+        if p == resolve.P_TLCEVAL { return x; }
+        let on_sets: bool = p == resolve.P_CUP || p == resolve.P_CAP || p == resolve.P_DIFF || p == resolve.P_SUBSET || p == resolve.P_UNION || p == resolve.P_SEQ || p == resolve.P_CARD;
+        // A string is a sequence too for some of these, so a list without any function stays as it is.
+        let part_of: i64 = of_kind(x, if on_sets { value.SET } else { value.FCN });
+        if part_of == 0 && on_sets { return 0; }
+        let l: i64 = if part_of == 0 { lift(x) } else { part_of };
+        let k: i64 = ld(l);
+        if p == resolve.P_NEG { return arithmetic(resolve.P_SUB, know(int(0)), x); }
+        if p == resolve.P_LEN {
+            if k == FCN { return know(int(b_of(l))); }
+            return range(0, if k == SEQ { above(b_of(l), if b_of(l) == MANY { HIGHEST } else { 0 }) } else { HIGHEST });
+        }
+        if p == resolve.P_CARD { return if k == SET { range(0, smaller(b_of(l), count(a_of(l)))) } else { range(0, HIGHEST) }; }
+        if p == resolve.P_DOMAIN {
+            if k == FCN { return know(a_of(l)); }
+            if k == SEQ {
+                return row_of(SET, range(1, if b_of(l) == MANY { HIGHEST } else { b_of(l) }), b_of(l), 0, 1);
+            }
+            if k == LIST { return domains(l); }
+            return if k == ANY { l } else { 0 };
+        }
+        if p == resolve.P_SUBSET { return if k == ANY { l } else { set_of(set_of(members_or_none(l), most_of(l)), MANY) }; }
+        if p == resolve.P_UNION {
+            if k == ANY { return l; }
+            let inner: i64 = members_or_none(l);
+            return set_of(if inner == 0 { 0 } else { members_of_each(inner) }, MANY);
+        }
+        if p == resolve.P_SEQ { return if k == ANY { l } else { set_of(sequence(members_or_none(l), MANY), MANY) }; }
+        if p == resolve.P_HEAD || p == resolve.P_TAIL {
+            if k == ANY { return l; }
+            if k == FCN && numbered(l) {
+                let n: i64 = b_of(l) - 1;
+                if n < 0 { return 0; }
+                if p == resolve.P_HEAD { return part(l, 0); }
+                let r: i64 = new(FCN, numbers(n), n, n);
+                let mut i: i64 = 0;
+                while i < n { set_part(r, i, part(l, i + 1)); i = i + 1; }
+                return whole(r);
+            }
+            if k != SEQ { return if k == SAME || k == LIST { any(Y_OPERATOR) } else { 0 }; }
+            if a_of(l) == 0 || p == resolve.P_HEAD { return a_of(l); }
+            return sequence(a_of(l), if b_of(l) == MANY { MANY } else { b_of(l) - 1 });
+        }
+        if p == resolve.P_TOSTRING || p == resolve.P_PERMS { return any(Y_OPERATOR); }
+        if p == resolve.P_SELECTSEQ || p == resolve.P_SORTSEQ { let r: i64 = row(l); return if r == 0 { if k == ANY { l } else { any(Y_OPERATOR) } } else { sequence(a_of(r), b_of(r)) }; }
+        let y: i64 = value_at(item(args, 1), e);
+        if y == 0 { return 0; }
+        let m: i64 = if on_sets { of_kind(y, value.SET) } else { lift(y) };
+        if m == 0 { return 0; }
+        if p >= resolve.P_ADD && p <= resolve.P_RANGE { return arithmetic(p, x, y); }
+        if p == resolve.P_CUP || p == resolve.P_CAP || p == resolve.P_DIFF {
+            if k != SET { return if k == ANY && p == resolve.P_CAP && ld(m) == SET { y } else if k == ANY { l } else { 0 }; }
+            if p == resolve.P_CUP { return if ld(m) == SET { set_of(unite(a_of(l), a_of(m)), b_of(l) + b_of(m)) } else if ld(m) == ANY { m } else { 0 }; }
+            if p == resolve.P_CAP { return set_of(within(a_of(l), y), if ld(m) == SET { smaller(b_of(l), b_of(m)) } else { b_of(l) }); }
+            return set_of(if ld(y) == SAME { without(a_of(l), a_of(y)) } else { a_of(l) }, b_of(l));
+        }
+        if p == resolve.P_APPEND {
+            let one: i64 = new(FCN, numbers(1), 1, 1);
+            set_part(one, 0, y);
+            return concat(x, one);
+        }
+        if p == resolve.P_CAT { return concat(x, y); }
+        if p == resolve.P_SUBSEQ {
+            let s: i64 = row(l);
+            if s == 0 { return if k == ANY { l } else { any(Y_OPERATOR) }; }
+            let z: i64 = value_at(item(args, 2), e);
+            if !number(y) { return 0; }
+            let from: i64 = larger(LOW, 1);
+            if !number(z) { return 0; }
+            return sequence(a_of(s), smaller(b_of(s), HIGH - from + 1));
+        }
+        if p == resolve.P_MAPSTO {
+            if ld(x) != SAME || lazy(a_of(x)) { return any(Y_DOMAIN); }
+            let r: i64 = new(FCN, value.make1(value.SET, a_of(x)), 1, 1);
+            set_part(r, 0, y);
+            return whole(r);
+        }
+        if p == resolve.P_MERGE { return merged(l, if of_kind(y, value.FCN) == 0 { m } else { of_kind(y, value.FCN) }); }
+        any(Y_OPERATOR)
+    }
+}
+fn members_or_none(l: i64) -> i64 { if ld(l) == SET { a_of(l) } else { 0 } }
+
+// The domains of functions that do not share one.
+fn domains(l: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut i: i64 = 0;
+    while i < b_of(l) {
+        let v: i64 = elem(a_of(l), i);
+        if value.is_fcn(v) { r = join(r, know(value.arguments(v))); }
+        i = i + 1;
+    }
+    r
+}
+
+fn merged(f: i64, g: i64) -> i64 {
+    if ld(f) == ANY { return f; }
+    if ld(g) == ANY { return g; }
+    if ld(f) != FCN || ld(g) != FCN { return any(Y_DOMAIN); }
+    let d: i64 = shape.joined(a_of(f), a_of(g), LONGEST);
+    if d == 0 { return any(Y_DOMAIN); }
+    let n: i64 = size(d);
+    let r: i64 = new(FCN, d, n, n);
+    let mut i: i64 = 0;
+    while i < n {
+        let x: i64 = know(elem(d, i));
+        let y: i64 = result_of(f, x);
+        set_part(r, i, if y != 0 { y } else { result_of(g, x) });
+        if part(r, i) == 0 { return 0; }
+        i = i + 1;
+    }
+    whole(r)
+}
+
+// ---------- guards ----------
+
+fn set_current(i: i64, d: i64) {
+    @unsafe {
+        let now: i64 = if INITIAL == 1 || PRIMED == 1 { NXT } else { CUR };
+        if ld(now + i * 8) == d { return; }
+        // Always a copy: what was remembered refers to the old one, and so does whoever puts it back.
+        let new: i64 = copy_of(now);
+        st(new + i * 8, d);
+        if now == NXT { NXT = new; } else { CUR = new; }
+        new_scene();
+    }
+}
+fn copy_of(p: i64) -> i64 {
+    @unsafe {
+        let r: i64 = words(VARS + 1);
+        let mut i: i64 = 0;
+        while i < VARS { st(r + i * 8, ld(p + i * 8)); i = i + 1; }
+        r
+    }
+}
+
+// Makes the description of a variable or a name, or a part of one, no wider than d. Returns the environment,
+// where a name that became narrower is bound again. Anything else that p can be is left alone.
+fn refine(p: i64, e: i64, d: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(p);
+        if k == R_VAR {
+            let old: i64 = variable(na(p));
+            if old == 0 { return e; }
+            let x: i64 = meet(old, d);
+            if x == 0 { DEAD = 1; } else { set_current(na(p), x); }
+            return e;
+        }
+        if k == R_LOCAL || k == N_AT || k == R_LETREF && nn(p) == 0 {
+            let s: i64 = if k == N_AT { 0 } else { na(p) };
+            let b: i64 = find(e, s);
+            if b == 0 { return e; }
+            if !described(b) {
+                let how: i64 = ld(b + 8);
+                VAGUE = 1;
+                if how == H_OPER { return e; }
+                refine(if how == H_LATER { ld(b + 16) } else { ld(ld(b + 16) + F_BODY) }, ld(b + 24), d);
+                // What the name was found to stand for is no wider either, as long as this scene lasts.
+                if ld(b + B_WHAT) != 0 && mem.ldb(LIVE + ld(b + B_SCENE)) == 1 && DEAD == 0 && PRIMED == 0 && INITIAL == 0 {
+                    let x: i64 = meet(ld(b + B_WHAT), d);
+                    if x == 0 { DEAD = 1; } else if x != ld(b + B_WHAT) { new_scene(); st(b + B_WHAT, x); st(b + B_SCENE, SCENE); }
+                }
+                return e;
+            }
+            let x: i64 = meet(ld(b + B_WHAT), d);
+            if x == 0 { DEAD = 1; return e; }
+            return if x == ld(b + B_WHAT) { e } else { bind_to(s, x, e) };
+        }
+        if k == N_APPLY || k == N_DOT {
+            let f: i64 = value_at(na(p), e);
+            let x: i64 = if k == N_DOT { know(value.str_of(nc(p))) } else { value_at(nc(p), e) };
+            if f == 0 || x == 0 || ld(x) != SAME || lazy(a_of(x)) { VAGUE = 1; return e; }
+            if ld(f) == LIST {
+                let less: i64 = kept(f, PART_FITS, d, a_of(x));
+                if less == 0 { DEAD = 1; return e; }
+                return if less == f { e } else { refine(na(p), e, less) };
+            }
+            let l: i64 = lift(f);
+            VAGUE = 1;
+            if ld(l) != FCN { return e; }
+            let mut i: i64 = 0;
+            while i < b_of(l) && elem(a_of(l), i) != a_of(x) { i = i + 1; }
+            if i == b_of(l) { return e; }
+            let y: i64 = meet(part(l, i), d);
+            if y == 0 { DEAD = 1; return e; }
+            return if y == part(l, i) { e } else { refine(na(p), e, with_part(l, i, y)) };
+        }
+        VAGUE = 1;
+        if k == R_PRIM && (na(p) == resolve.P_LEN || na(p) == resolve.P_CARD) && number(d) {
+            let most: i64 = HIGH;
+            if most == HIGHEST { return e; }
+            if most < 0 { DEAD = 1; return e; }
+            let x: i64 = value_at(item(nb(p), 0), e);
+            if x == 0 { return e; }
+            let want: i64 = if na(p) == resolve.P_LEN { SEQ } else { SET };
+            let l: i64 = lift(x);
+            if ld(l) != ANY && (ld(l) != want || b_of(l) <= most) { return e; }
+            let r: i64 = if ld(l) == ANY { row_of(want, l, most, 0, 0) } else { row_of(want, a_of(l), most, ld(l + FIRST), 0) };
+            return refine(item(nb(p), 0), e, r);
+        }
+        e
+    }
+}
+
+// Whether to follow the body of \A for what it says about each member: only when invariants give the limits.
+static mut EACH: i64 = 0;
+// Whether only x \in S and x \subseteq S count, which say what type a variable has. Everything else in an
+// invariant is a claim that the run is there to test.
+static mut TYPES_ONLY: i64 = 0;
+static mut ASSUMING: i64 = 0;
+
+// Takes a predicate to be true, or false, and makes what is known narrower. DEAD is set when it cannot be.
+// Returns the environment for what follows.
+fn assume(n: i64, e: i64, want: bool) -> i64 {
+    @unsafe {
+        if DEAD == 1 { return e; }
+        let k: i64 = kind(n);
+        let f: i64 = look(n);
+        if (f & READS) == 0 && ((f & NAMES) == 0 || all_known(f, e)) {
+            let d: i64 = value_at(n, e);
+            if d == (if want { NO } else { YES }) || d == 0 { DEAD = 1; }
+            return e;
+        }
+        if ASSUMING > 25 { VAGUE = 1; return e; }
+        let fuel: i64 = FUEL;
+        let most: i64 = if EACH == 1 { FOR_AN_INVARIANT } else { FOR_A_CONDITION };
+        if ASSUMING == 0 && FUEL > most { FUEL = most; }
+        let given: i64 = FUEL;
+        ASSUMING = ASSUMING + 1;
+        let r: i64 = assumed(n, e, want, k);
+        ASSUMING = ASSUMING - 1;
+        if FUEL < 0 { VAGUE = 1; }
+        FUEL = fuel - (given - FUEL);
+        r
+    }
+}
+
+fn assumed(n: i64, e: i64, want: bool, k: i64) -> i64 {
+    @unsafe {
+        let mut env: i64 = e;
+        let mut i: i64 = 0;
+        if (k == N_CONJ && want) || (k == N_DISJ && !want) {
+            while i < nn(n) && DEAD == 0 { env = assume(item(nb(n), i), env, want); i = i + 1; }
+            return env;
+        }
+        if k == N_CONJ || k == N_DISJ { return if TYPES_ONLY == 1 { e } else { only_side(n, e, want) }; }
+        if k == R_CALL || k == R_LETREF || k == R_PARAM {
+            if open_call(n, e) { assume(BODY, ENV, want); }
+            return e;
+        }
+        if k == N_LET { assume(na(n), let_env(n, e), want); return e; }
+        if k == R_LOCAL {
+            let b: i64 = find(e, na(n));
+            // A name that a guard made narrower before may have been decided by that.
+            if b != 0 && ld(b + 8) == H_LATER { assume(ld(b + 16), ld(b + 24), want); return e; }
+            if b != 0 && ld(b + 8) == H_LETDEF { assume(ld(ld(b + 16) + F_BODY), ld(b + 24), want); return e; }
+        }
+        if TYPES_ONLY == 1 && k != N_ALL && !(k == R_PRIM && want && (na(n) == resolve.P_IN || na(n) == resolve.P_SUBSETEQ)) { return e; }
+        if k == R_VAR || k == R_LOCAL || k == N_APPLY || k == N_DOT { return refine(n, e, if want { YES } else { NO }); }
+        if k == N_EX || k == N_ALL {
+            // A member is needed for \E to be true and for \A to be false.
+            if (k == N_EX) == want {
+                while i < nn(n) {
+                    let s: i64 = value_at(ld(item(nb(n), i) + 8), e);
+                    if s == 0 || members_of_each(s) == 0 { DEAD = 1; return e; }
+                    i = i + 1;
+                }
+            } else if EACH == 1 && want { for_each(n, nn(n) - 1, e, 1); }
+            VAGUE = 1;
+            return e;
+        }
+        if k != R_PRIM { VAGUE = 1; return e; }
+        let p: i64 = na(n);
+        let x: i64 = item(nb(n), 0);
+        if p == resolve.P_NOT { return assume(x, e, !want); }
+        let y: i64 = if nn(n) > 1 { item(nb(n), 1) } else { 0 };
+        if p == resolve.P_IMPLIES {
+            if want { VAGUE = 1; return e; }
+            return assume(y, assume(x, e, true), false);
+        }
+        if p == resolve.P_EQ { return equal(x, y, e, want); }
+        if p == resolve.P_NE { return equal(x, y, e, !want); }
+        if p == resolve.P_IN || p == resolve.P_NOTIN {
+            let a: i64 = value_at(x, e);
+            let s: i64 = value_at(y, e);
+            if a == 0 || s == 0 { DEAD = 1; return e; }
+            if ld(s) != SAME { VAGUE = 1; }
+            let less: i64 = if (p == resolve.P_IN) == want { within(a, s) } else if ld(s) == SAME { without(a, a_of(s)) } else { a };
+            if less == 0 { DEAD = 1; return e; }
+            return if less == a { e } else { refine(x, e, less) };
+        }
+        VAGUE = 1;
+        if p == resolve.P_SUBSETEQ && want {
+            let s: i64 = value_at(y, e);
+            if s == 0 { DEAD = 1; return e; }
+            return if ld(s) == ANY { e } else { refine(x, e, set_of(members_of_each(s), MANY)) };
+        }
+        if p >= resolve.P_LT && p <= resolve.P_GE {
+            // x < y, with the sides and the equality as the operator and its truth ask for
+            let less: bool = p == resolve.P_LT || p == resolve.P_LE;
+            let strict: bool = (p == resolve.P_LT || p == resolve.P_GT) == want;
+            return if less == want { ordered(x, y, e, strict) } else { ordered(y, x, e, strict) };
+        }
+        e
+    }
+}
+
+fn equal(x: i64, y: i64, e: i64, want: bool) -> i64 {
+    @unsafe {
+        let a: i64 = value_at(x, e);
+        let b: i64 = value_at(y, e);
+        if a == 0 || b == 0 { DEAD = 1; return e; }
+        if ld(a) != SAME && ld(b) != SAME { VAGUE = 1; }
+        if want {
+            let m: i64 = meet(a, b);
+            if m == 0 { DEAD = 1; return e; }
+            let env: i64 = if m == a { e } else { refine(x, e, m) };
+            if m == b || DEAD == 1 { return env; }
+            return refine(y, env, m);
+        }
+        if ld(b) == SAME && !lazy(a_of(b)) { return differs(x, a, a_of(b), e); }
+        if ld(a) == SAME && !lazy(a_of(a)) { return differs(y, b, a_of(a), e); }
+        e
+    }
+}
+fn differs(x: i64, a: i64, v: i64, e: i64) -> i64 {
+    @unsafe {
+        let less: i64 = without(a, value.make1(value.SET, v));
+        if less == 0 { DEAD = 1; return e; }
+        if less == a { e } else { refine(x, e, less) }
+    }
+}
+fn ordered(x: i64, y: i64, e: i64, strict: bool) -> i64 {
+    @unsafe {
+        let a: i64 = value_at(x, e);
+        let b: i64 = value_at(y, e);
+        if !number(a) { DEAD = 1; return e; }
+        let low: i64 = LOW; let high: i64 = HIGH;
+        if !number(b) { DEAD = 1; return e; }
+        let gap: i64 = if strict { 1 } else { 0 };
+        let most: i64 = if HIGH == HIGHEST { HIGHEST } else { HIGH - gap };
+        let least: i64 = if low == LOWEST { LOWEST } else { low + gap };
+        if low > most { DEAD = 1; return e; }
+        let was: i64 = LOW;
+        let mut env: i64 = e;
+        if high > most || ld(a) == ANY { env = refine(x, env, range(LOWEST, most)); }
+        if (was < least || ld(b) == ANY) && DEAD == 0 { env = refine(y, env, range(least, HIGHEST)); }
+        env
+    }
+}
+
+// A disjunction, or a conjunction that is false: when only one side is possible, it holds.
+fn only_side(n: i64, e: i64, want: bool) -> i64 {
+    @unsafe {
+        let chain: i64 = CHAIN_LENGTH; let cur: i64 = CUR; let nxt: i64 = NXT;
+        let mut alive: i64 = 0;
+        let mut which: i64 = 0;
+        let mut i: i64 = 0;
+        while i < nn(n) && alive < 2 {
+            new_scene();
+            assume(item(nb(n), i), e, want);
+            if DEAD == 0 { alive = alive + 1; which = i; }
+            DEAD = 0;
+            CUR = cur; NXT = nxt;
+            leave_scenes(chain);
+            i = i + 1;
+        }
+        if alive > 1 { VAGUE = 1; }
+        if alive == 0 { DEAD = 1; }
+        if alive == 1 { assume(item(nb(n), which), e, want) } else { e }
+    }
+}
+
+const MOST_EACH: i64 = 64;      // combinations of the bounds that are looked at
+// Takes the body of \A to be true for each member of a closed set.
+fn for_each(n: i64, i: i64, e: i64, spread: i64) {
+    @unsafe {
+        if FUEL < 0 { return; }
+        if i < 0 { assume(na(n), e, true); return; }
+        let b: i64 = item(nb(n), i);
+        let s: i64 = value_at(ld(b + 8), e);
+        if s == 0 { return; }
+        let m: i64 = members_of_each(s);
+        let c: i64 = count(m) * spread;
+        if ld(s) != SAME || m == 0 || c > MOST_EACH { return; }
+        let l: i64 = as_list(m);
+        let mut j: i64 = 0;
+        while l != 0 && j < size(l) && DEAD == 0 { for_each(n, i - 1, bind_bound(b, know(elem(l, j)), e), c); j = j + 1; }
+    }
+}
+
+// ---------- actions ----------
+
+static mut SPREAD: i64 = 1;     // into how many cases a quantifier around this place was taken apart
+const MOST_SPREAD: i64 = 8;
+
+fn variable_of(n: i64, e: i64, prime: i64) -> i64 {
+    let k: i64 = kind(n);
+    if k == N_PRIME && prime == 1 { return variable_of(na(n), e, 0); }
+    if k == R_VAR { return if prime == 1 { -1 } else { na(n) }; }
+    if k == N_LET { return variable_of(na(n), let_env(n, e), prime); }
+    if k == R_LOCAL || k == R_LETREF && nn(n) == 0 {
+        let b: i64 = find(e, na(n));
+        if b != 0 && ld(b + 8) == H_LATER { return variable_of(ld(b + 16), ld(b + 24), prime); }
+        if b != 0 && ld(b + 8) == H_LETDEF { return named_by(ld(ld(b + 16) + F_BODY), ld(b + 24), prime); }
+        return -1;
+    }
+    if (k == R_CALL || k == R_LETREF) && nc(n) != 1 && ld(na(n) + F_COUNT) == ld(na(n) + F_OUTER) && ld(na(n) + F_CACHED) != 1 {
+        if nn(n) == 0 && k == R_CALL { return named_by(ld(na(n) + F_BODY), 0, prime); }
+        if open_call(n, e) { return named_by(@unsafe { BODY }, @unsafe { ENV }, prime); }
+    }
+    -1
+}
+fn named_by(b: i64, e: i64, prime: i64) -> i64 {
+    @unsafe {
+        if b == 0 || DEEP > 900 { return -1; }
+        DEEP = DEEP + 1;
+        let v: i64 = variable_of(b, e, prime);
+        DEEP = DEEP - 1;
+        v
+    }
+}
+
+fn assign(v: i64, d: i64) {
+    @unsafe {
+        if d == 0 { DEAD = 1; return; }
+        let old: i64 = ld(NXT + v * 8);
+        let x: i64 = if old == 0 { d } else { meet(old, d) };
+        if x == 0 { DEAD = 1; return; }
+        st(NXT + v * 8, x);
+        new_scene();
+    }
+}
+
+fn unchanged(n: i64, e: i64) {
+    @unsafe {
+        let k: i64 = kind(n);
+        if k == N_TUP {
+            let mut i: i64 = 0;
+            while i < nn(n) { unchanged(item(nb(n), i), e); i = i + 1; }
+            return;
+        }
+        let v: i64 = variable_of(n, e, 0);
+        if v >= 0 { assign(v, ld((if STARTING_FROM != 0 { STARTING_FROM } else { CUR }) + v * 8)); return; }
+        if k == R_CALL && nn(n) == 0 && ld(na(n) + F_BODY) != 0 { unchanged(ld(na(n) + F_BODY), 0); return; }
+        if (k == R_CALL || k == R_LETREF) && nn(n) > 0 && nc(n) == 0 && ld(na(n) + F_COUNT) == ld(na(n) + F_OUTER) {
+            // Its only parameters are those of the instance around it.
+            if open_call(n, e) { unchanged(BODY, ENV); }
+            return;
+        }
+        if k == R_LOCAL || k == R_LETREF && nn(n) == 0 {
+            let b: i64 = find(e, na(n));
+            if b != 0 && ld(b + 8) == H_LATER { unchanged(ld(b + 16), ld(b + 24)); }
+            else if b != 0 && ld(b + 8) == H_LETDEF { unchanged(ld(ld(b + 16) + F_BODY), ld(b + 24)); }
+        }
+    }
+}
+
+fn part_ways() -> i64 {
+    @unsafe {
+        let p: i64 = words(5);
+        st(p, CUR); st(p + 8, NXT); st(p + 16, CHAIN_LENGTH); st(p + 24, 0); st(p + 32, 0);
+        p
+    }
+}
+fn next_way(p: i64) {
+    @unsafe {
+        CUR = ld(p); NXT = copy_of(ld(p + 8)); DEAD = 0;
+        leave_scenes(ld(p + 16)); new_scene();
+    }
+}
+fn end_way(p: i64) {
+    @unsafe {
+        if DEAD == 0 {
+            if ld(p + 32) == 0 { st(p + 24, NXT); }
+            else {
+                let all: i64 = ld(p + 24);
+                let mut i: i64 = 0;
+                while i < VARS { let a: i64 = ld(all + i * 8); let b: i64 = ld(NXT + i * 8); st(all + i * 8, if a == 0 { b } else { join(a, b) }); i = i + 1; }
+            }
+            st(p + 32, ld(p + 32) + 1);
+        }
+        DEAD = 0;
+    }
+}
+fn come_together(p: i64) {
+    @unsafe {
+        CUR = ld(p); leave_scenes(ld(p + 16));
+        if ld(p + 32) == 0 { NXT = ld(p + 8); DEAD = 1; return; }
+        NXT = ld(p + 24); new_scene();
+    }
+}
+
+// Follows an action, or the initial predicate, and leaves in NXT what the variables can be after it.
+fn walk(n: i64, e: i64) -> i64 {
+    @unsafe {
+        if DEAD == 1 { return e; }
+        DEEP = DEEP + 1;
+        let r: i64 = if DEEP > 1000 { e } else { step(n, e) };
+        DEEP = DEEP - 1;
+        r
+    }
+}
+fn step(n: i64, e: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(n);
+        let mut env: i64 = e;
+        let mut i: i64 = 0;
+        if k == N_CONJ {
+            while i < nn(n) && DEAD == 0 { env = walk(item(nb(n), i), env); i = i + 1; }
+            return env;
+        }
+        if INITIAL == 0 && !acts(n, e) { return assume(n, e, true); }
+        if k == N_DISJ {
+            let p: i64 = part_ways();
+            while i < nn(n) { next_way(p); walk(item(nb(n), i), e); end_way(p); i = i + 1; }
+            come_together(p);
+            return e;
+        }
+        if k == N_EX { each_case(n, nn(n) - 1, e); return e; }
+        if k == N_ALL && INITIAL == 0 { each_of_all(n, nn(n) - 1, e); return e; }
+        if k == N_IF || k == N_CASE {
+            let p: i64 = part_ways();
+            let sides: i64 = if k == N_IF { 2 } else { nn(n) + (if nc(n) != 0 { 1 } else { 0 }) };
+            while i < sides {
+                next_way(p);
+                if k == N_IF { walk(if i == 0 { nb(n) } else { nc(n) }, assume(na(n), e, i == 0)); }
+                else if i < nn(n) { walk(item(nb(n), 2 * i + 1), assume(item(nb(n), 2 * i), e, true)); }
+                else { walk(nc(n), e); }
+                end_way(p);
+                i = i + 1;
+            }
+            come_together(p);
+            return e;
+        }
+        let mut passed: i64 = 0;
+        if k == N_LET { walk(na(n), let_env(n, e)); return e; }
+        if k == N_ANGLE { walk(na(n), e); return e; }
+        if k == N_SQUARE {
+            let p: i64 = part_ways();
+            next_way(p); walk(na(n), e); end_way(p);
+            next_way(p); unchanged(nb(n), e); end_way(p);
+            come_together(p);
+            return e;
+        }
+        if k == R_LOCAL || k == R_LETREF && nn(n) == 0 {
+            let b: i64 = find(e, na(n));
+            if b != 0 && ld(b + 8) == H_LATER { walk(ld(b + 16), ld(b + 24)); return e; }
+            if b != 0 && ld(b + 8) == H_LETDEF { walk(ld(ld(b + 16) + F_BODY), ld(b + 24)); return e; }
+        }
+        else if k == R_CALL || k == R_LETREF || k == R_PARAM {
+            if k == R_CALL && ld(na(n) + F_CACHED) == 1 { return assume(n, e, true); }
+            if open_call(n, e) { walk(BODY, ENV); return e; }
+            // A built-in operator that was passed as an argument, as = in Op(x', 1)
+            if k == R_PARAM { passed = BODY; }
+        }
+        if k == N_APPLY && rule_of(na(n), e) {
+            let m: i64 = BODY;
+            let menv: i64 = ENV;
+            let x: i64 = value_at(nc(n), e);
+            if x == 0 { DEAD = 1; } else { walk(na(m), bind_argument(m, x, menv)); }
+            return e;
+        }
+        if k == R_PRIM || passed != 0 {
+            let p: i64 = if passed != 0 { passed } else { na(n) };
+            if p == resolve.P_EQ || p == resolve.P_IN || p == resolve.P_SUBSETEQ {
+                let v: i64 = variable_of(item(nb(n), 0), e, 1 - INITIAL);
+                if v >= 0 {
+                    let d: i64 = value_at(item(nb(n), 1), e);
+                    if d == 0 { DEAD = 1; return e; }
+                    if p == resolve.P_EQ { assign(v, d); }
+                    else if ld(NXT + v * 8) != 0 { return assume(n, e, true); }
+                    else if p == resolve.P_IN { assign(v, members_of_each(d)); }
+                    else { assign(v, if ld(d) == ANY { d } else { set_of(members_of_each(d), most_of(d)) }); }
+                    return e;
+                }
+            }
+            if p == resolve.P_IMPLIES {
+                let q: i64 = part_ways();
+                next_way(q); assume(item(nb(n), 0), e, false); end_way(q);
+                next_way(q); walk(item(nb(n), 1), assume(item(nb(n), 0), e, true)); end_way(q);
+                come_together(q);
+                return e;
+            }
+            if p == resolve.P_UNCHANGED { unchanged(item(nb(n), 0), e); return e; }
+        }
+        assume(n, e, true)
+    }
+}
+// Whether an expression can give a variable its next value, by itself or by what its names stand for.
+fn acts(n: i64, e: i64) -> bool {
+    let f: i64 = look(n);
+    if (f & PRIMES) != 0 { return true; }
+    let mut b: i64 = if (f & NAMES) == 0 { 0 } else { e };
+    while b != 0 {
+        // An argument, or an operator that was passed
+        if !described(b) && ld(b + 8) != H_LETDEF && ld(b + 16) != 0 && (look(ld(b + 16)) & PRIMES) != 0 { return true; }
+        b = ld(b + 32);
+    }
+    false
+}
+
+// \E: a few members are looked at one by one, more of them at once. Inside such a quantifier the next one is
+// not taken apart: that multiplies the work, and in the models tried it made no shape narrower.
+fn each_case(n: i64, i: i64, e: i64) {
+    @unsafe {
+        if i < 0 { walk(na(n), e); return; }
+        let b: i64 = item(nb(n), i);
+        let s: i64 = value_at(ld(b + 8), e);
+        let m: i64 = if s == 0 { 0 } else { members_of_each(s) };
+        if m == 0 { DEAD = 1; return; }
+        let c: i64 = count(m);
+        if c == 1 || SPREAD > 1 || c > MOST_SPREAD { each_case(n, i - 1, bind_bound(b, m, e)); return; }
+        let l: i64 = as_list(m);
+        if l == 0 { each_case(n, i - 1, bind_bound(b, m, e)); return; }
+        let old: i64 = SPREAD;
+        SPREAD = SPREAD * c;
+        let p: i64 = part_ways();
+        let mut j: i64 = 0;
+        while j < size(l) { next_way(p); each_case(n, i - 1, bind_bound(b, know(elem(l, j)), e)); end_way(p); j = j + 1; }
+        come_together(p);
+        SPREAD = old;
+    }
+}
+
+// \A in an action holds for one member after the other, and each may give a variable its value.
+fn each_of_all(n: i64, i: i64, e: i64) {
+    @unsafe {
+        if i < 0 { walk(na(n), e); return; }
+        let b: i64 = item(nb(n), i);
+        if ld(b + 8) == 0 { return; }
+        let s: i64 = value_at(ld(b + 8), e);
+        let m: i64 = if s == 0 { 0 } else { members_of_each(s) };
+        if m == 0 { if s == 0 { DEAD = 1; } return; }
+        let l: i64 = if ld(s) == SAME && count(m) <= MOST_SPREAD { as_list(m) } else { 0 };
+        let mut j: i64 = 0;
+        while l != 0 && j < size(l) && DEAD == 0 { each_of_all(n, i - 1, bind_bound(b, know(elem(l, j)), e)); j = j + 1; }
+        if l != 0 { return; }
+        // A set that may be empty, or that has many members: what one of them does, or nothing
+        let p: i64 = part_ways();
+        next_way(p); each_of_all(n, i - 1, bind_bound(b, m, e)); end_way(p);
+        next_way(p); end_way(p);
+        come_together(p);
+    }
+}
+
+// ---------- the search for the shapes ----------
+
+// By variable:
+static mut FOUND_SO_FAR: i64 = 0;   // what it can be in a state that the search goes on from
+static mut OUTSIDE: i64 = 0;        // what a constraint cut off. Such a state is made and written, but not expanded
+static mut BEYOND: i64 = 0;         // what a claim in an invariant cut off. Such a state ends the run
+static mut TYPES: i64 = 0;          // what the invariants say with \in and \subseteq, or ANY
+static mut LIMIT: i64 = 0;          // what they say in all
+static mut INSIDE_OF: i64 = 0;      // what the constraints allow, or ANY
+static mut CHANGED: i64 = 0;        // by variable: the time it last changed
+static mut TIME: i64 = 0;
+static mut CUR_THEN: i64 = 0;       // what the case that is followed started from
+static mut CASES: i64 = 0;          // [action, environment, variables it read, the time it was last looked at, variables it changes]
+const CASE_WORDS: i64 = 5;
+const MOST_CASES: i64 = 256;
+const MOST_SPLIT: i64 = 64;     // into how many cases the quantifiers around one action are taken apart
+pub static mut ROUNDS: i64 = 0;     // for -shapes
+pub static mut WALKS: i64 = 0;
+pub static mut WORK_DONE: i64 = 0;
+
+static mut INITS: i64 = 0; static mut ACTION: i64 = 0; static mut INVARIANTS: i64 = 0; static mut CONSTRAINTS: i64 = 0;
+static mut ROOTS: i64 = 0;
+
+// Takes Next apart into cases, one for each \/ and each member of a closed set, so that only those that read a
+// variable that changed are looked at again.
+fn split(n: i64, e: i64, spread: i64) {
+    @unsafe {
+        let k: i64 = kind(n);
+        // With enough cases the rest is not taken apart.
+        let enough: bool = cnt(CASES) / CASE_WORDS >= MOST_CASES;
+        if k == N_DISJ && !enough {
+            let mut i: i64 = 0;
+            while i < nn(n) { split(item(nb(n), i), e, spread); i = i + 1; }
+            return;
+        }
+        if k == N_LET { split(na(n), let_env(n, e), spread); return; }
+        if !enough && k == R_CALL && ld(na(n) + F_CACHED) != 1 && ld(na(n) + F_BODY) != 0 && DEEP < 100 {
+            open_call(n, e);
+            DEEP = DEEP + 1;
+            split(BODY, ENV, spread);
+            DEEP = DEEP - 1;
+            return;
+        }
+        if k == N_EX && split_bounds(n, nn(n) - 1, e, spread) { return; }
+        spend(CASE_WORDS);
+        add(CASES, n); add(CASES, e); add(CASES, -1); add(CASES, -1); add(CASES, 0);
+    }
+}
+fn split_bounds(n: i64, i: i64, e: i64, spread: i64) -> bool {
+    @unsafe {
+        if i < 0 { split(na(n), e, spread); return true; }
+        let b: i64 = item(nb(n), i);
+        if ld(b + 8) == 0 || (look(ld(b + 8)) & READS) != 0 { return false; }
+        let s: i64 = value_at(ld(b + 8), e);
+        let m: i64 = if s == 0 { 0 } else { members_of_each(s) };
+        if m == 0 { return true; }
+        let c: i64 = count(m);
+        if c * spread > MOST_SPLIT || cnt(CASES) / CASE_WORDS + c > MOST_CASES { return false; }
+        let l: i64 = as_list(m);
+        if l == 0 { return false; }
+        let start: i64 = cnt(CASES);
+        let mut j: i64 = 0;
+        while j < size(l) {
+            if !split_bounds(n, i - 1, bind_bound(b, know(elem(l, j)), e), spread * c) { cut(CASES, start); return false; }
+            j = j + 1;
+        }
+        true
+    }
+}
+
+fn blank(d: i64) -> i64 {
+    @unsafe {
+        let r: i64 = words(VARS + 1);
+        let mut i: i64 = 0;
+        while i < VARS { st(r + i * 8, d); i = i + 1; }
+        r
+    }
+}
+
+// Where an invariant can say something about a part: functions with the domain that Init gives them.
+fn frame_of(d: i64) -> i64 {
+    let l: i64 = lift(d);
+    if ld(l) != FCN || b_of(l) == 0 { return any(Y_NONE); }
+    let r: i64 = new(FCN, a_of(l), b_of(l), b_of(l));
+    st(r + GROWN, 1);
+    let mut i: i64 = 0;
+    while i < b_of(l) { set_part(r, i, frame_of(part(l, i))); i = i + 1; }
+    r
+}
+
+// Every state that the search goes on from satisfies the invariants, or the run ends there, and the constraints,
+// or it is not expanded. So what they say about a variable is a limit for it. The list has an expression at
+// each place from the first on. from is what is known already, or 0.
+fn limits_of(list: i64, first: i64, each: i64, from: i64) -> i64 {
+    @unsafe {
+        CUR = if from == 0 { blank(0) } else { copy_of(from) };
+        let mut i: i64 = 0;
+        while from == 0 && i < VARS { st(CUR + i * 8, if ld(FOUND_SO_FAR + i * 8) == 0 { any(Y_NONE) } else { frame_of(ld(FOUND_SO_FAR + i * 8)) }); i = i + 1; }
+        EACH = 1;
+        i = first;
+        while i < cnt(list) {
+            let before: i64 = copy_of(CUR);
+            new_scene();
+            assume(at(list, i), 0, true);
+            // One that cannot hold says nothing about the shapes.
+            if DEAD == 1 { DEAD = 0; CUR = before; }
+            i = i + each;
+        }
+        EACH = 0;
+        CUR
+    }
+}
+
+fn contribute(v: i64, d: i64) {
+    @unsafe {
+        let old: i64 = ld(FOUND_SO_FAR + v * 8);
+        if d == 0 || d == old { return; }
+        let less: i64 = limited(v, d);
+        if less == 0 { return; }
+        let r: i64 = grow(old, less, meet(ld(LIMIT + v * 8), ld(INSIDE_OF + v * 8)));
+        if r != old { TIME = TIME + 1; st(FOUND_SO_FAR + v * 8, r); st(CHANGED + v * 8, TIME); }
+    }
+}
+
+// What the invariants and the constraints leave of a description.
+fn limited(v: i64, d: i64) -> i64 {
+    @unsafe {
+        let typed: i64 = if d == 0 { 0 } else { meet(d, ld(TYPES + v * 8)) };
+        let good: i64 = if typed == 0 { 0 } else { cut_off(typed, LIMIT, BEYOND, v) };
+        if good == 0 { 0 } else { cut_off(good, INSIDE_OF, OUTSIDE, v) }
+    }
+}
+// What a limit leaves of a description. What it cuts off is kept too.
+fn cut_off(d: i64, limits: i64, rest: i64, v: i64) -> i64 {
+    let less: i64 = meet(d, ld(limits + v * 8));
+    if less != d { st(rest + v * 8, grow(ld(rest + v * 8), d, 0)); }
+    less
+}
+
+// Whether a variable that a case reads has changed since it was looked at.
+fn outdated(mask: i64, time: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < VARS {
+            if ld(CHANGED + i * 8) > time && ((mask >> (if i > 62 { 62 } else { i })) & 1) == 1 { return true; }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+// When the work was used up: a variable is settled when no case that is out of date can change it, and no case
+// that reads a variable that is not settled. The others can be anything.
+static mut PHASE: i64 = 0;          // 0 before Next is followed, 1 while it is, 2 when nothing changes any more
+fn bit_of(i: i64) -> i64 { 1 << (if i > 62 { 62 } else { i }) }
+fn give_up_unsettled() {
+    @unsafe {
+        let mut open: i64 = if PHASE == 0 { -1 } else { 0 };
+        let mut before: i64 = -1;
+        while open != before {
+            before = open;
+            let mut c: i64 = 0;
+            while c < cnt(CASES) && PHASE == 1 {
+                // Of a case that gave nothing so far nobody knows what it changes.
+                let changes: i64 = if at(CASES, c + 4) == 0 { -1 } else { at(CASES, c + 4) };
+                if (at(CASES, c + 2) & open) != 0 || outdated(at(CASES, c + 2), at(CASES, c + 3)) { open = open | changes; }
+                c = c + CASE_WORDS;
+            }
+        }
+        let mut i: i64 = 0;
+        while i < VARS { if (open & bit_of(i)) != 0 { st(FOUND_SO_FAR + i * 8, any(Y_WORK)); } i = i + 1; }
+    }
+}
+
+// Follows one case from all that was found so far, and leaves in NXT what the variables can be after it.
+fn follow(c: i64) {
+    @unsafe {
+        WALKS = WALKS + 1;
+        READ_NOW = 0; DEAD = 0; PRIMED = 0; SPREAD = 1; DEEP = 0; ASSUMING = 0; ACTIVE_COUNT = 0;
+        CUR = if STARTING_FROM != 0 { STARTING_FROM } else { copy_of(FOUND_SO_FAR) };
+        CUR_THEN = CUR;
+        FUEL = PLENTY;
+        leave_scenes(0);
+        REACHED = MANY;
+        NXT = blank(0);
+        new_scene();
+        walk(at(CASES, c), at(CASES, c + 1));
+    }
+}
+
+// Whether something has no end.
+fn runs_on(d: i64) -> bool {
+    if d == 0 { return false; }
+    let k: i64 = ld(d);
+    if k == NUM { return endless(d); }
+    if k == SEQ || k == SET { return b_of(d) >= MANY || runs_on(a_of(d)); }
+    let mut i: i64 = 0;
+    while k == FCN && i < b_of(d) { if runs_on(part(d, i)) { return true; } i = i + 1; }
+    false
+}
+// A copy that is no other node, so that what a step passes on can be told from what it made.
+static mut STARTING_FROM: i64 = 0;  // 0, or the copies of FOUND_SO_FAR while coming down
+fn marked(d: i64) -> i64 {
+    // Whatever is made from a value of which nothing is known looks the same, so there is no telling.
+    if d == 0 || ld(d) == ANY { return d; }
+    let n: i64 = if ld(d) == FCN { b_of(d) } else { 0 };
+    let r: i64 = new(ld(d), a_of(d), b_of(d), n);
+    st(r + FIRST, ld(d + FIRST)); st(r + FROM_ONE, ld(d + FROM_ONE)); st(r + ROUND_AT, MARKED);
+    let mut i: i64 = 0;
+    while i < n { set_part(r, i, marked(part(d, i))); i = i + 1; }
+    r
+}
+// Whether it is a value of which nothing is known, or has one inside.
+fn unsure(d: i64) -> bool {
+    if ld(d) == ANY { return true; }
+    let mut i: i64 = 0;
+    while ld(d) == FCN && i < b_of(d) { if unsure(part(d, i)) { return true; } i = i + 1; }
+    false
+}
+// Joins what a step gives into a, but not what it left as it was.
+fn added(a: i64, d: i64, old: i64) -> i64 {
+    if d == 0 || (d == old && !unsure(d)) { return a; }
+    if a == 0 { return settled(d); }
+    let p: i64 = lift(a);
+    let q: i64 = lift(d);
+    let o: i64 = lift(old);
+    if ld(p) != FCN || ld(q) != FCN || ld(o) != FCN || a_of(p) != a_of(q) || a_of(o) != a_of(p) { return join(a, d); }
+    let r: i64 = copied(p);
+    let mut i: i64 = 0;
+    while i < b_of(p) { set_part(r, i, added(part(p, i), part(q, i), part(o, i))); i = i + 1; }
+    one(r)
+}
+// d with the sizes that sets and sequences had at first, which a guess starts from.
+fn since(d: i64, old: i64) -> i64 {
+    let p: i64 = lift(old);
+    if ld(d) != ld(p) { return d; }
+    if ld(d) == NUM && endless(d) && ld(p + FIRST) == 1 { let r: i64 = new(NUM, a_of(d), b_of(d), 0); st(r + FIRST, 1); return one(r); }
+    if (ld(d) == SET || ld(d) == SEQ) && b_of(d) >= MANY { return row_of(ld(d), a_of(d), b_of(d), ld(p + FIRST), 0); }
+    if ld(d) != FCN || a_of(d) != a_of(p) { return d; }
+    let r: i64 = copied(d);
+    let mut i: i64 = 0;
+    while i < b_of(d) { set_part(r, i, since(part(d, i), part(p, i))); i = i + 1; }
+    one(r)
+}
+// What grew for too long was taken to have no end, and that is often too much: x' = (x + 1) % 8 grows for eight
+// rounds. One more pass over all cases, from what was found, gives only what a step can still make of it. That
+// covers every state too: the initial ones, and by one step more whatever follows from a state that is covered.
+fn come_down(start: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        let mut any_endless: bool = false;
+        while i < VARS { if runs_on(ld(FOUND_SO_FAR + i * 8)) { any_endless = true; } i = i + 1; }
+        if !any_endless { return false; }
+        STARTING_FROM = blank(0);
+        i = 0;
+        while i < VARS { st(STARTING_FROM + i * 8, marked(ld(FOUND_SO_FAR + i * 8))); i = i + 1; }
+        OUTSIDE = blank(0); BEYOND = blank(0);
+        let less: i64 = blank(0);
+        i = 0;
+        while i < VARS { st(less + i * 8, limited(i, ld(start + i * 8))); i = i + 1; }
+        let mut c: i64 = 0;
+        while c < cnt(CASES) {
+            follow(c);
+            i = 0;
+            while i < VARS && DEAD == 0 {
+                let old: i64 = ld(STARTING_FROM + i * 8);
+                let d: i64 = ld(NXT + i * 8);
+                if d != 0 { st(less + i * 8, added(ld(less + i * 8), limited(i, d), old)); }
+                i = i + 1;
+            }
+            c = c + CASE_WORDS;
+        }
+        i = 0;
+        STARTING_FROM = 0;
+        let mut better: bool = false;
+        while i < VARS {
+            let d: i64 = ld(less + i * 8);
+            let old: i64 = ld(FOUND_SO_FAR + i * 8);
+            if d != 0 { if runs_on(old) && !runs_on(d) { better = true; } st(FOUND_SO_FAR + i * 8, since(d, old)); }
+            i = i + 1;
+        }
+        better
+    }
+}
+
+const MOST_ROUNDS: i64 = 100;
+fn look_for_shapes() -> i64 {
+    @unsafe {
+        FOUND_SO_FAR = blank(0); CHANGED = blank(0); OUTSIDE = blank(0); BEYOND = blank(0);
+        LIMIT = blank(any(Y_NONE)); INSIDE_OF = LIMIT; TYPES = LIMIT;
+        CUR = blank(any(Y_NONE)); NXT = blank(0);
+        INITIAL = 1;
+        let mut i: i64 = 0;
+        let mut env: i64 = 0;
+        while i < cnt(INITS) { env = walk(at(INITS, i), env); i = i + 1; }
+        INITIAL = 0;
+        i = 0;
+        while i < VARS { let d: i64 = ld(NXT + i * 8); st(FOUND_SO_FAR + i * 8, if DEAD == 1 || d == 0 { 0 } else { settled(d) }); i = i + 1; }
+        if DEAD == 1 { PHASE = 2; return 0; }
+        TYPES_ONLY = 1;
+        TYPES = limits_of(INVARIANTS, 1, 2, 0);
+        TYPES_ONLY = 0;
+        LIMIT = limits_of(INVARIANTS, 1, 2, TYPES);
+        INSIDE_OF = limits_of(CONSTRAINTS, 0, 1, 0);
+        let start: i64 = copy_of(FOUND_SO_FAR);
+        i = 0;
+        while i < VARS {
+            let d: i64 = ld(FOUND_SO_FAR + i * 8);
+            st(FOUND_SO_FAR + i * 8, 0);
+            contribute(i, d);
+            i = i + 1;
+        }
+        if ACTION == 0 { PHASE = 2; return 0; }
+        split(ACTION, 0, 1);
+        PHASE = 1;
+        ROUNDS = 0; WALKS = 0;
+        let mut again: bool = true;
+        while again && ROUNDS < MOST_ROUNDS {
+            again = false;
+            ROUNDS = ROUNDS + 1;
+            ROUND = ROUNDS;
+            let mut c: i64 = 0;
+            while c < cnt(CASES) {
+                if ROUNDS == 1 || outdated(at(CASES, c + 2), at(CASES, c + 3)) {
+                    again = true;
+                    let now: i64 = TIME;
+                    follow(c);
+                    mem.put(CASES, c + 2, READ_NOW);
+                    i = 0;
+                    let mut made: i64 = at(CASES, c + 4);
+                    while i < VARS && DEAD == 0 {
+                        let d: i64 = ld(NXT + i * 8);
+                        if d != ld(CUR_THEN + i * 8) { made = made | bit_of(i); }
+                        contribute(i, d);
+                        i = i + 1;
+                    }
+                    // Only now, so that a case that was not followed to its end still counts as out of date.
+                    mem.put(CASES, c + 4, made);
+                    mem.put(CASES, c + 3, now);
+                }
+                c = c + CASE_WORDS;
+            }
+        }
+        PHASE = 2;
+        // A variable that came down may let another one follow.
+        i = 0;
+        while i < 3 && come_down(start) { i = i + 1; }
+        0
+    }
+}
+
+// ---------- from a description to a shape ----------
+
+const GUESSED_ROW: i64 = 4;     // elements, when nothing says how many
+static mut ROOMY: i64 = 1;      // 2 while a guess is tried with twice as many
+
+fn shaped(d: i64, limit: i64) -> i64 {
+    if d == 0 { return shape.held_because(Y_NONE); }
+    if ld(d) == SAME && !value.is_fcn(a_of(d)) { return if lazy(a_of(d)) { shape.held_because(Y_LONG) } else { shape.one(value.make1(value.SET, a_of(d))) }; }
+    let l: i64 = lift(d);
+    let k: i64 = ld(l);
+    if k == ANY { return shape.held_because(a_of(l)); }
+    if k == LIST { return one_of(a_of(l)); }
+    if k == NUM { return numbered_shape(a_of(l), b_of(l), ld(l + FIRST) == 1); }
+    if k == FCN {
+        let n: i64 = b_of(l);
+        if n == 0 { return shape.one(value.make1(value.SET, EMPTY_TUP)); }
+        let same: bool = limit != 0 && ld(limit) == FCN && a_of(limit) == a_of(l);
+        let parts: i64 = words(n + 1);
+        let mut i: i64 = 0;
+        while i < n { st(parts + i * 8, shaped(part(l, i), if same { part(limit, i) } else { 0 })); i = i + 1; }
+        return shape.record(a_of(l), parts);
+    }
+    // A set or a sequence
+    let e: i64 = a_of(l);
+    if e == 0 || b_of(l) == 0 { return shape.one(value.make1(value.SET, if k == SET { EMPTY_SET } else { EMPTY_TUP })); }
+    if k == SET && !(ld(e) == NUM && endless(e)) {
+        let list: i64 = as_list(e);
+        if list != 0 { return shape.subset(list); }
+    }
+    let list: i64 = if ld(e) == NUM { 0 } else { as_list(e) };
+    let x: i64 = if ld(e) == ANY { shape.held_because(a_of(e)) } else if list != 0 && ld(lift(e)) != SET && ld(lift(e)) != NUM { one_of(list) } else { shaped(e, 0) };
+    if shape.kind(x) == shape.HELD { return shape.held_because(if ld(e) == ANY { a_of(e) } else { Y_ELEMENT }); }
+    let bound: bool = limit != 0 && ld(limit) == k && b_of(limit) < MANY;
+    let mut most: i64 = b_of(l);
+    if most >= MANY { most = if bound { b_of(limit) } else { larger(GUESSED_ROW, ld(l + FIRST)) * @unsafe { ROOMY } }; }
+    let s: i64 = if k == SET { shape.small(most, x) } else { shape.sequence(most, x) };
+    if s == 0 { shape.held_because(Y_ELEMENT) } else { s }
+}
+// A value without an end, such as Nat, has no place in a list.
+fn one_of(list: i64) -> i64 { if lazy(list) { shape.held_because(Y_LONG) } else { shape.one(list) } }
+fn endless(d: i64) -> bool { a_of(d) == LOWEST || b_of(d) == HIGHEST }
+// A range without an end gets 8 bits, unless it had more already.
+fn numbered_shape(low: i64, high: i64, wide: bool) -> i64 {
+    if low != LOWEST && high != HIGHEST { return shape.number(low, high); }
+    if wide { return shape.number(LOWEST, HIGHEST); }
+    if low >= 0 && low <= 255 { return shape.number(0, 255); }
+    if (low == LOWEST || low >= -128) && (high == HIGHEST || high <= 127) { return shape.number(-128, 127); }
+    shape.number(LOWEST, HIGHEST)
+}
+
+const HEAP_BYTES: i64 = (ALL_WORK + LAST_WORK) * 8 + BLOCK * 2;
+const NAME_BYTES: i64 = 8388608;
+fn setup() {
+    @unsafe {
+        HEAP = mem.pages(HEAP_BYTES);
+        ready();
+        HEAP_FREE = HEAP; HEAP_READY = HEAP;
+        NUMBERS = words(LONGEST + 1);
+        ACTIVE = arr(0); CASES = arr(0);
+        YES = new(SAME, TRUE, 0, 0); NO = new(SAME, FALSE, 0, 0);     // know() gives these two
+        BOOLS = new(LIST, make2(value.SET, FALSE, TRUE), 2, 0);
+        NODES = mem.pages(NODE_SLOTS * 8); MEMORY = mem.pages(MEMORY_SLOTS * 8);
+        NOTHING_KNOWN = any(Y_OPERATOR);
+        CHAIN = mem.pages(MOST_SCENES * 8); LIVE = mem.pages(MOST_SCENES);
+        NAME_X = lex.name("the value looked at");
+        let list: i64 = mem.grab(1);
+        st(list, new_node(R_LOCAL, 0, NAME_X, 0, 0, 0));
+        LISTING = new_node(R_PRIM, 0, resolve.P_TLCEVAL, list, 0, 1);
+    }
+}
+
+fn ready() { @unsafe { if NAME_NUMBER == 0 { NAME_NUMBER = mem.pages(NAME_BYTES); } } }
+// For code.blood, which uses look when the shapes have been found, or without them. It has limits of its own.
+pub fn open_look() { ready(); @unsafe { LEFT = 1152921504606846976; } }
+
+fn give_memory_back() {
+    @unsafe {
+        // The numbers of the names stay, because what look noted in the nodes is made of them.
+        mem.unmap(HEAP, HEAP_BYTES);
+        mem.unmap(NODES, NODE_SLOTS * 8); mem.unmap(MEMORY, MEMORY_SLOTS * 8);
+        mem.unmap(CHAIN, MOST_SCENES * 8); mem.unmap(LIVE, MOST_SCENES);
+    }
+}
+
+fn make_roots() -> i64 {
+    @unsafe {
+        let roots: i64 = shape.all_held(VARS);
+        let mut i: i64 = 0;
+        while i < VARS { st(roots + i * 8, shaped(join(ld(FOUND_SO_FAR + i * 8), ld(OUTSIDE + i * 8)), ld(LIMIT + i * 8))); i = i + 1; }
+        // A guess gets twice the room when that costs no word.
+        let least: i64 = shape.place(roots, VARS);
+        i = 0;
+        ROOMY = 2;
+        while i < VARS {
+            let d: i64 = join(ld(FOUND_SO_FAR + i * 8), ld(OUTSIDE + i * 8));
+            if runs_on(d) { roomier(roots, i, d, least); }
+            i = i + 1;
+        }
+        ROOMY = 1;
+        // A state that breaks a claim gets room as well, when that costs no word. Otherwise the search would
+        // start again only to report it.
+        i = 0;
+        while i < VARS {
+            let more: i64 = ld(BEYOND + i * 8);
+            if more != 0 { roomier(roots, i, join(join(ld(FOUND_SO_FAR + i * 8), ld(OUTSIDE + i * 8)), more), least); }
+            i = i + 1;
+        }
+        ROOTS = roots;
+    }
+    0
+}
+// Gives a variable the shape of d, unless that makes a state wider or holds more.
+fn roomier(roots: i64, i: i64, d: i64, width: i64) {
+    let old: i64 = ld(roots + i * 8);
+    st(roots + i * 8, shaped(d, ld(@unsafe { LIMIT } + i * 8)));
+    if held_parts(ld(roots + i * 8)) > held_parts(old) || shape.place(roots, @unsafe { VARS }) > width { st(roots + i * 8, old); }
+}
+
+// The shapes of all variables, one root for each, not placed yet. inits: expressions that must all hold;
+// invariants: [name, expression]; constraints: expressions on one state. link.setup() comes first. Only outside
+// an evaluation. It works once: what it notes in the nodes of the spec is of no use afterwards.
+pub fn infer(inits: i64, action: i64, invariants: i64, constraints: i64) -> i64 {
+    @unsafe {
+        VARS = cnt(resolve.VARS);
+        if ROOTS == 0 {
+            INITS = inits; ACTION = action; INVARIANTS = invariants; CONSTRAINTS = constraints;
+            LEFT = ALL_WORK; FUEL = PLENTY;
+            setup();
+            let good: bool = link.attempt(look_for_shapes);
+            WORK_DONE = ALL_WORK - LEFT;
+            LEFT = LAST_WORK; FUEL = PLENTY;
+            if !good { give_up_unsettled(); }
+            if UNSTEADY == 1 || !link.attempt(make_roots) { ROOTS = shape.all_held(VARS); }
+            WORK_DONE = WORK_DONE + LAST_WORK - LEFT;
+            give_memory_back();
+        }
+        // The caller places and widens them.
+        let roots: i64 = shape.all_held(VARS);
+        let mut i: i64 = 0;
+        while i < VARS { st(roots + i * 8, shape.copy(ld(ROOTS + i * 8))); i = i + 1; }
+        roots
+    }
+}
+fn held_parts(s: i64) -> i64 {
+    if shape.kind(s) != shape.FCN { return if shape.kind(s) == shape.HELD { 1 } else { 0 }; }
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < shape.b(s) { n = n + held_parts(shape.part(s, i)); i = i + 1; }
+    n
+}

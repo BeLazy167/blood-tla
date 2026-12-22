@@ -1,0 +1,7 @@
+msgs: BITS 9
+chosen: BITS 3
+groups: SMALL, at most 4 of BITS 9
+wide: BITS 100
+fixed: ONE of 1
+3 words, 164 bits
+0 times too small

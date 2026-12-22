@@ -1,0 +1,1885 @@
+// Sets that depend on the state: filters, maps, CHOOSE, UNION, SUBSET and quantifiers. code.blood hands them over
+// through its hooks SETS and QUANTIFIED, with descriptions of values as it has them.
+//
+// A value that the evaluator works out in full may be worked out here in any order, because all it can do besides is
+// fail, and every failure is the same ask. But a member that is not there must never be the reason of one: what can
+// ask for a member stands behind a test that it is there.
+
+mod mem;
+mod parse;
+mod resolve;
+mod value;
+mod shape;
+mod tape;
+mod code;
+use mem.{ld, st};
+use parse.{kind, na, nb, nn, item, N_FILTER, N_MAP, N_CHOOSE, N_EX, N_ALL, N_CONJ, N_DISJ, R_LOCAL, R_PRIM};
+use value.{kind_of, lazy, elem, size, make1, TRUE, FALSE, EMPTY_SET};
+use tape.{two, int};
+use code.{words, ask, ask_if, flush, go, go_if, put, mark, undo, unchanged_since, a_of, b_of, c_of, part, known, is_known, truth, boolean, one_of};
+use code.{leaf_count, some_of, masked, whole_mask, by_table, index_in, mates, bind_bound, opened, strict, list_of, place_in, choices_of, unless_member};
+use code.{listed, any_set, eval_at, bound_sets, go_true, plus, BOOL, BITS, POWERS, FEW, FCN, RAW, LONGEST};
+
+fn live() -> bool { @unsafe { code.LIVE } }
+fn nothing_in(v: i64) -> bool { tape.known(v) && tape.oc(v) == 0 }
+fn or(a: i64, b: i64) -> i64 { two(tape.OR, a, b) }
+fn zeros(n: i64) -> i64 {
+    let r: i64 = words(n);
+    let mut i: i64 = 0;
+    while i < n { st(r + i * 8, 0); i = i + 1; }
+    r
+}
+// The same with operations that give 0
+fn no_bits(n: i64) -> i64 {
+    let r: i64 = words(n);
+    let mut i: i64 = 0;
+    while i < n { st(r + i * 8, int(0)); i = i + 1; }
+    r
+}
+// A cell as a value that does not change any more
+fn read(cell: i64) -> i64 { two(tape.ADD, cell, int(0)) }
+
+// Word j of the bits of a set of code.listed
+fn word_of(s: i64, j: i64) -> i64 { if is_known(s) { int(whole_mask(size(a_of(s)) - j * 64)) } else { part(s, j) } }
+fn bit_of(s: i64, i: i64) -> i64 { masked(word_of(s, i / 64), 1 << (i % 64)) }
+
+// The bits that an operation may have, so that members that are never there are left out.
+fn possible(v: i64, d: i64) -> i64 {
+    let k: i64 = tape.what(v);
+    if k == tape.CONST { return tape.oc(v); }
+    if d == 0 { return -1; }
+    let fixed: bool = k >= tape.ADD && k <= tape.SHR && tape.known(tape.ob(v));
+    if k == tape.AND { return possible(tape.oa(v), d - 1) & possible(tape.ob(v), d - 1); }
+    if k == tape.OR || k == tape.XOR { return possible(tape.oa(v), d - 1) | possible(tape.ob(v), d - 1); }
+    if k == tape.ANDN { return possible(tape.oa(v), d - 1) & (if fixed { tape.oc(tape.ob(v)) ^ -1 } else { -1 }); }
+    if k == tape.PICK { return possible(tape.ob(v), d - 1) | possible(tape.oc(v), d - 1); }
+    if (k == tape.SHL || k == tape.SHR) && fixed { return tape.fold(k, possible(tape.oa(v), d - 1), tape.oc(tape.ob(v))); }
+    if k == tape.TEST { return 1; }
+    -1
+}
+
+// ---------- which members pass ----------
+
+// The words of the members of s for which body is what want says, or 0. The members stand in groups with one
+// condition: [the operation, the value it has when they pass, word, their bits].
+//
+// Without asking, 0 means that some member needs a branch, or that it took more than most operations. The caller
+// then takes back what was written. With asking, such a member is tested behind a branch, and 0 is an ask.
+fn passing(body: i64, b: i64, s: i64, e: i64, want: bool, asking: bool, most: i64) -> i64 {
+    let list: i64 = choices_of(s);
+    let k: i64 = leaf_count(list);
+    let from: i64 = @unsafe { tape.N };
+    let always: i64 = zeros(k);
+    let groups: i64 = words(size(list) * 4 + 1);
+    let mut count: i64 = 0;
+    let mut cells: i64 = 0;
+    let mut i: i64 = 0;
+    while i < size(list) && live() {
+        let bit: i64 = 1 << (i % 64);
+        if (possible(word_of(s, i / 64), 8) & bit) != 0 {
+            let m: i64 = mark();
+            let env: i64 = bind_bound(b, known(elem(list, i)), e);
+            let d: i64 = if env == 0 { 0 } else { opened(code.eval_straight(body, env)) };
+            if d != 0 && unchanged_since(m) && is_known(d) && (a_of(d) == TRUE || a_of(d) == FALSE) {
+                if (a_of(d) == TRUE) == want { st(always + i / 64 * 8, ld(always + i / 64 * 8) | bit); }
+            }
+            else if d != 0 && unchanged_since(m) && ld(d) == BOOL {
+                let when: i64 = if (b_of(d) == 1) == want { 1 } else { 0 };
+                let mut g: i64 = 0;
+                while g < count && !(ld(groups + g * 32) == a_of(d) && ld(groups + g * 32 + 8) == when && ld(groups + g * 32 + 16) == i / 64) { g = g + 1; }
+                let p: i64 = groups + g * 32;
+                if g == count { st(p, a_of(d)); st(p + 8, when); st(p + 16, i / 64); st(p + 24, 0); count = count + 1; }
+                st(p + 24, ld(p + 24) | bit);
+            }
+            else {
+                undo(m);
+                if !asking { return 0; }
+                if cells == 0 { cells = zeros(k); }
+                test_alone(body, b, s, i, e, want, cells);
+            }
+            if !asking && @unsafe { tape.N } - from > most { return 0; }
+        }
+        i = i + 1;
+    }
+    if !live() { return 0; }
+    let r: i64 = words(k);
+    let mut j: i64 = 0;
+    while j < k {
+        let w: i64 = word_of(s, j);
+        let mut o: i64 = masked(w, ld(always + j * 8));
+        let mut g: i64 = 0;
+        while g < count {
+            let p: i64 = groups + g * 32;
+            if ld(p + 16) == j {
+                let x: i64 = masked(w, ld(p + 24));
+                o = or(o, if ld(p + 8) == 1 { tape.pick(ld(p), x, int(0)) } else { tape.pick(ld(p), int(0), x) });
+            }
+            g = g + 1;
+        }
+        if cells != 0 && ld(cells + j * 8) != 0 { o = or(o, read(ld(cells + j * 8))); }
+        st(r + j * 8, o);
+        j = j + 1;
+    }
+    r
+}
+// Member i alone, behind a test that it is there. It goes into the cell of its word.
+fn test_alone(body: i64, b: i64, s: i64, i: i64, e: i64, want: bool, cells: i64) {
+    let c: i64 = cells + i / 64 * 8;
+    if ld(c) == 0 { st(c, new_cell()); }
+    let no: i64 = tape.label();
+    unless_member(s, i, no);
+    let env: i64 = bind_bound(b, known(elem(choices_of(s), i)), e);
+    if env != 0 { go_true(body, env, !want, no); }
+    flush();
+    if live() { tape.emit(tape.SET, ld(c), or(ld(c), int(1 << (i % 64))), 0); }
+    put(no);
+}
+fn new_cell() -> i64 { flush(); @unsafe { code.EFFECTS = code.EFFECTS + 1; } tape.emit(tape.CELL, int(0), 0, 0) }
+
+fn filter(n: i64, e: i64) -> i64 {
+    let b: i64 = item(nb(n), 0);
+    if ld(b + 8) == 0 { return ask(code.Q_FILTER); }
+    let d: i64 = any_set(eval_at(ld(b + 8), e));
+    if d == 0 { return 0; }
+    if is_few(d) { return filter_few(na(n), b, d, e); }
+    let s: i64 = listed(d);
+    if s == 0 { return 0; }
+    if size(choices_of(s)) == 0 { return known(EMPTY_SET); }
+    let w: i64 = passing(na(n), b, s, e, true, true, 0);
+    if w == 0 { 0 } else { some_of(w, choices_of(s)) }
+}
+
+// ---------- quantifiers ----------
+
+const MOST_FOR_ALL: i64 = 40;       // operations that are done without looking whether the first ones decide
+
+// \E is true when some member passes, and \A when none fails. With P 1 the result is how many pass.
+fn quantified() -> i64 {
+    let counting: bool = @unsafe { code.P } == 1;
+    let n: i64 = @unsafe { code.N }; let e: i64 = @unsafe { code.E };
+    if nn(n) != 1 { return 0; }
+    let b: i64 = item(nb(n), 0);
+    if ld(b + 8) == 0 { return 0; }
+    let m: i64 = mark();
+    let some: bool = kind(n) == N_EX;
+    let d: i64 = any_set(eval_at(ld(b + 8), e));
+    if d == 0 || !unchanged_since(m) { return 0; }
+    if is_few(d) { return if counting { 0 } else { quantified_few(n, b, d, e, some) }; }
+    let s: i64 = listed(d);
+    if s == 0 || !unchanged_since(m) { return 0; }
+    let list: i64 = choices_of(s);
+    if size(list) == 0 { return if counting { known(value.int(0)) } else { truth(!some) }; }
+    let w: i64 = passing(na(n), b, s, e, some, false, if counting { size(list) * 8 } else { MOST_FOR_ALL });
+    if w == 0 { return 0; }
+    if counting { return cardinality(w, list); }
+    let mut o: i64 = int(0);
+    let mut j: i64 = 0;
+    while j < leaf_count(list) { o = or(o, ld(w + j * 8)); j = j + 1; }
+    boolean(o, if some { 1 } else { 0 }, 0)
+}
+
+// How many bits are set in the words of a set
+fn cardinality(w: i64, list: i64) -> i64 {
+    let mut o: i64 = int(0);
+    let mut most: i64 = 0;
+    let mut j: i64 = 0;
+    while j < leaf_count(list) {
+        o = two(tape.ADD, o, tape.one(tape.COUNT, ld(w + j * 8)));
+        most = most + tape.fold(tape.COUNT, possible(ld(w + j * 8), 8) & whole_mask(size(list) - j * 64), 0);
+        j = j + 1;
+    }
+    code.number(o, 0, most)
+}
+
+// ---------- CHOOSE ----------
+
+fn choose(n: i64, e: i64) -> i64 {
+    let b: i64 = item(nb(n), 0);
+    if ld(b + 8) == 0 { return ask(code.Q_CHOOSE); }
+    let d: i64 = any_set(eval_at(ld(b + 8), e));
+    if d == 0 { return 0; }
+    if is_few(d) { return choose_few(n, d, e); }
+    let s: i64 = listed(d);
+    if s == 0 { return 0; }
+    let list: i64 = choices_of(s);
+    let k: i64 = leaf_count(list);
+    if size(list) == 0 { return ask(code.Q_NONE); }
+    let u: i64 = choose_unique_bits(n, b, s, e);
+    if u != 0 || !live() { return u; }
+    let m: i64 = mark();
+    let w: i64 = passing(na(n), b, s, e, true, false, 4 * size(list) + 16);
+    if w != 0 && unchanged_since(m) {
+        let mut any: i64 = int(0);
+        let mut at: i64 = 0;
+        let mut left: i64 = EMPTY_SET;
+        let mut j: i64 = k - 1;
+        while j >= 0 {
+            let o: i64 = ld(w + j * 8);
+            if !nothing_in(o) {
+                let x: i64 = plus(tape.one(tape.LOW, o), j * 64);
+                at = if at == 0 { x } else { tape.pick(o, x, at) };
+                any = or(any, o);
+            }
+            j = j - 1;
+        }
+        if at == 0 { return ask(code.Q_NONE); }
+        ask_if(tape.EQ, any, int(0), code.Q_NONE);
+        if !live() { return 0; }
+        left = those_in(list, w);
+        return one_among(at, list, left);
+    }
+    undo(m);
+    // One after the other, and no more after the first that passes
+    let cell: i64 = new_cell();
+    let end: i64 = tape.label();
+    let found: i64 = zeros(k);
+    let mut i: i64 = 0;
+    while i < size(list) && live() {
+        let no: i64 = tape.label();
+        unless_member(s, i, no);
+        let env: i64 = bind_bound(b, known(elem(list, i)), e);
+        if env != 0 { go_true(na(n), env, false, no); }
+        flush();
+        if live() {
+            tape.emit(tape.SET, cell, int(i), 0);
+            st(found + i / 64 * 8, ld(found + i / 64 * 8) | (1 << (i % 64)));
+            go(end);
+        }
+        put(no);
+        i = i + 1;
+    }
+    ask(code.Q_NONE);
+    put(end);
+    if !live() { return 0; }
+    i = 0;
+    while i < k { st(found + i * 8, int(ld(found + i * 8))); i = i + 1; }
+    one_among(read(cell), list, those_in(list, found))
+}
+// The members of a list that some words may have
+fn those_in(list: i64, w: i64) -> i64 {
+    let t: i64 = value.top();
+    let mut i: i64 = 0;
+    while i < size(list) { if (possible(ld(w + i / 64 * 8), 8) & (1 << (i % 64))) != 0 { value.push_word(elem(list, i)); } i = i + 1; }
+    value.make(value.SET, t)
+}
+// The member at a position of a list, which is one of the fewer that are left
+fn one_among(at: i64, list: i64, left: i64) -> i64 {
+    if left == list { return one_of(at, list); }
+    let n: i64 = size(list);
+    let t: i64 = words(n);
+    let mut last: i64 = 0;
+    let mut i: i64 = 0;
+    // A position that never comes up takes the number of the one before it.
+    while i < n { let p: i64 = index_in(left, elem(list, i)); if p >= 0 { last = p; } st(t + i * 8, last); i = i + 1; }
+    if size(left) == 1 { known(elem(left, 0)) } else { one_of(by_table(at, t, n), left) }
+}
+
+// ---------- maps ----------
+
+const MOST_COMBINATIONS: i64 = 1024;
+// {f(x) : x \in S}. By combination of members: [a description or 0, whether nothing in it asks, whether it is there]
+const C_WHAT: i64 = 0; const C_FREE: i64 = 8; const C_THERE: i64 = 16; const COMBINATION: i64 = 3;
+
+// Goes to a label when combination c is not there, and binds its names otherwise.
+fn bind_combination(n: i64, sets: i64, c: i64, e: i64, no: i64) -> i64 {
+    let digits: i64 = words(nn(n));
+    let mut left: i64 = c;
+    let mut i: i64 = 0;
+    while i < nn(n) { let z: i64 = size(choices_of(ld(sets + i * 8))); st(digits + i * 8, left % z); left = left / z; i = i + 1; }
+    let mut env: i64 = e;
+    i = nn(n) - 1;
+    // No names at all are 0 too, so only live() tells whether the code has asked.
+    while i >= 0 && live() {
+        let s: i64 = ld(sets + i * 8);
+        if no != 0 { unless_member(s, ld(digits + i * 8), no); }
+        if live() { env = bind_bound(item(nb(n), i), known(elem(choices_of(s), ld(digits + i * 8))), env); }
+        i = i - 1;
+    }
+    env
+}
+// Whether combination c is there: 0 when never, else an operation that is 0 when it is not
+fn there(n: i64, sets: i64, c: i64) -> i64 {
+    let mut o: i64 = 0;
+    let mut left: i64 = c;
+    let mut i: i64 = 0;
+    while i < nn(n) {
+        let s: i64 = ld(sets + i * 8);
+        let z: i64 = size(choices_of(s));
+        if !is_known(s) {
+            if (possible(word_of(s, left % z / 64), 8) & (1 << (left % z % 64))) == 0 { return 0; }
+            let x: i64 = bit_of(s, left % z);
+            if o == 0 { o = x; } else { o = two(tape.AND, tape.test(tape.NE, o, int(0)), tape.test(tape.NE, x, int(0))); }
+        }
+        left = left / z;
+        i = i + 1;
+    }
+    if o == 0 { int(1) } else { o }
+}
+
+fn map(n: i64, e: i64) -> i64 {
+    let wanted: i64 = @unsafe { code.WANTED };
+    @unsafe { code.WANTED = 0; }
+    let given: i64 = bound_sets(n, e);
+    if given == 0 { return 0; }
+    if nn(n) == 1 && is_few(ld(given)) { return map_few(n, ld(given), e, wanted); }
+    let sets: i64 = words(nn(n));
+    let mut all: i64 = 1;
+    let mut i: i64 = 0;
+    while i < nn(n) {
+        let s: i64 = listed(ld(given + i * 8));
+        if s == 0 { return 0; }
+        st(sets + i * 8, s);
+        all = all * size(choices_of(s));
+        if all > MOST_COMBINATIONS { return ask(code.Q_LARGE); }
+        i = i + 1;
+    }
+    if all == 0 { return known(EMPTY_SET); }
+    // First only to see which values there are
+    let each: i64 = words(all * COMBINATION);
+    let mut list: i64 = EMPTY_SET;
+    let mut c: i64 = 0;
+    while c < all && live() {
+        let p: i64 = each + c * COMBINATION * 8;
+        st(p + C_WHAT, 0); st(p + C_FREE, 0); st(p + C_THERE, there(n, sets, c));
+        if ld(p + C_THERE) != 0 {
+            let m: i64 = mark();
+            let env: i64 = bind_combination(n, sets, c, e, 0);
+            let mut d: i64 = if live() { opened(eval_at(na(n), env)) } else { 0 };
+            if d != 0 && ld(d) == FCN { d = code.settled(d); }
+            let free: bool = d != 0 && unchanged_since(m);
+            if d != 0 {
+                let l: i64 = list_of(d);
+                if l != 0 && !mates(list, l) { undo(m); return ask(code.Q_KINDS); }
+                list = if l == 0 { 0 } else { code.joined(list, l) };
+                if list == 0 {
+                    // Too many values for a bit each: one slot for each member of the set
+                    undo(m);
+                    if nn(n) > 1 { return ask(code.Q_LARGE); }
+                    let f: i64 = few_of(ld(sets));
+                    return if f == 0 { 0 } else { map_few(n, f, e, wanted) };
+                }
+            }
+            if free { st(p + C_WHAT, d); st(p + C_FREE, 1); } else { undo(m); }
+        }
+        c = c + 1;
+    }
+    if !live() { return 0; }
+    let k: i64 = leaf_count(list);
+    let r: i64 = no_bits(k);
+    if nn(n) == 1 { move_known(each, all, ld(sets), list, r); }
+    let mut cells: i64 = 0;
+    c = 0;
+    while c < all && live() {
+        let p: i64 = each + c * COMBINATION * 8;
+        if ld(p + C_THERE) != 0 && ld(p + C_WHAT) != 0 {
+            let at: i64 = place_in(ld(p + C_WHAT), list);
+            if at == 0 { return 0; }
+            let mut j: i64 = 0;
+            while j < k { st(r + j * 8, or(ld(r + j * 8), tape.pick(ld(p + C_THERE), bit_at(at, j, k), int(0)))); j = j + 1; }
+        }
+        else if ld(p + C_THERE) != 0 && ld(p + C_FREE) == 0 {
+            if cells == 0 { cells = words(k); let mut j: i64 = 0; while j < k { st(cells + j * 8, new_cell()); j = j + 1; } }
+            let no: i64 = tape.label();
+            let env: i64 = bind_combination(n, sets, c, e, no);
+            let mut d: i64 = if live() { opened(eval_at(na(n), env)) } else { 0 };
+            if d != 0 && ld(d) == FCN { d = code.settled(d); }
+            // A value that is missing without an ask would be a member that is lost.
+            if d == 0 { code.lost(); }
+            else {
+                let at: i64 = place_in(d, list);
+                if at == 0 { code.lost(); }
+                flush();
+                let mut j: i64 = 0;
+                while j < k && at != 0 { let x: i64 = ld(cells + j * 8); tape.emit(tape.SET, x, or(x, bit_at(at, j, k)), 0); j = j + 1; }
+            }
+            put(no);
+        }
+        c = c + 1;
+    }
+    if !live() { return 0; }
+    let mut j: i64 = 0;
+    while cells != 0 && j < k { st(r + j * 8, or(ld(r + j * 8), read(ld(cells + j * 8)))); j = j + 1; }
+    some_of(r, list)
+}
+// Word j of the set that has only the member at a position; k words in all
+fn bit_at(at: i64, j: i64, k: i64) -> i64 {
+    if tape.known(at) { return int(if tape.oc(at) / 64 == j { 1 << (tape.oc(at) % 64) } else { 0 }); }
+    if k == 1 { return two(tape.SHL, int(1), at); }
+    tape.pick(tape.test(tape.EQ, two(tape.SHR, at, int(6)), int(j)), two(tape.SHL, int(1), two(tape.AND, at, int(63))), int(0))
+}
+
+// The members of s that each give one known value. Their bits are moved together where they go equally far, or each
+// value gets one test, whichever takes less. It takes them out of the combinations.
+fn move_known(each: i64, all: i64, s: i64, list: i64, r: i64) {
+    let k: i64 = leaf_count(list);
+    let from_words: i64 = leaf_count(choices_of(s));
+    let mut moves: i64 = 0;
+    let mut tests: i64 = 0;
+    let to: i64 = words(all);
+    let mut c: i64 = 0;
+    while c < all {
+        let p: i64 = each + c * COMBINATION * 8;
+        let d: i64 = ld(p + C_WHAT);
+        st(to + c * 8, if ld(p + C_THERE) != 0 && d != 0 && is_known(d) { index_in(list, a_of(d)) } else { -1 });
+        let mut same_way: bool = false;
+        let mut same_value: bool = false;
+        let mut i: i64 = 0;
+        while i < c && ld(to + c * 8) >= 0 {
+            if ld(to + i * 8) >= 0 {
+                if ld(to + i * 8) == ld(to + c * 8) { same_value = true; }
+                if goes(i, ld(to + i * 8)) == goes(c, ld(to + c * 8)) { same_way = true; }
+            }
+            i = i + 1;
+        }
+        if ld(to + c * 8) >= 0 { if !same_way { moves = moves + 1; } if !same_value { tests = tests + 1; } }
+        c = c + 1;
+    }
+    c = 0;
+    while c < all {
+        let t: i64 = ld(to + c * 8);
+        if t >= 0 {
+            // All that go the same way, or all with this value
+            let mut m: i64 = zeros(from_words);
+            let mut i: i64 = c;
+            while i < all {
+                if ld(to + i * 8) >= 0 && (if moves <= tests { goes(i, ld(to + i * 8)) == goes(c, t) } else { ld(to + i * 8) == t }) {
+                    st(m + i / 64 * 8, ld(m + i / 64 * 8) | (1 << (i % 64)));
+                    st(each + i * COMBINATION * 8 + C_WHAT, 0);
+                    if i > c { st(to + i * 8, -1); }
+                }
+                i = i + 1;
+            }
+            let q: i64 = r + t / 64 * 8;
+            if moves <= tests {
+                let mask: i64 = ld(m + c / 64 * 8);
+                let w: i64 = word_of(s, c / 64);
+                let x: i64 = if mask == whole_mask(size(choices_of(s)) - c / 64 * 64) { w } else { masked(w, mask) };
+                let by: i64 = t % 64 - c % 64;
+                st(q, or(ld(q), if by < 0 { two(tape.SHR, x, int(0 - by)) } else { two(tape.SHL, x, int(by)) }));
+            } else {
+                let mut o: i64 = int(0);
+                i = 0;
+                while i < from_words { o = or(o, masked(word_of(s, i), ld(m + i * 8))); i = i + 1; }
+                st(q, or(ld(q), tape.pick(o, int(1 << (t % 64)), int(0))));
+            }
+        }
+        c = c + 1;
+    }
+}
+// Bits with the same number move together: from one word to one word, equally far.
+fn goes(from: i64, to: i64) -> i64 { (from / 64 * 64 + to / 64) * 256 + to % 64 - from % 64 + 64 }
+
+// ---------- UNION and SUBSET ----------
+
+fn union_all(x: i64) -> i64 {
+    let d: i64 = any_set(x);
+    if d == 0 { return 0; }
+    if is_few(d) { return union_few(d); }
+    let s: i64 = listed(d);
+    if s == 0 { return 0; }
+    let from: i64 = choices_of(s);
+    let mut list: i64 = EMPTY_SET;
+    let mut i: i64 = 0;
+    while i < size(from) {
+        let v: i64 = elem(from, i);
+        if kind_of(v) != value.SET || lazy(v) || !mates(list, v) { return ask(code.Q_KINDS); }
+        list = code.joined(list, v);
+        if list == 0 { return ask(code.Q_LARGE); }
+        i = i + 1;
+    }
+    let k: i64 = leaf_count(list);
+    let r: i64 = no_bits(k);
+    let mut t: i64 = 0;
+    // One test for each member of the union, or for each set in it
+    while t < size(list) && size(list) <= size(from) {
+        let mut o: i64 = int(0);
+        i = 0;
+        while i < size(from) { if index_in(elem(from, i), elem(list, t)) >= 0 { o = or(o, bit_of(s, i)); } i = i + 1; }
+        st(r + t / 64 * 8, or(ld(r + t / 64 * 8), tape.pick(o, int(1 << (t % 64)), int(0))));
+        t = t + 1;
+    }
+    i = 0;
+    while i < size(from) && size(list) > size(from) {
+        let mut j: i64 = 0;
+        while j < k { st(r + j * 8, or(ld(r + j * 8), tape.pick(bit_of(s, i), int(code.bits_of(elem(from, i), list, j)), int(0)))); j = j + 1; }
+        i = i + 1;
+    }
+    some_of(r, list)
+}
+
+const MOST_SUBSETS_OF: i64 = 8;     // members, so that a list has room for all subsets
+// The subsets of a set as bits, one for each subset of the members that may be there
+fn subsets(d: i64) -> i64 {
+    let s: i64 = listed(a_of(d));
+    if s == 0 { return 0; }
+    let list: i64 = choices_of(s);
+    let w: i64 = words(leaf_count(list));
+    let mut j: i64 = 0;
+    while j < leaf_count(list) { st(w + j * 8, word_of(s, j)); j = j + 1; }
+    let left: i64 = those_in(list, w);
+    if size(left) > MOST_SUBSETS_OF { return ask(code.Q_LARGE); }
+    let all: i64 = code.worked_out(make1(value.POWER, left));
+    if all == value.NONE || lazy(all) { return ask(code.Q_LARGE); }
+    // The members that are there as a number, and by that number the subsets
+    let o: i64 = ld(code.bits_for(s, left));
+    let n: i64 = 1 << size(left);
+    let k: i64 = leaf_count(all);
+    let r: i64 = words(k);
+    let table: i64 = words(n);
+    j = 0;
+    while j < k {
+        let mut x: i64 = 0;
+        while x < n {
+            let mut m: i64 = 0;
+            let mut i: i64 = j * 64;
+            while i < size(all) && i < j * 64 + 64 { if (code.bits_of(elem(all, i), left, 0) & (x ^ -1)) == 0 { m = m | (1 << (i % 64)); } i = i + 1; }
+            st(table + x * 8, m);
+            x = x + 1;
+        }
+        st(r + j * 8, by_table(o, table, n));
+        j = j + 1;
+    }
+    some_of(r, all)
+}
+
+// ---------- a few members that are each worked out ----------
+
+// A set whose members cannot have a bit each, such as a set of sets, is a row of slots. A slot has an operation that
+// is 1 when its member is there, the description of the member, and a number for its run: the members of one run
+// stand in TLC's order and differ from each other. Members of two runs may be equal and stand in any order. The last word
+// is 0 or a shorter test than the first: it is not 0 when the member is there, and where it is not 0 without a member,
+// all bits of the member are 0.
+//
+// The description of a member that is not there says nothing. So a test on it that could ask stands behind a test
+// that it is there.
+const MOST_SLOTS: i64 = 32;
+const MOST_FOR_ABSENT: i64 = 16;    // operations that are done for a member without looking whether it is there
+const SLOT: i64 = 4;
+fn new_few(n: i64) -> i64 { code.new(FEW, 0, 0, n, n * SLOT) }
+fn is_there(d: i64, i: i64) -> i64 { part(d, i * SLOT) }
+fn member_at(d: i64, i: i64) -> i64 { part(d, i * SLOT + 1) }
+fn run_of(d: i64, i: i64) -> i64 { part(d, i * SLOT + 2) }
+fn loosely_there(d: i64, i: i64) -> i64 { part(d, i * SLOT + 3) }
+fn set_slot(d: i64, i: i64, there: i64, x: i64, run: i64) { code.set_part(d, i * SLOT, there); code.set_part(d, i * SLOT + 1, x); code.set_part(d, i * SLOT + 2, run); code.set_part(d, i * SLOT + 3, 0); }
+fn absent(d: i64, i: i64) -> bool { nothing_in(is_there(d, i)) }
+fn one_run(d: i64) -> bool {
+    let mut i: i64 = 1;
+    while i < c_of(d) { if run_of(d, i) != run_of(d, 0) { return false; } i = i + 1; }
+    true
+}
+fn runs(d: i64) -> i64 {
+    let mut most: i64 = -1;
+    let mut i: i64 = 0;
+    while i < c_of(d) { if run_of(d, i) > most { most = run_of(d, i); } i = i + 1; }
+    most + 1
+}
+fn is_few(d: i64) -> bool { ld(d) == FEW }
+
+// The slots of a SMALL value. Its unused elements are zero, and a says that these bits are exactly the value.
+fn open_row(r: i64) -> i64 {
+    let s: i64 = b_of(r);
+    let most: i64 = shape.a(s);
+    let t: i64 = shape.b(s);
+    let whole: bool = shape.leaves(s) == 1;
+    let count: i64 = if whole { tape.field(part(r, 0), 0, shape.length_bits(s)) } else { part(r, 0) };
+    let d: i64 = new_few(most);
+    code.set_a(d, r);
+    let mut i: i64 = 0;
+    while i < most {
+        let o: i64 = if whole { tape.field(part(r, 0), shape.length_bits(s) + i * shape.bits(t), shape.bits(t)) } else { part(r, i + 1) };
+        set_slot(d, i, tape.test(tape.GT, count, int(i)), described(t, o), 0);
+        code.set_part(d, i * SLOT + 3, int(1));
+        i = i + 1;
+    }
+    d
+}
+// The description of a value from its bits in a shape of one leaf
+fn described(t: i64, o: i64) -> i64 {
+    let k: i64 = shape.kind(t);
+    if shape.bits(t) == 0 { return known(shape.decode(t, 0)); }
+    if k == shape.NUM { return code.number(plus(o, shape.a(t)), shape.a(t), shape.b(t)); }
+    if k == shape.ONE { return one_of(o, shape.a(t)); }
+    let p: i64 = words(1);
+    st(p, o);
+    if k == shape.BITS { return some_of(p, shape.a(t)); }
+    let r: i64 = code.new(RAW, 0, t, 1, 1);
+    code.set_part(r, 0, o);
+    r
+}
+
+// Any set as slots, or 0 after an ask
+fn few_of(x: i64) -> i64 { few_slots(x, false) }
+// form says that only the shapes of the members count. Then nothing is read of the set, because it may be one from the other side
+// of an IF, whose operations nobody may use here.
+fn few_slots(x: i64, form: bool) -> i64 {
+    let d: i64 = any_set(x);
+    if d == 0 || is_few(d) { return d; }
+    if ld(d) == BITS && a_of(d) != 0 && ld(a_of(d) + 8) < size(b_of(d)) { return literal_few(ld(a_of(d)), ld(a_of(d) + 8)); }
+    let s: i64 = listed(d);
+    if s == 0 { return 0; }
+    let list: i64 = choices_of(s);
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < size(list) { if (possible(word_of(s, i / 64), 8) & (1 << (i % 64))) != 0 { n = n + 1; } i = i + 1; }
+    if n > MOST_SLOTS { return ask(code.Q_LARGE); }
+    let r: i64 = new_few(n);
+    n = 0;
+    i = 0;
+    while i < size(list) {
+        if (possible(word_of(s, i / 64), 8) & (1 << (i % 64))) != 0 {
+            set_slot(r, n, if form { int(1) } else { tape.field(word_of(s, i / 64), i % 64, 1) }, known(elem(list, i)), 0);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    r
+}
+
+// ---------- which members TLC can compare ----------
+
+fn is_listed_set(d: i64) -> bool { ld(d) == BITS || is_known(d) && kind_of(a_of(d)) == value.SET && !lazy(a_of(d)) }
+// Whether TLC can compare two values whichever they are, as far as their descriptions tell. It writes nothing that matters.
+fn agree(x: i64, y: i64) -> bool {
+    let a: i64 = opened(x);
+    let b: i64 = opened(y);
+    if a == 0 || b == 0 { return false; }
+    if code.numbers_only(a) && code.numbers_only(b) { return true; }
+    if ld(a) == FCN && ld(b) == FCN {
+        if b_of(a) != b_of(b) { return mates(b_of(a), b_of(b)); }
+        let mut i: i64 = 0;
+        while i < c_of(a) { if !agree(part(a, i), part(b, i)) { return false; } i = i + 1; }
+        return true;
+    }
+    if is_listed_set(a) && is_listed_set(b) { return mates(choices_of(a), choices_of(b)); }
+    if is_few(a) { return members_agree(a, b); }
+    if is_few(b) { return members_agree(b, a); }
+    if ld(a) == RAW || ld(b) == RAW { return ld(a) == ld(b) && code.same_layout(b_of(a), b_of(b)) && shape.kind(b_of(a)) != shape.HELD; }
+    let l: i64 = list_of(a);
+    let m: i64 = list_of(b);
+    l != 0 && m != 0 && mates(l, m)
+}
+fn members_agree(a: i64, b: i64) -> bool {
+    // Also when a has no members: {} and 1 cannot be compared.
+    if !is_few(b) && !is_listed_set(b) { return false; }
+    let mut i: i64 = 0;
+    while i < c_of(a) {
+        let mut j: i64 = 0;
+        if is_few(b) { while j < c_of(b) { if !agree(member_at(a, i), member_at(b, j)) { return false; } j = j + 1; } }
+        else {
+            let l: i64 = choices_of(b);
+            while j < size(l) { if !agree(member_at(a, i), known(elem(l, j))) { return false; } j = j + 1; }
+        }
+        i = i + 1;
+    }
+    true
+}
+// Returns the set when all its members can be compared, which TLC does when it makes one. Otherwise it asks.
+fn checked(d: i64) -> i64 {
+    let mut i: i64 = 1;
+    while i < c_of(d) {
+        let mut j: i64 = 0;
+        while j < i { if run_of(d, i) != run_of(d, j) && !agree(member_at(d, j), member_at(d, i)) { return ask(code.Q_KINDS); } j = j + 1; }
+        i = i + 1;
+    }
+    d
+}
+
+// ---------- comparing members ----------
+
+// Whether two values are equal, as a condition without a branch, or 0 after an ask
+fn same(x: i64, y: i64) -> i64 {
+    let a: i64 = opened(x);
+    let b: i64 = opened(y);
+    if a == 0 || b == 0 { return 0; }
+    if ld(a) != FCN || ld(b) != FCN { return if ld(a) == FCN || ld(b) == FCN { ask(code.Q_KINDS) } else { code.equal_leaves(a, b) }; }
+    if b_of(a) != b_of(b) { return if mates(b_of(a), b_of(b)) { truth(false) } else { ask(code.Q_KINDS) }; }
+    let mut r: i64 = truth(true);
+    let mut i: i64 = 0;
+    while i < c_of(a) {
+        let d: i64 = same(part(a, i), part(b, i));
+        if d == 0 { return 0; }
+        r = code.both(r, d, true);
+        if r == 0 { return ask(code.Q_BOOLEAN); }
+        i = i + 1;
+    }
+    r
+}
+
+// 1 when x comes before y in TLC's order, which value.compare defines, else 0. Returns 0 after an ask.
+fn before(x: i64, y: i64) -> i64 {
+    let a: i64 = opened(x);
+    let b: i64 = opened(y);
+    if a == 0 || b == 0 { return 0; }
+    if code.numbers_only(a) && code.numbers_only(b) {
+        let p: i64 = code.numeric(a);
+        let q: i64 = code.numeric(b);
+        return if p == 0 || q == 0 { 0 } else { tape.test(tape.LT, a_of(p), a_of(q)) };
+    }
+    if ld(a) == FCN && ld(b) == FCN {
+        // Both have one shape, so they have the same arguments.
+        if b_of(a) != b_of(b) { code.lost(); return 0; }
+        // The first argument with different values decides.
+        let mut r: i64 = int(0);
+        let mut i: i64 = c_of(a) - 1;
+        while i >= 0 {
+            let l: i64 = before(part(a, i), part(b, i));
+            let e: i64 = if l == 0 { 0 } else { same(part(a, i), part(b, i)) };
+            if e == 0 { return 0; }
+            r = or(l, two(tape.AND, strict(e), r));
+            i = i - 1;
+        }
+        return r;
+    }
+    if is_listed_set(a) && is_listed_set(b) { return fewer_or_lower(a, b); }
+    if (is_few(a) || is_listed_set(a)) && (is_few(b) || is_listed_set(b)) {
+        let t: i64 = shape_for(a, b);
+        if t == 0 { return ask(code.Q_ROW); }
+        let p: i64 = row_in(a, t);
+        let q: i64 = if p == 0 { 0 } else { row_in(b, t) };
+        return if q == 0 { 0 } else { row_before(open_row(p), open_row(q)) };
+    }
+    if ld(a) == RAW || ld(b) == RAW { return ask(code.Q_ROW); }
+    let l: i64 = list_of(a);
+    let m: i64 = list_of(b);
+    if l == 0 || m == 0 || !mates(l, m) { return ask(code.Q_KINDS); }
+    let all: i64 = code.joined(l, m);
+    if all == 0 { return ask(code.Q_LARGE); }
+    let p: i64 = place_in(a, all);
+    let q: i64 = if p == 0 { 0 } else { place_in(b, all) };
+    if q == 0 { 0 } else { tape.test(tape.LT, p, q) }
+}
+// Of two sets the one with fewer members comes first. Of two with as many, it is the one that has the lowest member that
+// only one of them has: that stands where the other set has a higher one.
+fn fewer_or_lower(a: i64, b: i64) -> i64 {
+    if !mates(choices_of(a), choices_of(b)) { return ask(code.Q_KINDS); }
+    let list: i64 = code.joined(choices_of(a), choices_of(b));
+    if list == 0 || size(list) > 64 { return ask(code.Q_LARGE); }
+    lower_bits(ld(code.bits_for(a, list)), ld(code.bits_for(b, list)))
+}
+fn lower_bits(u: i64, v: i64) -> i64 {
+    if u == v { return int(0); }
+    let p: i64 = tape.one(tape.COUNT, u);
+    let q: i64 = tape.one(tape.COUNT, v);
+    let d: i64 = two(tape.XOR, u, v);
+    let first: i64 = two(tape.ANDN, d, tape.one(tape.REST, d));
+    // p < q, or p = q and u has it
+    tape.test(tape.LT, p, two(tape.ADD, q, tape.test(tape.NE, two(tape.AND, u, first), int(0))))
+}
+// The same for two rows of one shape: by the number of members, and then by the first that differ. Unused elements are equal.
+fn row_before(a: i64, b: i64) -> i64 {
+    let p: i64 = how_many(a);
+    let q: i64 = how_many(b);
+    let mut r: i64 = int(0);
+    let mut i: i64 = c_of(a) - 1;
+    while i >= 0 {
+        let l: i64 = before(member_at(a, i), member_at(b, i));
+        let e: i64 = if l == 0 { 0 } else { same(member_at(a, i), member_at(b, i)) };
+        if e == 0 { return 0; }
+        r = or(l, two(tape.AND, strict(e), r));
+        i = i - 1;
+    }
+    or(tape.test(tape.LT, p, q), two(tape.AND, tape.test(tape.EQ, p, q), r))
+}
+
+// Goes to a label unless x comes before y. Two rows differ early, so they are compared up to there.
+fn unless_before(x: i64, y: i64, no: i64) {
+    let a: i64 = opened(x);
+    let b: i64 = opened(y);
+    if a != 0 && b != 0 && is_few(a) && is_few(b) && a_of(a) != 0 && a_of(b) != 0 && code.same_layout(b_of(a_of(a)), b_of(a_of(b))) && shape.leaves(b_of(a_of(a))) > 1 {
+        let t: i64 = shape.b(b_of(a_of(a)));
+        let yes: i64 = tape.label();
+        go_if(tape.LTU, part(a_of(a), 0), part(a_of(b), 0), yes);
+        go_if(tape.NE, part(a_of(a), 0), part(a_of(b), 0), no);
+        let mut i: i64 = 1;
+        while i < c_of(a_of(a)) && live() {
+            let next: i64 = tape.label();
+            let u: i64 = part(a_of(a), i);
+            let v: i64 = part(a_of(b), i);
+            go_if(tape.EQ, u, v, next);
+            let l: i64 = code_before(t, u, v);
+            // Also after an ask the labels have to be placed.
+            if l == 0 { code.lost(); } else { go_if(tape.EQ, l, int(0), no); }
+            go(yes);
+            put(next);
+            i = i + 1;
+        }
+        go(no);
+        put(yes);
+        return;
+    }
+    let l: i64 = before(a, b);
+    if l == 0 { code.lost(); return; }
+    go_if(tape.EQ, l, int(0), no);
+}
+// The same for two values of form t stored in memory at addr_a and addr_b, loading elements on demand.
+fn unless_before_at(t: i64, total: i64, addr_a: i64, addr_b: i64, no: i64) {
+    if ld(t) == RAW && shape.kind(b_of(t)) == shape.SMALL && shape.leaves(b_of(t)) > 1 {
+        let elem_t: i64 = shape.b(b_of(t));
+        let yes: i64 = tape.label();
+        let a0: i64 = tape.emit(tape.AT, addr_a, 0, 0);
+        let b0: i64 = tape.emit(tape.AT, addr_b, 0, 0);
+        go_if(tape.LTU, a0, b0, yes);
+        go_if(tape.NE, a0, b0, no);
+        let mut i: i64 = 1;
+        while i < total && live() {
+            let next: i64 = tape.label();
+            let u: i64 = tape.emit(tape.AT, addr_a, 0, i * 8);
+            let v: i64 = tape.emit(tape.AT, addr_b, 0, i * 8);
+            go_if(tape.EQ, u, v, next);
+            let l: i64 = code_before(elem_t, u, v);
+            if l == 0 { code.lost(); }
+            else {
+                go_if(tape.EQ, l, int(0), no);
+                go(yes);
+            }
+            put(next);
+            i = i + 1;
+        }
+        go(no);
+        put(yes);
+        return;
+    }
+    unless_before(row_at(t, total, addr_a), row_at(t, total, addr_b), no);
+}
+
+// ---------- a row in one form ----------
+
+// For each slot an operation that is 1 when its member is there and no slot before it has the same one. 0 after an ask.
+fn distinct(d: i64) -> i64 {
+    let n: i64 = c_of(d);
+    let r: i64 = words(n + 1);
+    let mut i: i64 = 0;
+    while i < n {
+        let mut o: i64 = is_there(d, i);
+        let mut j: i64 = 0;
+        while j < i {
+            if run_of(d, i) != run_of(d, j) && !absent(d, j) && !absent(d, i) {
+                let e: i64 = same(member_at(d, j), member_at(d, i));
+                if e == 0 { return 0; }
+                o = two(tape.ANDN, o, two(tape.AND, is_there(d, j), strict(e)));
+            }
+            j = j + 1;
+        }
+        st(r + i * 8, o);
+        i = i + 1;
+    }
+    r
+}
+// The number of members, or 0 after an ask
+fn how_many(d: i64) -> i64 {
+    if a_of(d) != 0 {
+        let r: i64 = a_of(d);
+        let s: i64 = b_of(r);
+        return if shape.leaves(s) == 1 { tape.field(part(r, 0), 0, shape.length_bits(s)) } else { part(r, 0) };
+    }
+    let u: i64 = distinct(d);
+    if u == 0 { return 0; }
+    let mut o: i64 = int(0);
+    let mut i: i64 = 0;
+    while i < c_of(d) { o = two(tape.ADD, o, ld(u + i * 8)); i = i + 1; }
+    o
+}
+
+// The bits of member i of d in the shape t of a member. Where that can ask, it stands behind a test that the member is there.
+fn code_of(d: i64, i: i64, t: i64) -> i64 {
+    let m: i64 = mark();
+    let q: i64 = @unsafe { code.QUESTIONS };
+    let o: i64 = code_alone(member_at(d, i), t);
+    if o != 0 && unchanged_since(m) && @unsafe { code.QUESTIONS } == q { return o; }
+    undo(m);
+    let cell: i64 = new_cell();
+    let no: i64 = tape.label();
+    go_if(tape.EQ, is_there(d, i), int(0), no);
+    let x: i64 = if live() { code_alone(member_at(d, i), t) } else { 0 };
+    flush();
+    if live() { if x == 0 { code.lost(); } else { tape.emit(tape.SET, cell, x, 0); } }
+    put(no);
+    if live() { read(cell) } else { 0 }
+}
+fn code_alone(x: i64, t: i64) -> i64 {
+    if shape.bits(t) == 0 { return if code.leaves_of(x, code.form_of(t)) == 0 { 0 } else { int(0) }; }
+    let l: i64 = code.leaves_of(x, code.form_of(t));
+    if l == 0 { return 0; }
+    if shape.kind(t) == shape.NUM { plus(ld(l), 0 - shape.a(t)) } else { ld(l) }
+}
+// Whether one member comes before another, by their bits in the shape t. 0 after an ask.
+fn code_before(t: i64, a: i64, b: i64) -> i64 {
+    let k: i64 = shape.kind(t);
+    // A list stands in TLC's order.
+    if k == shape.NUM || k == shape.ONE { return tape.test(tape.LTU, a, b); }
+    if k == shape.BITS { return lower_bits(a, b); }
+    before(described(t, a), described(t, b))
+}
+
+// A set as the bits of a SMALL shape: its size, then its members in TLC's order without repeats, then zeros. It asks
+// when there are too many members or one does not fit. Returns a RAW value, or 0 after an ask.
+fn row_in(x: i64, s: i64) -> i64 {
+    let d: i64 = few_of(x);
+    if d == 0 { return 0; }
+    if a_of(d) != 0 && code.same_layout(b_of(a_of(d)), s) { return a_of(d); }
+    let n: i64 = c_of(d);
+    let most: i64 = shape.a(s);
+    let t: i64 = shape.b(s);
+    let codes: i64 = words(n + 1);
+    let mut i: i64 = 0;
+    while i < n {
+        st(codes + i * 8, if absent(d, i) { int(0) } else { code_of(d, i, t) });
+        if ld(codes + i * 8) == 0 { return 0; }
+        i = i + 1;
+    }
+    let out: i64 = words(most + 1);
+    let mut count: i64 = 0;
+    if a_of(d) != 0 || n <= 1 {
+        // Every slot is in its place already.
+        count = how_many(d);
+        i = 0;
+        while i < most { st(out + i * 8, if i < n { tape.pick(is_there(d, i), ld(codes + i * 8), int(0)) } else { int(0) }); i = i + 1; }
+    } else if @unsafe { BRANCHING } && single_slot(d) >= 0 {
+        count = insert_one(d, single_slot(d), codes, t, most, out);
+        if count == 0 { return 0; }
+    } else {
+        // Which slots count, and how many of those come before each one
+        let there: i64 = words(n);
+        let places: i64 = words(n);
+        i = 0;
+        while i < n { st(there + i * 8, is_there(d, i)); st(places + i * 8, int(0)); i = i + 1; }
+        i = 1;
+        while i < n {
+            let mut j: i64 = 0;
+            while j < i {
+                if run_of(d, i) != run_of(d, j) && !absent(d, i) && !absent(d, j) {
+                    let e: i64 = tape.test(tape.EQ, ld(codes + j * 8), ld(codes + i * 8));
+                    st(there + i * 8, two(tape.ANDN, ld(there + i * 8), two(tape.AND, is_there(d, j), e)));
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        // In one run each has those before it.
+        let mut run: i64 = 0;
+        while run < runs(d) {
+            let mut before_it: i64 = int(0);
+            i = 0;
+            while i < n { if run_of(d, i) == run { st(places + i * 8, before_it); before_it = two(tape.ADD, before_it, ld(there + i * 8)); } i = i + 1; }
+            run = run + 1;
+        }
+        i = 1;
+        while i < n {
+            let mut j: i64 = 0;
+            while j < i {
+                if run_of(d, i) != run_of(d, j) && !nothing_in(ld(there + i * 8)) && !nothing_in(ld(there + j * 8)) {
+                    // Two that both count differ, so one of them comes first.
+                    let first: i64 = code_before(t, ld(codes + j * 8), ld(codes + i * 8));
+                    if first == 0 { return 0; }
+                    st(places + i * 8, two(tape.ADD, ld(places + i * 8), two(tape.AND, ld(there + j * 8), first)));
+                    st(places + j * 8, two(tape.ADD, ld(places + j * 8), two(tape.AND, ld(there + i * 8), two(tape.XOR, first, int(1)))));
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        count = int(0);
+        i = 0;
+        while i < n { count = two(tape.ADD, count, ld(there + i * 8)); i = i + 1; }
+        if n > most { ask_if(tape.GT, count, int(most), code.Q_FIT); }
+        if !live() { return 0; }
+        // They go through memory, because their places are only known when the code runs. The last word takes those
+        // that are not there.
+        let room: i64 = (if n > most { n } else { most }) + 1;
+        let b: i64 = mem.grab(room);
+        i = 0;
+        while i < most { tape.emit(tape.PUT, int(b), int(0), i * 8); i = i + 1; }
+        i = 0;
+        while i < n {
+            if !nothing_in(ld(there + i * 8)) {
+                let at: i64 = tape.pick(ld(there + i * 8), ld(places + i * 8), int(room - 1));
+                tape.emit(tape.PUT, two(tape.ADD, int(b), two(tape.SHL, at, int(3))), ld(codes + i * 8), 0);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < most { st(out + i * 8, if i < n { tape.emit(tape.AT, int(b), 0, i * 8) } else { int(0) }); i = i + 1; }
+    }
+    if n > most && (a_of(d) != 0 || n <= 1) { ask_if(tape.GT, count, int(most), code.Q_FIT); }
+    if !live() || count == 0 { return 0; }
+    row_from(s, count, out)
+}
+// Whether the place that is written stands behind a branch already, so that one more is no loss
+static mut BRANCHING: bool = false;
+// The slot of a member that is always there and has a run of its own, when all others are in one run. -1 when there is none.
+fn single_slot(d: i64) -> i64 {
+    let n: i64 = c_of(d);
+    if n < 5 { return -1; }
+    let i: i64 = if run_of(d, 0) != run_of(d, 1) { 0 } else { n - 1 };
+    if !tape.known(is_there(d, i)) || absent(d, i) { return -1; }
+    let mut j: i64 = 0;
+    while j < n { if j != i && run_of(d, j) != run_of(d, if i == 0 { 1 } else { 0 }) || j != i && run_of(d, j) == run_of(d, i) { return -1; } j = j + 1; }
+    i
+}
+// Puts that member among the others, which stand in order. Up to its place they are compared with it, and after that only
+// copied. Fills out with the operations of the row and returns how many members there are, or 0 after an ask.
+fn insert_one(d: i64, at: i64, codes: i64, t: i64, most: i64, out: i64) -> i64 {
+    let n: i64 = c_of(d);
+    let x: i64 = ld(codes + at * 8);
+    let b: i64 = mem.grab((if n > most { n } else { most }) + 1);
+    let mut i: i64 = 0;
+    if shape.kind(t) == shape.BITS { tape.one(tape.COUNT, x); }
+    flush();
+    @unsafe { code.EFFECTS = code.EFFECTS + 1; }
+    let to: i64 = tape.emit(tape.CELL, int(b), 0, 0);
+    let copying: i64 = words(n + 1);
+    let end: i64 = tape.label();
+    i = 0;
+    while i <= n { st(copying + i * 8, tape.label()); i = i + 1; }
+    i = 0;
+    while i < n && live() {
+        if i != at && !absent(d, i) {
+            let next: i64 = tape.label();
+            let later: i64 = tape.label();
+            go_if(tape.EQ, is_there(d, i), int(0), next);
+            // The same member again: it is copied with the rest.
+            go_if(tape.EQ, ld(codes + i * 8), x, ld(copying + i * 8));
+            let l: i64 = code_before(t, x, ld(codes + i * 8));
+            // Also after an ask the labels have to be placed.
+            if l == 0 { code.lost(); } else { go_if(tape.EQ, l, int(0), later); }
+            put_next(to, x);
+            go(ld(copying + i * 8));
+            put(later);
+            put_next(to, ld(codes + i * 8));
+            put(next);
+        }
+        i = i + 1;
+    }
+    put_next(to, x);
+    go(end);
+    i = 0;
+    while i < n {
+        put(ld(copying + i * 8));
+        if i != at && !absent(d, i) && live() {
+            let next: i64 = tape.label();
+            go_if(tape.EQ, is_there(d, i), int(0), next);
+            put_next(to, ld(codes + i * 8));
+            put(next);
+        }
+        i = i + 1;
+    }
+    put(end);
+    if !live() { return 0; }
+    let count: i64 = two(tape.SHR, two(tape.SUB, to, int(b)), int(3));
+    if n > most { ask_if(tape.GT, count, int(most), code.Q_FIT); }
+    if !live() { return 0; }
+    let limit: i64 = if n < most { n } else { most };
+    let zend: i64 = tape.label();
+    let zloop: i64 = tape.label();
+    go_if(tape.GEU, to, int(b + limit * 8), zend);
+    tape.inner_loop_here(zloop);
+    put_next(to, int(0));
+    tape.branch(tape.LTU, to, int(b + limit * 8), zloop);
+    put(zend);
+    i = 0;
+    while i < most { st(out + i * 8, if i < n { tape.emit(tape.AT, int(b), 0, i * 8) } else { int(0) }); i = i + 1; }
+    count
+}
+fn put_next(to: i64, x: i64) {
+    if !live() { return; }
+    flush();
+    tape.emit(tape.PUT, to, x, 0);
+    tape.emit(tape.SET, to, two(tape.ADD, to, int(8)), 0);
+}
+fn row_from(s: i64, count: i64, out: i64) -> i64 {
+    let most: i64 = shape.a(s);
+    let n: i64 = shape.leaves(s);
+    let r: i64 = code.new(RAW, 0, s, n, n);
+    code.set_part(r, 0, count);
+    let mut i: i64 = 0;
+    while i < most {
+        let o: i64 = ld(out + i * 8);
+        if n == 1 { code.set_part(r, 0, or(part(r, 0), two(tape.SHL, o, int(shape.length_bits(s) + i * shape.bits(shape.b(s)))))); }
+        else { code.set_part(r, i + 1, o); }
+        i = i + 1;
+    }
+    r
+}
+
+// A SMALL shape with room for every member of either of two sets, or 0 when there is none. It asks nothing.
+fn shape_for(x: i64, y: i64) -> i64 {
+    let a: i64 = if is_few(x) || is_listed_set(x) { few_slots(x, true) } else { 0 };
+    let b: i64 = if a != 0 && (is_few(y) || is_listed_set(y)) { few_slots(y, true) } else { 0 };
+    if a == 0 || b == 0 { return 0; }
+    if a_of(a) != 0 && a_of(b) != 0 && code.same_layout(b_of(a_of(a)), b_of(a_of(b))) { return b_of(a_of(a)); }
+    let most: i64 = if c_of(a) > c_of(b) { c_of(a) } else { c_of(b) };
+    if most == 0 { return 0; }
+    let mut numbers: bool = true; let mut sets: bool = true;
+    let mut low: i64 = 2147483647; let mut high: i64 = 0 - 2147483648;
+    let mut list: i64 = EMPTY_SET;
+    let mut i: i64 = 0;
+    while i < c_of(a) + c_of(b) {
+        let d: i64 = opened(if i < c_of(a) { member_at(a, i) } else { member_at(b, i - c_of(a)) });
+        if d == 0 { return 0; }
+        if code.numbers_only(d) { if code.lowest(d) < low { low = code.lowest(d); } if code.highest(d) > high { high = code.highest(d); } } else { numbers = false; }
+        if !is_listed_set(d) { sets = false; }
+        i = i + 1;
+    }
+    if numbers { return shape.small(most, shape.number(low, high)); }
+    i = 0;
+    while i < c_of(a) + c_of(b) {
+        let d: i64 = opened(if i < c_of(a) { member_at(a, i) } else { member_at(b, i - c_of(a)) });
+        let l: i64 = if sets { choices_of(d) } else { list_of(d) };
+        if l == 0 || !mates(list, l) { return 0; }
+        list = code.joined(list, l);
+        if list == 0 || sets && size(list) > 64 { return 0; }
+        i = i + 1;
+    }
+    shape.small(most, if sets { shape.subset(list) } else { shape.one(list) })
+}
+// A form for either of two sets, for code.either. 0 when there is none
+fn row_form(x: i64, y: i64) -> i64 {
+    let s: i64 = shape_for(x, y);
+    if s == 0 { return 0; }
+    let n: i64 = shape.leaves(s);
+    code.new(RAW, 0, s, n, n)
+}
+
+// ---------- what is asked of such a set ----------
+
+// Whether x is a member, as a condition, or 0 after an ask
+fn in_few(x: i64, s: i64) -> i64 {
+    let mut r: i64 = truth(false);
+    // An unused element has the value of bits that are all 0. When x is another one, no element has to be tested for that.
+    let never_blank: bool = a_of(s) != 0 && is_known(x) && !lazy(a_of(x)) && a_of(x) != shape.blank(shape.b(b_of(a_of(s))));
+    let mut i: i64 = 0;
+    while i < c_of(s) {
+        if !absent(s, i) {
+            if !agree(x, member_at(s, i)) { return ask(code.Q_KINDS); }
+            let e: i64 = same(member_at(s, i), x);
+            if e == 0 { return 0; }
+            r = code.both(r, if never_blank { e } else { code.both(boolean(is_there(s, i), 1, 1), e, true) }, false);
+            if r == 0 { return ask(code.Q_BOOLEAN); }
+        }
+        i = i + 1;
+    }
+    r
+}
+// Whether two sets are equal, as a condition, or 0 after an ask
+fn equal_sets(x: i64, y: i64) -> i64 {
+    let a: i64 = few_of(x);
+    let b: i64 = if a == 0 { 0 } else { few_of(y) };
+    if b == 0 { return 0; }
+    if !members_agree(a, b) { return ask(code.Q_KINDS); }
+    if c_of(a) * c_of(b) > 16 {
+        let s: i64 = shape_for(a, b);
+        if s != 0 {
+            let p: i64 = row_in(a, s);
+            let q: i64 = if p == 0 { 0 } else { row_in(b, s) };
+            return if q == 0 { 0 } else { boolean(code.differences(p, q), 0, 0) };
+        }
+    }
+    let r: i64 = all_in(a, b);
+    let t: i64 = if r == 0 { 0 } else { all_in(b, a) };
+    if t == 0 { 0 } else { code.both(r, t, true) }
+}
+fn all_in(a: i64, b: i64) -> i64 {
+    let mut r: i64 = truth(true);
+    let mut i: i64 = 0;
+    while i < c_of(a) {
+        let e: i64 = in_few(member_at(a, i), b);
+        if e == 0 { return 0; }
+        r = code.both(r, code.both(boolean(is_there(a, i), 0, 0), e, false), true);
+        i = i + 1;
+    }
+    r
+}
+
+fn combined(p: i64, x: i64, y: i64) -> i64 {
+    let a: i64 = few_of(x);
+    if a == 0 { return 0; }
+    if p == resolve.P_CUP {
+        let b: i64 = few_of(y);
+        if b == 0 { return 0; }
+        if c_of(a) + c_of(b) > MOST_SLOTS { return ask(code.Q_LARGE); }
+        let r: i64 = new_few(c_of(a) + c_of(b));
+        let mut i: i64 = 0;
+        while i < c_of(a) { set_slot(r, i, is_there(a, i), member_at(a, i), run_of(a, i)); i = i + 1; }
+        i = 0;
+        while i < c_of(b) { set_slot(r, c_of(a) + i, is_there(b, i), member_at(b, i), runs(a) + run_of(b, i)); i = i + 1; }
+        return checked(r);
+    }
+    let r: i64 = new_few(c_of(a));
+    let mut i: i64 = 0;
+    while i < c_of(a) {
+        let m: i64 = member_at(a, i);
+        let e: i64 = if absent(a, i) { truth(false) } else if is_few(y) { in_few(m, y) } else { in_listed(m, y) };
+        if e == 0 { return 0; }
+        let o: i64 = strict(e);
+        set_slot(r, i, if p == resolve.P_CAP { two(tape.AND, is_there(a, i), o) } else { two(tape.ANDN, is_there(a, i), o) }, m, run_of(a, i));
+        // Without the test whether the element is used, only the difference is left, which is not 0 for another member.
+        if p == resolve.P_DIFF && loosely_there(a, i) != 0 && tape.known(loosely_there(a, i)) && ld(e) == BOOL && b_of(e) == 0 { code.set_part(r, i * SLOT + 3, a_of(e)); }
+        i = i + 1;
+    }
+    r
+}
+fn in_listed(x: i64, y: i64) -> i64 {
+    let b: i64 = few_of(y);
+    if b == 0 { 0 } else { in_few(x, b) }
+}
+
+// {a, b, ...} from descriptions
+fn literal_few(each: i64, n: i64) -> i64 {
+    if n > MOST_SLOTS { return ask(code.Q_LARGE); }
+    let r: i64 = new_few(n);
+    let mut i: i64 = 0;
+    while i < n {
+        if is_known(ld(each + i * 8)) && lazy(a_of(ld(each + i * 8))) { return ask(code.Q_SET); }
+        set_slot(r, i, int(1), ld(each + i * 8), i);
+        i = i + 1;
+    }
+    checked(r)
+}
+
+fn bind_slot(b: i64, d: i64, i: i64, e: i64) -> i64 { bind_bound(b, member_at(d, i), e) }
+
+// {x \in S : p}
+fn filter_few(body: i64, b: i64, d: i64, e: i64) -> i64 {
+    let n: i64 = c_of(d);
+    let r: i64 = new_few(n);
+    let mut branch: bool = false;       // the member before needed one, so nothing else is tried for this one
+    let mut i: i64 = 0;
+    while i < n && live() {
+        let mut o: i64 = is_there(d, i);
+        if !absent(d, i) {
+            let m: i64 = mark();
+            let from: i64 = @unsafe { tape.N };
+            let env: i64 = if branch { 0 } else { bind_slot(b, d, i, e) };
+            let c: i64 = if !branch && live() { opened(code.eval_straight(body, env)) } else { 0 };
+            if c != 0 && unchanged_since(m) && code.is_boolean(c) && (tape.known(o) || @unsafe { tape.N } - from <= MOST_FOR_ABSENT) { o = two(tape.AND, o, strict(c)); }
+            else {
+                undo(m);
+                branch = !tape.known(o);
+                let cell: i64 = new_cell();
+                let no: i64 = tape.label();
+                go_if(tape.EQ, o, int(0), no);
+                let env2: i64 = if live() { bind_slot(b, d, i, e) } else { 0 };
+                if live() { go_true(body, env2, false, no); }
+                flush();
+                if live() { tape.emit(tape.SET, cell, int(1), 0); }
+                put(no);
+                o = read(cell);
+            }
+        }
+        set_slot(r, i, o, member_at(d, i), run_of(d, i));
+        i = i + 1;
+    }
+    if live() { r } else { 0 }
+}
+
+// {f(x) : x \in S} for any one set, or where the results have too many values for a bit each
+fn map_few(n: i64, d: i64, e: i64, wanted: i64) -> i64 {
+    let c: i64 = c_of(d);
+    if c > MOST_SLOTS { return ask(code.Q_LARGE); }
+    let r: i64 = new_few(c);
+    let b: i64 = item(nb(n), 0);
+    let guarded: bool = @unsafe { GUARDED };
+    @unsafe { GUARDED = false; }
+    let mut i: i64 = 0;
+    while i < c && live() {
+        if absent(d, i) { set_slot(r, i, int(0), member_at(d, i), i); }
+        else {
+            let before_it: bool = @unsafe { GUARDED };
+            let x: i64 = value_if_there(n, b, d, i, e, wanted);
+            // A map inside this one has set it for itself.
+            if before_it { @unsafe { GUARDED = true; } }
+            if x == 0 { return 0; }
+            if is_known(x) && lazy(a_of(x)) { return ask(code.Q_SET); }
+            set_slot(r, i, is_there(d, i), x, i);
+        }
+        i = i + 1;
+    }
+    if !live() { return 0; }
+    @unsafe { GUARDED = guarded; }
+    // What is never there says nothing about the kinds.
+    let mut kept: i64 = 0;
+    i = 0;
+    while i < c { if !absent(r, i) { kept = kept + 1; } i = i + 1; }
+    let t: i64 = new_few(kept);
+    kept = 0;
+    i = 0;
+    while i < c { if !absent(r, i) { set_slot(t, kept, is_there(r, i), member_at(r, i), i); kept = kept + 1; } i = i + 1; }
+    checked(t)
+}
+// The value of the body of a map for member i. When it can ask or takes long, it is worked out only where the member is
+// there. GUARDED tells whether that was so for the member before, and then nothing else is tried first.
+static mut GUARDED: bool = false;
+const MOST_CELLS: i64 = 24;
+fn value_if_there(n: i64, b: i64, d: i64, i: i64, e: i64, wanted: i64) -> i64 {
+    let there: bool = tape.known(is_there(d, i));
+    if !@unsafe { GUARDED } || there {
+        let m: i64 = mark();
+        let from: i64 = @unsafe { tape.N };
+        let x: i64 = value_as_it_is(n, b, d, i, e);
+        if x != 0 && unchanged_since(m) && (there || @unsafe { tape.N } - from <= MOST_FOR_ABSENT) { return x; }
+        undo(m);
+    }
+    @unsafe { GUARDED = true; }
+    // The cells that are not used take no place in the code.
+    let m: i64 = mark();
+    let cells: i64 = words(MOST_CELLS);
+    let mut j: i64 = 0;
+    while j < MOST_CELLS { st(cells + j * 8, new_cell()); j = j + 1; }
+    let no: i64 = tape.label();
+    let was: bool = @unsafe { BRANCHING };
+    @unsafe { BRANCHING = true; }
+    go_if(tape.EQ, is_there(d, i), int(0), no);
+    let y: i64 = if live() { value_as_it_is(n, b, d, i, e) } else { 0 };
+    let mut t: i64 = 0;
+    if live() {
+        if y == 0 { code.lost(); }
+        else {
+            // In the form that is wanted, when that is a form for it at all
+            let mut y_set: i64 = y;
+            if is_few(y) && wanted != 0 && shape.leaves(wanted) <= MOST_CELLS {
+                let k: i64 = mark();
+                let r: i64 = row_in(y, wanted);
+                if r != 0 && live() { t = code.form_of(wanted); y_set = r; }
+                else { undo(k); }
+            }
+            if t == 0 { t = code.either(y, y); }
+            if t != 0 && code.leaf_total(t) <= MOST_CELLS && live() { code.set_cells(cells, y_set, t, code.leaf_total(t)); }
+            else {
+                // It has no form of its own, so it is worked out without looking whether it is there.
+                @unsafe { BRANCHING = was; }
+                undo(m);
+                return value_as_it_is(n, b, d, i, e);
+            }
+        }
+    }
+    put(no);
+    @unsafe { BRANCHING = was; }
+    if !live() { return 0; }
+    // The member is never there without an ask before it.
+    if t == 0 { return known(value.int(0)); }
+    settled_cells(cells, t, code.leaf_total(t))
+}
+fn value_as_it_is(n: i64, b: i64, d: i64, i: i64, e: i64) -> i64 {
+    let env: i64 = bind_slot(b, d, i, e);
+    if live() { opened(eval_at(na(n), env)) } else { 0 }
+}
+// What cells hold after their last change
+fn settled_cells(cells: i64, t: i64, total: i64) -> i64 {
+    let r: i64 = words(total + 1);
+    let mut j: i64 = 0;
+    while j < total { st(r + j * 8, read(ld(cells + j * 8))); j = j + 1; }
+    code.built_from(t, r)
+}
+
+// UNION of a set of sets
+fn union_few(d: i64) -> i64 {
+    let mut list: i64 = EMPTY_SET;
+    let mut few: bool = false;
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    while i < c_of(d) {
+        let x: i64 = if absent(d, i) { known(EMPTY_SET) } else { any_set(member_at(d, i)) };
+        if x == 0 { return 0; }
+        if is_few(x) { few = true; total = total + c_of(x); }
+        else {
+            if !is_listed_set(x) { return ask(code.Q_SET); }
+            if !mates(list, choices_of(x)) { return ask(code.Q_KINDS); }
+            list = code.joined(list, choices_of(x));
+            if list == 0 { return ask(code.Q_LARGE); }
+        }
+        i = i + 1;
+    }
+    if few {
+        if size(list) > 0 || total > MOST_SLOTS { return ask(code.Q_LARGE); }
+        let r: i64 = new_few(total);
+        let mut k: i64 = 0;
+        let mut from: i64 = 0;
+        i = 0;
+        while i < c_of(d) {
+            let x: i64 = if absent(d, i) { 0 } else { any_set(member_at(d, i)) };
+            let mut j: i64 = 0;
+            while x != 0 && j < c_of(x) { set_slot(r, k, two(tape.AND, is_there(d, i), is_there(x, j)), member_at(x, j), from + run_of(x, j)); k = k + 1; j = j + 1; }
+            if x != 0 { from = from + runs(x); }
+            i = i + 1;
+        }
+        // Slots that were counted for sets that are never there stay empty.
+        while k < total { set_slot(r, k, int(0), known(EMPTY_SET), from); k = k + 1; }
+        return checked(r);
+    }
+    if size(list) == 0 { return known(EMPTY_SET); }
+    let k: i64 = leaf_count(list);
+    let r: i64 = no_bits(k);
+    i = 0;
+    while i < c_of(d) {
+        if !absent(d, i) {
+            let blank: bool = loosely_there(d, i) != 0 && ld(opened(member_at(d, i))) == BITS;
+            let there: i64 = if blank { loosely_there(d, i) } else { is_there(d, i) };
+            let w: i64 = code.bits_for(any_set(member_at(d, i)), list);
+            let mut j: i64 = 0;
+            while j < k { st(r + j * 8, or(ld(r + j * 8), tape.pick(there, ld(w + j * 8), int(0)))); j = j + 1; }
+        }
+        i = i + 1;
+    }
+    some_of(r, list)
+}
+
+// CHOOSE x \in S : P(x) /\ \A y \in S : P(y) => y = x (or y # x => ~P(y), or ~P(y) \/ y = x).
+// When S has no duplicate slots, all its members can be compared, P never asks, and neither S nor P(y) refers to x,
+// evaluating P once per member and checking that exactly one passes gives the same result as the O(n^2) loop.
+fn same_pair(u: i64, v: i64, x: i64, y: i64) -> bool {
+    kind(u) == R_LOCAL && kind(v) == R_LOCAL && (na(u) == x && na(v) == y || na(u) == y && na(v) == x)
+}
+fn unique_predicate(body: i64, x: i64, y: i64) -> i64 {
+    let k: i64 = kind(body);
+    if k == R_PRIM && na(body) == resolve.P_IMPLIES {
+        let p: i64 = item(nb(body), 0);
+        let q: i64 = item(nb(body), 1);
+        if kind(q) == R_PRIM && na(q) == resolve.P_EQ && same_pair(item(nb(q), 0), item(nb(q), 1), x, y) { return p; }
+        if kind(p) == R_PRIM && na(p) == resolve.P_NE && same_pair(item(nb(p), 0), item(nb(p), 1), x, y) && kind(q) == R_PRIM && na(q) == resolve.P_NOT { return item(nb(q), 0); }
+    }
+    if k == N_DISJ && nn(body) == 2 {
+        let a: i64 = item(nb(body), 0);
+        let b: i64 = item(nb(body), 1);
+        if kind(a) == R_PRIM && na(a) == resolve.P_NOT && kind(b) == R_PRIM && na(b) == resolve.P_EQ && same_pair(item(nb(b), 0), item(nb(b), 1), x, y) { return item(nb(a), 0); }
+        if kind(b) == R_PRIM && na(b) == resolve.P_NOT && kind(a) == R_PRIM && na(a) == resolve.P_EQ && same_pair(item(nb(a), 0), item(nb(a), 1), x, y) { return item(nb(b), 0); }
+    }
+    0
+}
+// [lhs, bound y, rhs] when n has that unique-witness form, else 0.
+fn unique_parts(n: i64, b: i64) -> i64 {
+    if ld(b) != 0 { return 0; }
+    let x_sym: i64 = ld(b + 24);
+    let body: i64 = na(n);
+    if kind(body) != N_CONJ || nn(body) != 2 { return 0; }
+    let mut side: i64 = 1;
+    while side >= 0 {
+        let q: i64 = item(nb(body), side);
+        if kind(q) == N_ALL && nn(q) == 1 {
+            let by: i64 = item(nb(q), 0);
+            if ld(by) == 0 && ld(by + 8) != 0 && ld(by + 24) != x_sym {
+                let rhs: i64 = unique_predicate(na(q), x_sym, ld(by + 24));
+                if rhs != 0 {
+                    let r: i64 = words(3);
+                    st(r, item(nb(body), 1 - side)); st(r + 8, by); st(r + 16, rhs);
+                    return r;
+                }
+            }
+        }
+        side = side - 1;
+    }
+    0
+}
+fn same_bool(a: i64, b: i64) -> bool {
+    if is_known(a) && is_known(b) { return a_of(a) == a_of(b); }
+    if ld(a) == BOOL && ld(b) == BOOL && a_of(a) == a_of(b) && b_of(a) == b_of(b) { return true; }
+    strict(a) == strict(b)
+}
+fn same_desc(a: i64, b: i64) -> bool {
+    if a == b { return true; }
+    if a == 0 || b == 0 || ld(a) != ld(b) { return false; }
+    let k: i64 = ld(a);
+    if k == code.KNOWN { return a_of(a) == a_of(b); }
+    if k == code.NUM { return a_of(a) == a_of(b) && b_of(a) == b_of(b) && c_of(a) == c_of(b); }
+    if k == BOOL { return a_of(a) == a_of(b) && b_of(a) == b_of(b); }
+    if k == code.ONE { return a_of(a) == a_of(b) && b_of(a) == b_of(b); }
+    if k == BITS || k == RAW {
+        if b_of(a) != b_of(b) || c_of(a) != c_of(b) { return false; }
+        let mut i: i64 = 0;
+        while i < c_of(a) { if part(a, i) != part(b, i) { return false; } i = i + 1; }
+        return true;
+    }
+    if k == FCN {
+        if b_of(a) != b_of(b) || c_of(a) != c_of(b) { return false; }
+        let mut i: i64 = 0;
+        while i < c_of(a) { if !same_desc(part(a, i), part(b, i)) { return false; } i = i + 1; }
+        return true;
+    }
+    false
+}
+fn same_few(a: i64, b: i64) -> bool {
+    if a == b { return true; }
+    if a == 0 || b == 0 || !is_few(a) || !is_few(b) { return false; }
+    if a_of(a) != 0 && a_of(b) != 0 && same_desc(a_of(a), a_of(b)) { return true; }
+    if c_of(a) != c_of(b) { return false; }
+    let mut i: i64 = 0;
+    while i < c_of(a) {
+        if is_there(a, i) != is_there(b, i) || !same_desc(member_at(a, i), member_at(b, i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+fn choose_unique_bits(n: i64, b: i64, s: i64, e: i64) -> i64 {
+    let u: i64 = unique_parts(n, b);
+    if u == 0 { return 0; }
+    let lhs: i64 = ld(u); let by: i64 = ld(u + 8); let rhs: i64 = ld(u + 16);
+    let list: i64 = choices_of(s);
+    let k: i64 = leaf_count(list);
+    let m: i64 = mark();
+    let q: i64 = @unsafe { code.QUESTIONS };
+    let no_x: i64 = code.hide_name(ld(b + 24), e);
+    let d2: i64 = any_set(eval_at(ld(by + 8), no_x));
+    let s2: i64 = if d2 != 0 && unchanged_since(m) && !is_few(d2) { listed(d2) } else { 0 };
+    if s2 == 0 || !unchanged_since(m) || @unsafe { code.QUESTIONS } != q || choices_of(s2) != list { undo(m); return 0; }
+    let mut j: i64 = 0;
+    while j < k { if word_of(s2, j) != word_of(s, j) { undo(m); return 0; } j = j + 1; }
+    let mut i: i64 = 0;
+    while i < size(list) {
+        if (possible(word_of(s, i / 64), 8) & (1 << (i % 64))) != 0 {
+            let v: i64 = known(elem(list, i));
+            let a: i64 = opened(eval_at(lhs, bind_bound(b, v, e)));
+            let c: i64 = if a != 0 && unchanged_since(m) { opened(eval_at(rhs, bind_bound(by, v, no_x))) } else { 0 };
+            if a == 0 || c == 0 || !unchanged_since(m) || @unsafe { code.QUESTIONS } != q || !code.is_boolean(a) || !code.is_boolean(c) || !same_bool(a, c) { undo(m); return 0; }
+        }
+        i = i + 1;
+    }
+    undo(m);
+    let m2: i64 = mark();
+    let q2: i64 = @unsafe { code.QUESTIONS };
+    let w: i64 = passing(lhs, b, s, e, true, false, 4 * size(list) + 16);
+    if w == 0 || !unchanged_since(m2) || @unsafe { code.QUESTIONS } != q2 { undo(m2); return 0; }
+    let mut count: i64 = int(0);
+    let mut at: i64 = 0;
+    j = k - 1;
+    while j >= 0 {
+        let o: i64 = ld(w + j * 8);
+        if !nothing_in(o) {
+            let low_at: i64 = plus(tape.one(tape.LOW, o), j * 64);
+            at = if at == 0 { low_at } else { tape.pick(o, low_at, at) };
+            count = two(tape.ADD, count, tape.one(tape.COUNT, o));
+        }
+        j = j - 1;
+    }
+    if at == 0 { return ask(code.Q_NONE); }
+    ask_if(tape.NE, count, int(1), code.Q_NONE);
+    if !live() { return 0; }
+    one_among(at, list, those_in(list, w))
+}
+fn choose_unique_few(n: i64, d: i64, given: i64, e: i64, t: i64) -> i64 {
+    let b: i64 = item(nb(n), 0);
+    let u: i64 = unique_parts(n, b);
+    if u == 0 { return 0; }
+    let lhs: i64 = ld(u); let by: i64 = ld(u + 8); let rhs: i64 = ld(u + 16);
+    let nslots: i64 = c_of(d);
+    if a_of(d) == 0 {
+        let mut i: i64 = 1;
+        while i < nslots {
+            let mut j: i64 = 0;
+            while j < i { if !absent(d, i) && !absent(d, j) && !agree(member_at(d, j), member_at(d, i)) { return 0; } j = j + 1; }
+            i = i + 1;
+        }
+    }
+    let blank: i64 = code.of_blank(lhs, b, d, e);
+    let blank_false: bool = blank != 0 && a_of(blank) == FALSE;
+    let m: i64 = mark();
+    let q: i64 = @unsafe { code.QUESTIONS };
+    let no_x: i64 = code.hide_name(ld(b + 24), e);
+    let s2: i64 = any_set(eval_at(ld(by + 8), no_x));
+    if s2 == 0 || !unchanged_since(m) || @unsafe { code.QUESTIONS } != q || !(same_few(d, s2) || same_few(given, s2)) { undo(m); return 0; }
+    let conds: i64 = words(nslots + 1);
+    let bits: i64 = words(nslots + 1);
+    let rows: i64 = words(nslots + 1);
+    let mut k: i64 = 0;
+    while k < nslots {
+        if absent(d, k) { st(conds + k * 8, int(0)); st(bits + k * 8, int(0)); st(rows + k * 8, 0); }
+        else {
+            let a: i64 = opened(eval_at(lhs, bind_slot(b, d, k, e)));
+            let c: i64 = if a != 0 && unchanged_since(m) { opened(eval_at(rhs, bind_slot(by, d, k, no_x))) } else { 0 };
+            if a == 0 || c == 0 || !unchanged_since(m) || @unsafe { code.QUESTIONS } != q || !code.is_boolean(a) || !code.is_boolean(c) || !same_bool(a, c) { undo(m); return 0; }
+            let pass: i64 = if blank_false { a } else { code.both(boolean(is_there(d, k), 1, 1), a, true) };
+            if pass == 0 || !unchanged_since(m) || @unsafe { code.QUESTIONS } != q { undo(m); return 0; }
+            let cond: i64 = if is_known(pass) { int(if a_of(pass) == TRUE { 1 } else { 0 }) } else if b_of(pass) == 1 { a_of(pass) } else { strict(pass) };
+            let bit: i64 = strict(pass);
+            st(conds + k * 8, cond); st(bits + k * 8, bit);
+            if !nothing_in(bit) {
+                let l: i64 = code.leaves_of(member_at(d, k), t);
+                if l == 0 || !unchanged_since(m) || @unsafe { code.QUESTIONS } != q { undo(m); return 0; }
+                st(rows + k * 8, l);
+            } else { st(rows + k * 8, 0); }
+        }
+        k = k + 1;
+    }
+    let mut count: i64 = int(0);
+    let mut first: i64 = -1;
+    k = 0;
+    while k < nslots {
+        if !nothing_in(ld(bits + k * 8)) {
+            count = two(tape.ADD, count, ld(bits + k * 8));
+            if first < 0 { first = k; }
+        }
+        k = k + 1;
+    }
+    if first < 0 { return ask(code.Q_NONE); }
+    ask_if(tape.NE, count, int(1), code.Q_NONE);
+    if !live() { return 0; }
+    let total: i64 = code.leaf_total(t);
+    let ops: i64 = words(total + 1);
+    let mut j: i64 = 0;
+    while j < total {
+        let mut r: i64 = ld(ld(rows + first * 8) + j * 8);
+        k = first + 1;
+        while k < nslots {
+            if !nothing_in(ld(bits + k * 8)) { r = tape.pick(ld(conds + k * 8), ld(ld(rows + k * 8) + j * 8), r); }
+            k = k + 1;
+        }
+        st(ops + j * 8, r);
+        j = j + 1;
+    }
+    code.built_from(t, ops)
+}
+
+// CHOOSE x \in S : p. In one run the first member that passes is the lowest. Otherwise the set is put in order first.
+fn choose_few(n: i64, given: i64, e: i64) -> i64 {
+    let b: i64 = item(nb(n), 0);
+    let mut d: i64 = given;
+    if !one_run(d) {
+        let s: i64 = shape_for(d, d);
+        if s == 0 { return ask(code.Q_ROW); }
+        let r: i64 = row_in(d, s);
+        if r == 0 { return 0; }
+        d = open_row(r);
+    }
+    let mut t: i64 = 0;
+    let mut i: i64 = 0;
+    while i < c_of(d) {
+        if !absent(d, i) { t = if t == 0 { code.either(member_at(d, i), member_at(d, i)) } else { code.either(t, member_at(d, i)) }; if t == 0 { return ask(code.Q_TWO); } }
+        i = i + 1;
+    }
+    if t == 0 { return ask(code.Q_NONE); }
+    let u: i64 = choose_unique_few(n, d, given, e, t);
+    if u != 0 || !live() { return u; }
+    let total: i64 = code.leaf_total(t);
+    let cells: i64 = words(total + 1);
+    i = 0;
+    while i < total { st(cells + i * 8, new_cell()); i = i + 1; }
+    let end: i64 = tape.label();
+    let blank: i64 = code.of_blank(na(n), b, d, e);
+    let useless: bool = blank != 0 && a_of(blank) == FALSE;
+    i = 0;
+    while i < c_of(d) && live() {
+        if !absent(d, i) {
+            let no: i64 = tape.label();
+            if !useless { go_if(tape.EQ, is_there(d, i), int(0), no); }
+            let env: i64 = if live() { bind_slot(b, d, i, e) } else { 0 };
+            if live() { go_true(na(n), env, false, no); }
+            if live() { code.set_cells(cells, member_at(d, i), t, total); go(end); }
+            put(no);
+        }
+        i = i + 1;
+    }
+    ask(code.Q_NONE);
+    put(end);
+    if !live() { return 0; }
+    settled_cells(cells, t, total)
+}
+
+// Whether some member passes, or none fails, without a branch. 0 when that needs one or takes too much.
+fn quantified_few(n: i64, b: i64, d: i64, e: i64, some: bool) -> i64 {
+    let failed: i64 = code.remembered(n, 1);
+    if ld(failed + 16) == 1 { return 0; }
+    st(failed + 16, 1);
+    let from: i64 = @unsafe { tape.N };
+    let mut r: i64 = truth(!some);
+    let mut i: i64 = 0;
+    while i < c_of(d) {
+        if !absent(d, i) {
+            let m: i64 = mark();
+            let env: i64 = bind_slot(b, d, i, e);
+            let c: i64 = if live() { opened(eval_at(na(n), env)) } else { 0 };
+            if c == 0 || !unchanged_since(m) || !code.is_boolean(c) { return 0; }
+            r = code.both(r, code.both(boolean(is_there(d, i), if some { 1 } else { 0 }, 0), c, some), !some);
+            if r == 0 || @unsafe { tape.N } - from > MOST_FOR_ALL { return 0; }
+        }
+        i = i + 1;
+    }
+    st(code.remembered(n, 1) + 16, 0);
+    r
+}
+
+// The same set with a bit for each member of a list. It asks when it has another member.
+fn bits_from(d: i64, list: i64) -> i64 {
+    let k: i64 = leaf_count(list);
+    let r: i64 = no_bits(k);
+    let mut i: i64 = 0;
+    while i < c_of(d) {
+        if !absent(d, i) {
+            if !agree(member_at(d, i), known(if size(list) > 0 { elem(list, 0) } else { value.int(0) })) && size(list) > 0 { return ask(code.Q_KINDS); }
+            let at: i64 = place_in(opened(member_at(d, i)), list);
+            if at == 0 { return 0; }
+            if @unsafe { code.MAY_MISS } { ask_if(tape.NE, two(tape.AND, is_there(d, i), tape.test(tape.GEU, at, int(size(list)))), int(0), code.Q_FIT); }
+            if !live() { return 0; }
+            let mut j: i64 = 0;
+            while j < k {
+                let x: i64 = if tape.known(at) && tape.oc(at) < 0 { int(0) } else if tape.known(at) { bit_at(at, j, k) } else if k == 1 { two(tape.SHL, int(1), two(tape.AND, at, int(63))) } else { bit_at(at, j, k) };
+                st(r + j * 8, or(ld(r + j * 8), tape.pick(is_there(d, i), x, int(0))));
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    some_of(r, list)
+}
+
+// ---------- going through such a set in an action ----------
+
+// TLC makes the successors in its order of the members, each once. So the members go to memory as they are there, and
+// then a loop takes the lowest one that is higher than the last. The body is written once.
+// [the member, label again, label end, cell last, cell best, cell past, how it goes: 0 one slot, 1 in order, 2 to be put in order, times before]
+const R_AGAIN: i64 = 8; const R_END: i64 = 16; const R_LAST: i64 = 24; const R_BEST: i64 = 32; const R_PAST: i64 = 40; const R_HOW: i64 = 48; const R_TIMES: i64 = 56; const R_BYTES: i64 = 64; const R_START: i64 = 72;
+fn rows_begin(d: i64, form: i64) -> i64 {
+    @unsafe {
+        let r: i64 = zeros(10);
+        st(r + R_TIMES, code.TIMES);
+        st(r + R_END, tape.label());
+        let mut t: i64 = form;
+        let mut n: i64 = 0;
+        let mut only: i64 = 0;
+        let mut i: i64 = 0;
+        while i < c_of(d) {
+            if !absent(d, i) {
+                if form == 0 { t = if t == 0 { code.either(member_at(d, i), member_at(d, i)) } else { code.either(t, member_at(d, i)) }; }
+                if t == 0 { return ask(code.Q_TWO); }
+                n = n + 1; only = i;
+            }
+            i = i + 1;
+        }
+        if n == 0 { go(ld(r + R_END)); return r; }
+        if n == 1 { go_if(tape.EQ, is_there(d, only), int(0), ld(r + R_END)); st(r, member_at(d, only)); return r; }
+        let total: i64 = code.leaf_total(t);
+        let bytes: i64 = (if total == 0 { 1 } else { total }) * 8;
+        let start: i64 = mem.grab(n * bytes / 8 + 1);
+        st(r + R_BYTES, bytes); st(r + R_START, start);
+        flush();
+        code.EFFECTS = code.EFFECTS + 1;
+        let past: i64 = tape.emit(tape.CELL, int(start), 0, 0);
+        i = 0;
+        while i < c_of(d) && live() {
+            if !absent(d, i) {
+                let no: i64 = tape.label();
+                go_if(tape.EQ, is_there(d, i), int(0), no);
+                BRANCHING = true;
+                let l: i64 = if live() { code.leaves_of(member_at(d, i), t) } else { 0 };
+                BRANCHING = false;
+                flush();
+                if live() {
+                    if l == 0 { code.lost(); }
+                    else {
+                        let mut j: i64 = 0;
+                        while j < total { tape.emit(tape.PUT, past, ld(l + j * 8), j * 8); j = j + 1; }
+                        tape.emit(tape.SET, past, two(tape.ADD, past, int(bytes)), 0);
+                    }
+                }
+                put(no);
+            }
+            i = i + 1;
+        }
+        if !live() { return 0; }
+        let end: i64 = read(past);
+        go_if(tape.EQ, end, int(start), ld(r + R_END));
+        st(r + R_PAST, end);
+        st(r + R_HOW, if one_run(d) { 1 } else { 2 });
+        let again: i64 = tape.label();
+        st(r + R_AGAIN, again);
+        flush();
+        let last: i64 = tape.emit(tape.CELL, int(if one_run(d) { start } else { 0 }), 0, 0);
+        st(r + R_LAST, last);
+        let mut at: i64 = 0;
+        if one_run(d) {
+            tape.inner_loop_here(again);
+            at = read(last);
+        } else {
+            let best: i64 = tape.emit(tape.CELL, int(start), 0, 0);
+            let done_scan: i64 = tape.label();
+            go_if(tape.EQ, end, int(start + bytes), done_scan);
+            tape.inner_loop_here(again);
+            // The lowest member that is higher than the last one
+            flush();
+            tape.emit(tape.SET, best, int(0), 0);
+            let here: i64 = tape.emit(tape.CELL, int(start), 0, 0);
+            let scan: i64 = tape.label(); let next: i64 = tape.label(); let take: i64 = tape.label();
+            tape.here(scan);
+            let q: i64 = read(here);
+            go_if(tape.EQ, last, int(0), take);
+            go_if(tape.EQ, last, q, next);
+            unless_before_at(t, total, read(last), q, next);
+            put(take);
+            let good: i64 = tape.label();
+            go_if(tape.EQ, best, int(0), good);
+            unless_before_at(t, total, q, read(best), next);
+            put(good);
+            flush();
+            tape.emit(tape.SET, best, q, 0);
+            put(next);
+            tape.emit(tape.SET, here, two(tape.ADD, here, int(bytes)), 0);
+            tape.branch(tape.NE, here, end, scan);
+            go_if(tape.EQ, best, int(0), ld(r + R_END));
+            put(done_scan);
+            st(r + R_BEST, best);
+            at = read(best);
+        }
+        st(r, row_at(t, total, at));
+        code.TIMES = code.TIMES * n;
+        r
+    }
+}
+// The member whose operations stand in memory from an address on
+fn row_at(t: i64, total: i64, at: i64) -> i64 {
+    let ops: i64 = words(total + 1);
+    let mut j: i64 = 0;
+    while j < total { st(ops + j * 8, tape.emit(tape.AT, at, 0, j * 8)); j = j + 1; }
+    code.built_from(t, ops)
+}
+fn rows_end(r: i64) {
+    @unsafe {
+        code.TIMES = ld(r + R_TIMES);
+        flush();
+        if live() && ld(r + R_HOW) == 1 {
+            let last: i64 = ld(r + R_LAST);
+            tape.emit(tape.SET, last, two(tape.ADD, last, int(ld(r + R_BYTES))), 0);
+            tape.branch(tape.NE, last, ld(r + R_PAST), ld(r + R_AGAIN));
+        }
+        if live() && ld(r + R_HOW) == 2 {
+            tape.emit(tape.SET, ld(r + R_LAST), ld(r + R_BEST), 0);
+            // With one member there is nothing more to look for.
+            tape.branch(tape.NE, ld(r + R_PAST), int(ld(r + R_START) + ld(r + R_BYTES)), ld(r + R_AGAIN));
+        }
+        put(ld(r + R_END));
+    }
+}
+
+// ---------- the hooks ----------
+
+fn made() -> i64 {
+    let p: i64 = @unsafe { code.P }; let n: i64 = @unsafe { code.N }; let e: i64 = @unsafe { code.E }; let x: i64 = @unsafe { code.X };
+    if p == 0 && n != 0 {
+        if kind(n) == N_FILTER { return filter(n, e); }
+        if kind(n) == N_MAP { return map(n, e); }
+        @unsafe { code.WANTED = 0; }
+        if kind(n) == N_CHOOSE { return choose(n, e); }
+        return code.refuse();
+    }
+    if n == 0 {
+        let y: i64 = @unsafe { code.Y };
+        if p == resolve.P_SUBSET { return subsets(x); }
+        if p == code.P_OPEN { return open_row(x); }
+        if p == code.P_ROW { return row_in(x, y); }
+        if p == code.P_FORM { return row_form(x, y); }
+        if p == code.P_LITERAL { return literal_few(x, y); }
+        if p == code.P_BITS { return bits_from(x, y); }
+        if p == code.P_ROWS { return rows_begin(x, y); }
+        if p == code.P_ROWS_END { rows_end(x); return 0; }
+        if p == resolve.P_EQ { return equal_sets(x, y); }
+        if p == resolve.P_IN { let d: i64 = few_of(y); return if d == 0 { 0 } else { in_few(x, d) }; }
+        if p == resolve.P_CUP || p == resolve.P_CAP || p == resolve.P_DIFF { return combined(p, x, y); }
+        if p == resolve.P_CARD { let o: i64 = how_many(x); return if o == 0 { 0 } else { code.number(o, 0, c_of(x)) }; }
+        return code.refuse();
+    }
+    if n != 0 { @unsafe { code.WANTED = 0; } }
+    if p == resolve.P_UNION && n != 0 { let d: i64 = opened(eval_at(item(n, 0), e)); return if d == 0 { 0 } else { union_all(d) }; }
+    if p == resolve.P_SUBSET {
+        let d: i64 = eval_at(item(n, 0), e);
+        return if d == 0 { 0 } else if is_known(d) { known(make1(value.POWER, a_of(d))) } else { code.new(POWERS, d, 0, 0, 0) };
+    }
+    code.refuse()
+}
+
+pub fn choose_hooks() { @unsafe { code.SETS = made; code.QUANTIFIED = quantified; } }

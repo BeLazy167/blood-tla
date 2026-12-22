@@ -1,0 +1,3 @@
+---- MODULE B ----
+Good == FALSE
+====

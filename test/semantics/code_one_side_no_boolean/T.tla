@@ -1,0 +1,7 @@
+---- MODULE T ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x \in 0..1 /\ y \in 0..1
+Next == \/ x' = 1 - x /\ y' = y
+        \/ x = 1 /\ ((/\ x) = 1) /\ x' = x /\ y' = 1 - y
+====

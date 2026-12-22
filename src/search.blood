@@ -1,0 +1,1513 @@
+// Breadth-first search over all states, and everything TLC prints about it.
+
+mod mem;
+mod lex;
+mod parse;
+mod config;
+mod resolve;
+mod value;
+mod eval;
+mod show_shapes;
+mod live;
+mod sym;
+mod names;
+use mem.{ld, st, grab, arr, cnt, cut, at, put, add, room, say, num, ch, quit};
+use lex.say_name;
+use parse.{kind, na, nb, nc, nn, item};
+use value.{NONE, TRUE, FALSE, plain, show};
+
+pub static mut VARS: i64 = 0;       // number of variables
+pub static mut STATES: i64 = 0;     // VARS words for each state
+static mut KEYS: i64 = 0;       // by state: the value that stands for it in the table, when that is not the state itself
+pub static mut PARENT: i64 = 0;     // the state each one was first reached from, or -1
+pub static mut COUNT: i64 = 0;
+static mut TAB: i64 = 0;        // hash table of state numbers plus one
+static mut MASK: i64 = 0;
+pub static mut GENERATED: i64 = 0;
+pub static mut HEAD: i64 = 0;       // the state being expanded
+pub static mut TAKEN: i64 = 0;      // states taken from the queue
+static mut KEPT_BACK: i64 = 0;  // 1 when the newest state never entered the queue
+pub static mut LEVEL: i64 = 0;      // level of the state being expanded, 0 for the initial states
+pub static mut DEPTH: i64 = 0;      // level of the newest state
+static mut FOLLOWERS: i64 = 0;  // successors of the state being expanded
+pub static mut FRESH: i64 = 0;      // those of them that were new
+pub static mut DEGREES: i64 = 0;    // how many states had each number of new successors
+
+pub static mut ROW: i64 = 0;        // the state being expanded
+pub static mut NEXT: i64 = 0;       // its successor being made, as the action wrote it
+pub static mut PLAIN: i64 = 0;      // the same in plain values
+pub static mut SHAPED: i64 = 0;     // the same, but with empty functions told apart from <<>>, for the evaluator
+pub static mut SHAPES: i64 = 0;     // by state: its shaped row where that is not the plain one, or 0
+pub static mut UNSET: i64 = 0;
+static mut GOAL: i64 = 0;       // the state a trace step looks for
+
+pub static mut INITS: i64 = 0;      // expressions that make the initial predicate
+pub static mut ACTION: i64 = 0;
+pub static mut INVARIANTS: i64 = 0; // [name, expression]
+pub static mut CONSTRAINTS: i64 = 0;
+pub static mut ACTION_CONSTRAINTS: i64 = 0;
+pub static mut VIEW: i64 = 0;
+pub static mut KEYED: bool = false;     // two states are the same when their keys are: with a VIEW or SYMMETRY
+static mut ALIAS: i64 = 0;
+static mut NOT_ALIAS: i64 = 0;  // why it is none, as resolve.not_an_alias says
+static mut SHOWING: i64 = 0;    // the state the ALIAS is worked out for
+
+// What is being worked out, which decides the text and the exit status of an error.
+const W_SETUP: i64 = 0;
+const W_ASSUME: i64 = 1;
+pub const W_STATE: i64 = 2;     // an initial state or a successor
+const W_CHECK: i64 = 3;     // a constraint of a finished state
+const W_INVARIANT: i64 = 4;
+const W_TRACE: i64 = 5;     // a trace is being printed
+pub const W_VIEW: i64 = 6;      // the view of a finished state
+const W_ALIAS: i64 = 8;     // the config's ALIAS for a state of a trace
+const W_ARRIVE: i64 = 9;    // the values of a finished state are listed
+const W_RECOUNT: i64 = 10;  // the initial states are gone through again, only to count them
+pub const W_STEP: i64 = 11;     // a property of the step
+pub const W_LIVE: i64 = 12;     // a part of a property of whole behaviours
+const W_SECOND: i64 = 13;   // the same after another error in the same state
+const W_SHOWN: i64 = 14;    // whether the last state of a trace has a key
+const W_CONSTANT: i64 = 7;  // a definition, to see whether it has a value without any state
+pub static mut WORK: i64 = 0;
+static mut WHICH: i64 = 0;  // the assumption or the name of the invariant
+
+fn config_error(a: &str, s: i64, b: &str) {
+    say("Error: "); say(a); if s != 0 { say_name(s); } say(b); ch(10);
+    quit(151);
+}
+
+fn named(s: i64, what: &str) -> i64 {
+    let d: i64 = resolve.named(s);
+    if d == 0 {
+        say("Error: The "); say(what); ch(32); say_name(s);
+        say(" specified in the configuration file\nis not defined in the specification.\n");
+        quit(151);
+    }
+    d
+}
+
+fn is_constant(d: i64) -> bool { ld(d + resolve.F_CACHED) == 1 }
+
+// Something that has to depend on the state.
+fn varying(s: i64, what: &str) -> i64 {
+    let d: i64 = named(s, what);
+    if is_constant(d) { say("Error: The "); say(what); ch(32); say_name(s); say(" cannot be a constant.\n"); quit(151); }
+    resolve.use_of(d)
+}
+
+// Adds the conditions the config lists. A constant one must be TRUE, and is then left out.
+fn conditions(names: i64, what: &str, list: i64, named_too: bool) {
+    let mut i: i64 = 0;
+    while i < cnt(names) {
+        let s: i64 = at(names, i);
+        let d: i64 = named(s, what);
+        if is_constant(d) {
+            if ld(d + resolve.F_VALUE) != TRUE {
+                say("Error: The "); say(what); say(" of "); say_name(s); say(" is equal to "); show(ld(d + resolve.F_VALUE)); ch(10);
+                quit(151);
+            }
+        } else {
+            if named_too { add(list, s); }
+            add(list, resolve.use_of(d));
+        }
+        i = i + 1;
+    }
+}
+
+fn refuse(what: &str, s: i64) {
+    say("Error: unsupported: "); say(what); if s != 0 { ch(32); say_name(s); } ch(10);
+    quit(75);
+}
+
+// Whether the subscript v of [Next]_v names a variable, by itself or in a tuple.
+fn in_subscript(n: i64, v: i64) -> bool {
+    let k: i64 = kind(n);
+    if k == parse.R_VAR { return na(n) == v; }
+    if k == parse.N_LET { return in_subscript(na(n), v); }
+    let call: bool = k == parse.R_CALL || k == parse.R_LETREF;
+    if call && ld(na(n) + resolve.F_BODY) != 0 && in_subscript(ld(na(n) + resolve.F_BODY), v) { return true; }
+    // An argument counts too: it is only a warning, so it is not followed to its place in the body.
+    if call || k == parse.N_TUP {
+        let mut i: i64 = 0;
+        while i < nn(n) { if in_subscript(item(nb(n), i), v) { return true; } i = i + 1; }
+    }
+    false
+}
+
+fn check_subscript(n: i64) {
+    @unsafe {
+        let mut v: i64 = 0;
+        while v < VARS {
+            if !in_subscript(n, v) {
+                say("Warning: The subscript of the next-state relation specified by the specification\ndoes not seem to contain the state variable ");
+                say_name(at(resolve.VARS, v)); ch(10);
+            }
+            v = v + 1;
+        }
+    }
+}
+
+// Splits Init /\ [][Next]_vars /\ other temporal formulas. Those say nothing about which states can be
+// reached, and matter only to a temporal property.
+fn split(given_part: i64) {
+    @unsafe {
+        let mut n: i64 = given_part;
+        let o: i64 = if live.PUT_IN { 0 } else { live.meant(n) };
+        if o != 0 { n = o; }
+        let k: i64 = kind(n);
+        if k == parse.N_LET {
+            add(live.LETS, n);
+            split(na(n));
+            cut(live.LETS, cnt(live.LETS) - 1);
+            return;
+        }
+        let given: i64 = live.passed(n);
+        if given != 0 { let names: i64 = live.step_out(); split(given); live.step_in(names); return; }
+        if k == parse.N_CONJ {
+            let mut i: i64 = 0;
+            while i < nn(n) { split(item(nb(n), i)); i = i + 1; }
+            return;
+        }
+        if (k == parse.R_CALL || k == parse.R_LETREF) && nn(n) == 0 {
+            let d: i64 = na(n);
+            if live.has_value(d) {
+                if ld(d + resolve.F_VALUE) == TRUE { return; }
+                config_error("The spec is trivially false because ", ld(d + resolve.F_NAME), " is false.");
+            }
+            if resolve.bound(n) == 1 { add(INITS, live.with_lets(n)); return; }
+            let old: bool = live.enter_body(d);
+            split(ld(d + resolve.F_BODY));
+            live.PUT_IN = old;
+            return;
+        }
+        if k == parse.R_PRIM && na(n) == resolve.P_TRUE { return; }
+        if k == parse.R_PRIM && na(n) == resolve.P_FALSE { config_error("The spec is trivially false because FALSE is false.", 0, ""); }
+        if k == parse.N_TEMPORAL {
+            say("Error: TLC does not support temporal existential, nor universal, quantification over state variables.\n");
+            quit(255);
+        }
+        if k == parse.N_BOX {
+            let a: i64 = na(n);
+            if kind(a) == parse.N_SQUARE {
+                if ACTION != 0 { config_error("The specification contains more than one conjunct of the form [][Next]_v.", 0, ""); }
+                ACTION = live.with_lets(na(a));
+                check_subscript(nb(a));
+            } else if kind(a) != parse.N_LET && resolve.level(a) <= 1 {
+                say("Error: TLC cannot handle the temporal formula "); resolve.say_place(a); ch(10);
+                quit(255);
+            } else { live.assumed(n); }
+            return;
+        }
+        let l: i64 = resolve.bound(n);
+        if (l > 1 || live.hides(n)) && (k == parse.R_CALL || k == parse.R_LETREF) && nn(n) > 0 && ld(na(n) + resolve.F_BODY) != 0 && ld(na(n) + resolve.F_RECURSIVE) == 0 && !live.stays_whole(n) {
+            add(live.LETS, n);
+            let old: bool = live.enter_body(na(n));
+            split(ld(na(n) + resolve.F_BODY));
+            live.PUT_IN = old;
+            cut(live.LETS, cnt(live.LETS) - 1);
+            return;
+        }
+        if l <= 1 { add(INITS, live.with_lets(n)); return; }
+        if l == 2 { say("Error: TLC cannot handle this conjunct of the spec:\n"); resolve.say_place(n); ch(10); quit(151); }
+        live.assumed(n);
+    }
+}
+
+fn read_config() {
+    @unsafe {
+        INITS = arr(0); INVARIANTS = arr(0); CONSTRAINTS = arr(0); ACTION_CONSTRAINTS = arr(0);
+        if config.POST != 0 { refuse("POSTCONDITION", config.POST); }
+        conditions(config.INVARIANTS, "invariant", INVARIANTS, true);
+        let mut i: i64 = 1;
+        while i < cnt(INVARIANTS) {
+            if resolve.level(at(INVARIANTS, i)) > 1 {
+                say("Error: The invariant "); say_name(at(INVARIANTS, i - 1)); say(" is not a state predicate (one with no primes or temporal operators).\n");
+                quit(76);
+            }
+            i = i + 2;
+        }
+        if config.SPEC != 0 {
+            if config.INIT != 0 || config.NEXT != 0 { config_error("The configuration file has both SPECIFICATION and INIT or NEXT.", 0, ""); }
+            let spec: i64 = named(config.SPEC, "name");
+            live.begin(spec, INVARIANTS, UNSET);
+            split(resolve.use_of(spec));
+        } else {
+            live.begin(0, INVARIANTS, UNSET);
+            if config.INIT != 0 { add(INITS, varying(config.INIT, "initial predicate")); }
+            if config.NEXT != 0 { ACTION = varying(config.NEXT, "next state action"); }
+        }
+        i = 0;
+        while i < cnt(config.PROPERTIES) {
+            let s: i64 = at(config.PROPERTIES, i);
+            let d: i64 = named(s, "property");
+            if resolve.level(resolve.use_of(d)) == 1 {
+                say("Warning: The formula "); say_name(s); say(" is a state-level formula, but it was used as a PROPERTY. It is only checked in the initial states. Use INVARIANT ");
+                say_name(s); say(" to check it in all states.\n");
+            }
+            if !is_constant(d) { live.property(s, d); }
+            else if ld(d + resolve.F_VALUE) != TRUE { say("Error: The property of "); say_name(s); say(" is equal to "); show(ld(d + resolve.F_VALUE)); ch(10); quit(151); }
+            i = i + 1;
+        }
+        if live.ON && config.SYMMETRY != 0 {
+            say("Warning: Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.\n");
+        }
+        if cnt(resolve.VARS) == 0 && cnt(INITS) == 0 && ACTION == 0 { return; }
+        if cnt(INITS) == 0 { config_error("The configuration file did not specify the initial state predicate.", 0, ""); }
+        if ACTION == 0 && (cnt(INVARIANTS) > 0 || live.ON || live.many(live.STEPS) > 0) { config_error("The configuration file did not specify the next state predicate.", 0, ""); }
+        conditions(config.CONSTRAINTS, "constraint", CONSTRAINTS, false);
+        conditions(config.ACTION_CONSTRAINTS, "action constraint", ACTION_CONSTRAINTS, false);
+        if config.VIEW != 0 { VIEW = varying(config.VIEW, "view function"); }
+        if config.ALIAS != 0 {
+            NOT_ALIAS = resolve.not_an_alias(config.ALIAS);
+            ALIAS = if NOT_ALIAS == 0 { resolve.use_of(resolve.named(config.ALIAS)) } else { -1 };
+        }
+        if config.SYMMETRY != 0 { read_symmetry(config.SYMMETRY); }
+        KEYED = VIEW != 0 || sym.ON;
+        // TLC takes the formulas apart when the config is known to be good.
+        live.finish(ACTION);
+    }
+}
+
+// ---------- symmetry ----------
+
+fn no_symmetry(text: &str) { say("Error: "); say(text); ch(10); quit(255); }
+
+// How many arguments TLC sees at the top of a definition.
+fn arguments_of(n: i64) -> i64 {
+    let k: i64 = kind(n);
+    if k == parse.N_MAP || k == parse.N_FILTER || k == parse.N_CHOOSE { return 1; }
+    let mut i: i64 = 0;
+    while resolve.part(n, i) != -1 { i = i + 1; }
+    i
+}
+fn say_argument(n: i64) {
+    if kind(n) == parse.R_PRIM && na(n) == resolve.P_PERMS { say_argument(item(nb(n), 0)); return; }
+    if (kind(n) == parse.R_CALL || kind(n) == parse.R_LETREF) && nn(n) == 0 { say_name(ld(na(n) + resolve.F_NAME)); } else { say("at "); resolve.say_place(n); }
+}
+// TLC warns about these arguments of a definition: all, or each Permutations(S) for a constant S of which nothing is moved.
+fn warn_about(body: i64, all: bool) {
+    let mut many: i64 = 0;
+    let mut round: i64 = 0;
+    while round < 2 {
+        if round == 1 { if many == 0 { return; } say(if many > 1 { "Warning: The sets " } else { "Warning: The set " }); many = 0; }
+        let mut i: i64 = 0;
+        while i < arguments_of(body) {
+            let x: i64 = resolve.part(body, i);
+            if all || moves_nothing(x) {
+                if round == 1 { if many > 0 { say(", and "); } say_argument(x); }
+                many = many + 1;
+            }
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    say(if many > 1 { " have" } else { " has" }); say(" been defined to be a symmetry set but contain"); say(if many > 1 { "" } else { "s" }); say(" less than two elements.\n");
+}
+fn moves_nothing(x: i64) -> bool {
+    if x == 0 || kind(x) != parse.R_PRIM || na(x) != resolve.P_PERMS { return false; }
+    let s: i64 = item(nb(x), 0);
+    if kind(s) != parse.R_CALL || nn(s) != 0 || !is_constant(na(s)) { return false; }
+    let v: i64 = ld(na(s) + resolve.F_VALUE);
+    if value.kind_of(v) != value.SET { return false; }
+    let mut i: i64 = 0;
+    while i < value.size(v) { if sym.is_reached(value.elem(v, i)) { return false; } i = i + 1; }
+    true
+}
+
+// The set of permutations that the config names. TLC works it out before the assumptions.
+fn read_symmetry(s: i64) {
+    let d: i64 = named(s, "symmetry function");
+    let body: i64 = ld(d + resolve.F_BODY);
+    if body == 0 || resolve.level(body) > 0 {
+        say("Error: In evaluation, an identifier is either undefined or not an operator.\n"); say_name(s); ch(10);
+        quit(151);
+    }
+    @unsafe { live.EARLY = true; }
+    // TLC has worked it out with the other constants, and does so again.
+    let mut v: i64 = eval.eval(body, 0);
+    // TLC joins listed sets at once. Every other rule for a set is refused.
+    if value.kind_of(v) == value.UNIONS || value.kind_of(v) == value.SET { v = plain(v); }
+    if value.kind_of(v) != value.SET || value.lazy(v) { no_symmetry("The symmetry operator must specify a set of functions."); }
+    let mut i: i64 = 0;
+    while i < value.size(v) {
+        let f: i64 = value.elem(v, i);
+        let empty: bool = f == value.EMPTY_TUP;
+        if !empty && (value.kind_of(f) != value.FCN || value.kind_of(value.argument(f, 0)) == value.STR) { no_symmetry("The symmetry values must be function records."); }
+        i = i + 1;
+    }
+    if kind(body) == parse.N_LET { no_symmetry("TLC cannot use a LET as the symmetry function."); }
+    if arguments_of(body) >= value.size(v) && arguments_of(body) > 0 { warn_about(body, true); }
+    else {
+        if value.size(v) < 2 { no_symmetry("TLC cannot use a symmetry function with less than two values."); }
+        if !sym.take_all(v) { no_symmetry("Symmetry function must have model values as domain and range."); }
+        warn_about(body, false);
+    }
+    @unsafe { live.EARLY = false; }
+}
+
+// What TLC takes the fingerprint of, as one value: the VIEW, or the lowest image of the state, or the VIEW of that one. The
+// evaluator looks at the state afterwards. plain_row is the state in plain values, and row the same for the evaluator.
+static mut LOWEST: i64 = 0;
+static mut ORDER: i64 = 0;      // the variables in TLC's order
+pub fn key(plain_row: i64, row: i64) -> i64 {
+    @unsafe {
+        eval.look_at(row, UNSET, 0);
+        if sym.ON {
+            if LOWEST == 0 { LOWEST = grab(VARS + 1); ORDER = names.order(); }
+            // The VIEW still tells an empty function from <<>>.
+            let other: bool = sym.smallest(if VIEW == 0 { plain_row } else { row }, LOWEST, ORDER);
+            if VIEW == 0 {
+                let t: i64 = value.top();
+                let mut i: i64 = 0;
+                while i < VARS { value.push_word(ld(LOWEST + i * 8)); i = i + 1; }
+                return value.make(value.TUP, t);
+            }
+            if other { eval.look_at(LOWEST, UNSET, 0); }
+        }
+        let v: i64 = plain(eval.eval(VIEW, 0));
+        if value.lazy(v) { value.fail_with("A view cannot be a value that is not enumerable:\n", v, "", value.E_SPEC); }
+        if sym.ON { eval.look_at(row, UNSET, 0); }
+        v
+    }
+}
+
+// ---------- the store ----------
+
+fn hash_state(p: i64) -> i64 { value.hash_words(p, @unsafe { VARS }, 1) }
+fn hash_key(v: i64) -> i64 { let b: i64 = value.top(); value.push_word(v); let h: i64 = value.hash_words(b, 1, 1); value.drop_to(b); h }
+pub fn stored(i: i64) -> i64 { @unsafe { ld(STATES) + i * VARS * 8 } }
+// The row that successors are worked out from.
+fn working_row(i: i64) -> i64 { @unsafe { if at(SHAPES, i) != 0 { at(SHAPES, i) } else { stored(i) } } }
+
+fn grow_states() {
+    @unsafe {
+        let size: i64 = (MASK + 1) * 4;
+        TAB = mem.pages(size * 8);
+        MASK = size - 1;
+        let mut i: i64 = 0;
+        while i < COUNT {
+            let mut q: i64 = (if KEYED { hash_key(at(KEYS, i)) } else { hash_state(stored(i)) }) & MASK;
+            while ld(TAB + q * 8) != 0 { q = (q + 1) & MASK; }
+            st(TAB + q * 8, i + 1);
+            i = i + 1;
+        }
+    }
+}
+
+// Whether SHAPED tells more than PLAIN.
+pub fn is_shaped() -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < VARS && ld(PLAIN + i * 8) == ld(SHAPED + i * 8) { i = i + 1; }
+        i < VARS
+    }
+}
+
+// The number of the state in PLAIN, or of the one with this key, or -1.
+fn place_of(by: i64) -> i64 {
+    @unsafe {
+        let mut q: i64 = (if KEYED { hash_key(by) } else { hash_state(PLAIN) }) & MASK;
+        loop {
+            let s: i64 = ld(TAB + q * 8);
+            if s == 0 { return -1; }
+            let mut i: i64 = 0;
+            while !KEYED && i < VARS && ld(stored(s - 1) + i * 8) == ld(PLAIN + i * 8) { i = i + 1; }
+            if if KEYED { at(KEYS, s - 1) == by } else { i == VARS } { return s - 1; }
+            q = (q + 1) & MASK;
+        }
+        -1
+    }
+}
+pub static mut PLACE: i64 = 0;      // the number of the state that insert found or added
+// Adds the state in PLAIN unless it, or one with the same key, is there. Full rows are
+// compared, so two states with one hash stay apart.
+pub fn insert(by: i64) -> bool {
+    @unsafe {
+        let mut q: i64 = (if KEYED { hash_key(by) } else { hash_state(PLAIN) }) & MASK;
+        loop {
+            let s: i64 = ld(TAB + q * 8);
+            if s == 0 { break; }
+            PLACE = s - 1;
+            if KEYED { if at(KEYS, s - 1) == by { return false; } }
+            else {
+                let p: i64 = stored(s - 1);
+                let mut i: i64 = 0;
+                while i < VARS && ld(p + i * 8) == ld(PLAIN + i * 8) { i = i + 1; }
+                if i == VARS { return false; }
+            }
+            q = (q + 1) & MASK;
+        }
+        room(STATES, VARS);
+        let mut i: i64 = 0;
+        while i < VARS { add(STATES, ld(PLAIN + i * 8)); i = i + 1; }
+        let mut shape: i64 = 0;
+        if is_shaped() { shape = grab(VARS); copy(SHAPED, shape); }
+        add(SHAPES, shape);
+        if KEYED { add(KEYS, by); }
+        add(PARENT, if LEVEL == 0 { -1 } else { HEAD });
+        PLACE = COUNT;
+        COUNT = COUNT + 1;
+        st(TAB + q * 8, COUNT);
+        DEPTH = LEVEL + 1;
+        if COUNT * 2 > MASK { grow_states(); }
+        true
+    }
+}
+
+// ---------- one new state ----------
+
+fn check(n: i64) -> i64 {
+    let v: i64 = eval.eval(n, 0);
+    if v != TRUE && v != FALSE {
+        value.failing();
+        say("TLC expected a boolean value, but did not find one. "); resolve.say_place(n);
+        value.failed(value.E_SPEC);
+    }
+    v
+}
+
+pub fn unfinished() -> bool {
+    @unsafe {
+        let from: i64 = if LEVEL == 0 { ROW } else { NEXT };
+        let mut i: i64 = 0;
+        while i < VARS {
+            if ld(from + i * 8) == NONE { return true; }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+fn say_unset() {
+    @unsafe {
+        let mut many: i64 = 0;
+        let mut i: i64 = 0;
+        while i < VARS { if ld(NEXT + i * 8) == NONE { many = many + 1; } i = i + 1; }
+        say(if many == 1 { "The following variable is not defined: " } else { "The following variables are not defined: " });
+        let mut first: bool = true;
+        i = 0;
+        while i < VARS {
+            if ld(NEXT + i * 8) == NONE { if !first { say(", "); } first = false; say_name(at(resolve.VARS, i)); }
+            i = i + 1;
+        }
+        say(".\n");
+    }
+}
+
+fn power_of_two(x: i64) -> bool { x >= 2 && (x & (x - 1)) == 0 }
+
+// TLC says how many initial states there are before the one that follows 2, 4, 8 and so on.
+fn say_computed(n: i64) { if power_of_two(n) { say("Computed "); num(n); say(" initial states...\n"); } }
+
+// Counts a state that the evaluator has just made.
+pub fn counted() {
+    @unsafe {
+        GENERATED = GENERATED + 1;
+        FOLLOWERS = FOLLOWERS + 1;
+        // An initial state counts as level 1 even when a constraint keeps it out.
+        if DEPTH == 0 { DEPTH = 1; }
+        if LEVEL == 0 { say_computed(GENERATED - 1); }
+    }
+}
+
+// Puts the state that the evaluator has just made into PLAIN and says whether the constraints hold. Then
+// CUR is that state, as the invariants need it, until evaluator_back.
+pub fn accepted() -> bool {
+    @unsafe {
+        if unfinished() {
+            if LEVEL == 0 {
+                say("Error: current state is not a legal state\nWhile working on the initial state:\n");
+                show_row(ROW);
+                quit(255);
+            }
+            say("Error: Successor state is not completely specified by the next-state action. ");
+            say_unset();
+            say("Error: The behavior up to this point is:\n");
+            end_with_trace(true, 75, false);
+        }
+        let made: i64 = if LEVEL == 0 { ROW } else { NEXT };
+        WORK = W_ARRIVE;
+        let within: i64 = value.within(value.C_JAVA);
+        let mut i: i64 = 0;
+        while i < VARS {
+            let first: i64 = ld(made + i * 8);
+            ARRIVING = i;
+            // With a VIEW TLC never lists the values of a state, unless it has to permute them.
+            let v: i64 = if VIEW != 0 && !sym.ON && value.lazy(first) && !value.holds_rule(first, 0) && !value.holds_unordered(first) { first } else { plain(first) };
+            if value.lazy(v) && (VIEW == 0 || sym.ON || value.holds_rule(v, 0)) { value.UNORDERED = if value.holds_union(v) { 1 } else { 0 }; value.fail_with("A state cannot hold a value that is not enumerable:\n", v, "", value.E_SPEC); }
+            st(PLAIN + i * 8, v);
+            st(SHAPED + i * 8, if value.lazy(first) { value.shaped(first) } else { v });
+            // Where the evaluator has listed it all the same, the engine can hold it.
+            if value.lazy(v) { st(PLAIN + i * 8, plain(ld(SHAPED + i * 8))); }
+            i = i + 1;
+        }
+        value.WITHIN = within;
+        WORK = W_CHECK;
+        // TLC tests the state first and then the step.
+        let source: i64 = eval.state();
+        let mut inside: bool = true;
+        eval.look_at(SHAPED, UNSET, 0);
+        i = 0;
+        while i < cnt(CONSTRAINTS) && inside { inside = check(at(CONSTRAINTS, i)) == TRUE; i = i + 1; }
+        if LEVEL > 0 && inside && cnt(ACTION_CONSTRAINTS) > 0 {
+            eval.back_to(source, ROW, SHAPED, 0);
+            i = 0;
+            while i < cnt(ACTION_CONSTRAINTS) && inside { inside = check(at(ACTION_CONSTRAINTS, i)) == TRUE; i = i + 1; }
+            eval.look_at(SHAPED, UNSET, 0);
+        }
+        inside
+    }
+}
+
+// Lets the evaluator go on after a state was dealt with.
+pub fn evaluator_back(area: i64, initial: i64, state: i64) {
+    @unsafe {
+        WORK = W_STATE;
+        eval.back_to(state, ROW, NEXT, initial);
+        eval.area_back(area);
+    }
+}
+
+// Tests the invariants on the state in CUR. kept: it is new and inside the constraints. The limit on calls
+// inside calls counts from here, however the state was made.
+pub fn check_invariants(kept: bool) {
+    @unsafe {
+        let depth: i64 = eval.depth();
+        eval.depth_back(0);
+        WORK = W_INVARIANT;
+        KEPT_BACK = if kept && LEVEL > 0 { 1 } else { 0 };
+        let mut i: i64 = 0;
+        while i < cnt(INVARIANTS) {
+            WHICH = at(INVARIANTS, i);
+            if check(at(INVARIANTS, i + 1)) == FALSE { violated(WHICH, kept); }
+            i = i + 2;
+        }
+        i = 0;
+        while LEVEL == 0 && i < live.many(live.STARTS) {
+            WHICH = at(live.STARTS, i);
+            if check(at(live.STARTS, i + 1)) == FALSE { property_violated(WHICH); }
+            i = i + 2;
+        }
+        eval.depth_back(depth);
+        KEPT_BACK = 0;
+    }
+}
+
+// Tests the properties of the step from the state in ROW to the one in SHAPED, and leaves the evaluator there.
+pub fn check_steps(kept: bool) {
+    @unsafe {
+        if live.many(live.STEPS) == 0 || LEVEL == 0 { return; }
+        let depth: i64 = eval.depth();
+        eval.depth_back(0);
+        eval.look_at(ROW, SHAPED, 0);
+        WORK = W_STEP;
+        KEPT_BACK = if kept { 1 } else { 0 };
+        let mut i: i64 = 0;
+        while i < cnt(live.STEPS) {
+            WHICH = at(live.STEPS, i);
+            if check(at(live.STEPS, i + 1)) == FALSE { property_violated(WHICH); }
+            i = i + 2;
+        }
+        eval.depth_back(depth);
+        KEPT_BACK = 0;
+    }
+}
+
+// Called by the evaluator for every initial state and every successor.
+fn arrived() -> i64 {
+    @unsafe {
+        let area: i64 = eval.area();
+        let initial: i64 = eval.initial();
+        let state: i64 = eval.state();
+        counted();
+        let inside: bool = accepted();
+        let mut fresh: bool = false;
+        if inside {
+            WORK = W_VIEW;
+            fresh = insert(if KEYED { key(PLAIN, SHAPED) } else { 0 });
+            if fresh { FRESH = FRESH + 1; show_shapes.state(PLAIN); }
+        }
+        if inside && live.ON {
+            if LEVEL > 0 { live.successor(SHAPED); live.add_edge(PLACE); }
+            else if fresh { WORK = W_LIVE; live.first(SHAPED); eval.look_at(SHAPED, UNSET, 0); }
+        }
+        if fresh || !inside { check_invariants(fresh); }
+        check_steps(fresh);
+        evaluator_back(area, initial, state);
+    }
+    0
+}
+
+// The engine keeps states in another form. Before a state, a trace or counts are shown, it fills in what
+// the functions below read.
+fn nothing() -> i64 { 0 }
+pub static mut BEFORE_REPORT: fn() -> i64 = nothing;
+// A loop is there already.
+fn before_report() { @unsafe { let f: fn() -> i64 = BEFORE_REPORT; if !LOOPING { f(); } } }
+// How many states have been expanded when an error comes up, for the engine.
+pub static mut EXPANDED: fn() -> i64 = expanded_here;
+fn expanded_here() -> i64 { @unsafe { cnt(live.ENDS) } }
+// TLC may have seen before this error that a finite behaviour breaks a property.
+fn stop_before() { @unsafe { let f: fn() -> i64 = EXPANDED; if live.ON && LEVEL > 0 && !LOOPING && live.stops(f(), INITIALS) { report_loop(); } } }
+
+pub fn deadlocked() {
+    stop_before();
+    say("Error: Deadlock reached.\nError: The behavior up to this point is:\n");
+    end_with_trace(false, 11, false);
+}
+
+fn violated(s: i64, new_state: bool) {
+    stop_before();
+    before_report();
+    @unsafe {
+        say("Error: Invariant "); say_name(s);
+        if LEVEL == 0 {
+            say(" is violated by the initial state:\n");
+            WORK = W_TRACE;
+            copy(ROW, NEXT);
+            show_state(NEXT, NEXT);
+            ch(10);
+            quit(12);
+        }
+        say(" is violated.\nError: The behavior up to this point is:\n");
+        end_with_trace(true, 12, false);
+    }
+}
+
+fn property_violated(s: i64) {
+    stop_before();
+    before_report();
+    @unsafe {
+        if LEVEL == 0 {
+            say("Error: Property "); say_name(s); say(" is violated by the initial state:\n");
+            WORK = W_TRACE;
+            copy(ROW, NEXT);
+            show_state(NEXT, NEXT);
+            ch(10);
+            quit(13);
+        }
+        say("Error: Action property "); say_name(s); say(" is violated.\nError: The behavior up to this point is:\n");
+        end_with_trace(true, 13, false);
+    }
+}
+
+// Reports the behaviour in live.LASSO, whose last state goes back to an earlier one or repeats itself.
+fn report_loop() {
+    @unsafe {
+        if live.STOPPED >= 0 { count_until(live.STOPPED); }
+        let n: i64 = cnt(live.LASSO);
+        let states: i64 = arr(n * VARS); let shapes: i64 = arr(n); let parents: i64 = arr(n);
+        let mut i: i64 = 0;
+        while i < n {
+            let r: i64 = grab(VARS + 1);
+            live.load(at(live.LASSO, i), r);
+            let mut j: i64 = 0;
+            while j < VARS { add(states, plain(ld(r + j * 8))); j = j + 1; }
+            add(shapes, r); add(parents, i - 1);
+            i = i + 1;
+        }
+        live.say_broken();
+        STATES = states; SHAPES = shapes; PARENT = parents;
+        HEAD = n - 1;
+        LOOPING = true;
+        say("Error: The following behavior constitutes a counter-example:\n\n");
+        end_with_trace(false, if live.STOPPED < 0 { 13 } else { 12 }, false);
+    }
+}
+// Sets the counts to those that TLC had when it had expanded state s.
+fn count_until(s: i64) {
+    @unsafe {
+        let out: i64 = mem.hold();
+        let emit: fn() -> i64 = eval.EMIT;
+        eval.EMIT = count_one;
+        GENERATED = INITIALLY_MADE;
+        let mut known: i64 = INITIALS;
+        let levels: i64 = arr(known);
+        let mut i: i64 = 0;
+        while i < known { add(levels, 1); i = i + 1; }
+        i = 0;
+        while i <= s {
+            let area: i64 = eval.area();
+            live.A = i; live.B = ROW;
+            let load: fn() -> i64 = live.LOAD;
+            load();
+            clear(NEXT);
+            eval.look_at(ROW, NEXT, 0);
+            eval.run(ACTION, 0);
+            eval.area_back(area);
+            let mut e: i64 = live.from(i);
+            while e < live.to(i) { if live.edge(e) == known { known = known + 1; add(levels, at(levels, i) + 1); } e = e + 1; }
+            i = i + 1;
+        }
+        eval.EMIT = emit;
+        mem.out_cut(out);
+        mem.release();
+        COUNT = known; TAKEN = s + 1; DEPTH = at(levels, known - 1); KEPT_BACK = 0;
+    }
+}
+static mut LOOPING: bool = false;
+
+// The line after the states of such a behaviour.
+fn show_loop() {
+    @unsafe {
+        if live.STOPPED >= 0 { return; }
+        if live.BACK < 0 {
+            say("State "); num(SHOWN + 1); say(": Stuttering\n");
+            if live.needs_fairness() {
+                say("Warning: The stuttering counterexample above may be caused by the absence of ");
+                if config.SPEC == 0 { say("a behavior specification (SPECIFICATION). With only INIT and NEXT every behaviour may stop at any time.\n"); }
+                else { say("a fairness constraint in the behavior specification "); say_name(config.SPEC); say(". Without one every behaviour may stop at any time.\n"); }
+            }
+            return;
+        }
+        copy(stored(live.BACK), GOAL);
+        // A loop comes back to a state with the same key.
+        BY_KEY = KEYED;
+        if KEYED { GOAL_KEY = key(GOAL, working_row(live.BACK)); }
+        eval.no_part();
+        MATCHED = 0; LEVEL = 1; WORK = W_TRACE;
+        copy(working_row(cnt(PATH) - 1), ROW);
+        clear(NEXT);
+        eval.look_at(ROW, NEXT, 0);
+        eval.run_parts(ACTION, 0);
+        say("Back to state "); num(live.BACK + 1); say(": "); eval.show_part(); say("\n\n");
+    }
+}
+
+// ---------- traces ----------
+
+fn show_row(p: i64) {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < VARS {
+            if VARS > 1 { say("/\\ "); }
+            say_name(at(resolve.VARS, i)); say(" = ");
+            // An error while an initial state is made may come from the very value that is shown.
+            let v: i64 = ld(p + i * 8);
+            value.as_written(FAILING > 0 && WORK == W_ARRIVE);
+            value.show_wide(if FAILING > 0 && (WORK == W_STATE || WORK == W_ARRIVE && i == ARRIVING) { v } else { value.in_full(v) });
+            ch(10);
+            i = i + 1;
+        }
+    }
+}
+
+// A state, or what the config's ALIAS makes of it and the state after it in the trace.
+fn show_state(p: i64, after: i64) {
+    @unsafe {
+        if ALIAS == 0 || WORK != W_TRACE { say_step(); show_row(p); return; }
+        SHOWING = p;
+        if NOT_ALIAS != 0 {
+            if AGAIN == 2 { return; }
+            say_step();
+            if NOT_ALIAS == 1 { show_failed_alias("The alias ", config.ALIAS, " cannot be a constant."); }
+            else if NOT_ALIAS == 2 { show_failed_alias("The alias ", config.ALIAS, " specified in the configuration file\\nis not defined in the specification."); }
+            else { show_failed_alias("TLC requires alias not to take any argument, but one was given: ", config.ALIAS, ""); }
+            return;
+        }
+        WORK = W_ALIAS;
+        eval.look_at(p, after, 0);
+        let mut f: i64 = value.shaped_function(eval.eval(ALIAS, 0));
+        if f == value.EMPTY_TUP || f == value.EMPTY_FCN { WORK = W_TRACE; if AGAIN == 0 { say_step(); } return; }
+        WORK = W_TRACE;
+        if AGAIN == 2 { return; }
+        // Only a record can stand for a state.
+        if FAILED == W_ARRIVE && SHOWN > cnt(PATH) && value.kind_of(f) != value.FCN { return; }
+        say_step();
+        if value.kind_of(f) != value.FCN || value.kind_of(value.argument(f, value.length(f) - 1)) != value.STR { show_row(p); return; }
+        let n: i64 = value.length(f);
+        let mut i: i64 = 0;
+        while i < n {
+            if n > 1 { say("/\\ "); }
+            say_name(value.load(value.argument(f, i)));
+            say(" = ");
+            value.as_written(true);
+            value.show_wide(value.result(f, i));
+            value.as_written(false);
+            ch(10);
+            i = i + 1;
+        }
+    }
+}
+
+static mut MATCHED: i64 = 0;
+// TLC finds the states of a trace again by their keys, and the first one with the right key counts, also one outside the
+// constraints. Without constraints that is the state that the search has stored.
+static mut BY_KEY: bool = false;
+static mut GOAL_KEY: i64 = 0;
+static mut FOUND: i64 = 0;      // the rows of the states that were found like that, for the evaluator
+
+// Whether a state that the evaluator has just made has the key in GOAL_KEY. Then it is added to FOUND.
+fn has_key(made: i64) -> bool {
+    @unsafe {
+        let area: i64 = eval.area();
+        let initial: i64 = eval.initial();
+        let state: i64 = eval.state();
+        let listed: i64 = grab(VARS); let row: i64 = grab(VARS + 1);
+        let mut i: i64 = 0;
+        while i < VARS { let v: i64 = ld(made + i * 8); st(listed + i * 8, plain(v)); st(row + i * 8, value.shaped(v)); i = i + 1; }
+        let same: bool = key(listed, row) == GOAL_KEY;
+        if same { add(FOUND, row); }
+        eval.back_to(state, ROW, if LEVEL == 0 { UNSET } else { NEXT }, initial);
+        eval.area_back(area);
+        same
+    }
+}
+fn lost_state(which: i64) {
+    say("Error: Failed to recover the initial state from its fingerprint.\nError: This is probably a TLC bug("); num(which); say(").\n");
+    quit(1);
+}
+
+// While a trace is printed: finds the state in GOAL. TLC works out all successors of its action first, so a
+// later one can still fail.
+fn matches() -> i64 {
+    @unsafe {
+        if MATCHED == 1 { return 0; }
+        let made: i64 = if LEVEL == 0 { ROW } else { NEXT };
+        let mut i: i64 = 0;
+        while i < VARS {
+            let v: i64 = ld(made + i * 8);
+            if v == NONE { if ld(GOAL + i * 8) != NONE { return 0; } }
+            else if !BY_KEY && (ld(GOAL + i * 8) == NONE || plain(v) != plain(ld(GOAL + i * 8))) { return 0; }
+            i = i + 1;
+        }
+        if BY_KEY && !has_key(made) { return 0; }
+        i = 0;
+        while i < VARS {
+            st(PLAIN + i * 8, value.in_full(ld(made + i * 8)));
+            i = i + 1;
+        }
+        MATCHED = 1;
+        if LEVEL > 0 && AHEAD == 0 { eval.stop_after_part(); } else if eval.PRINTED == 0 { eval.stop(); }
+    }
+    0
+}
+
+// Makes the initial state with these plain values again, and leaves it in ROW as the spec writes it.
+pub fn initial_as_written(p: i64) {
+    @unsafe {
+        GOAL = grab(VARS + 1);
+        copy(p, GOAL);
+        eval.abandon(value.top());
+        eval.EMIT = matches;
+        // matches goes on to the end when something was printed, for a trace. Here it only looks for the state.
+        let printed: i64 = eval.PRINTED;
+        eval.PRINTED = 0; MATCHED = 0;
+        clear(ROW);
+        eval.look_at(ROW, UNSET, 1);
+        eval.run_all(INITS);
+        eval.PRINTED = printed; MATCHED = 0;
+        copy(PLAIN, ROW);
+    }
+}
+
+pub fn clear(p: i64) { @unsafe { let mut i: i64 = 0; while i < VARS { st(p + i * 8, NONE); i = i + 1; } } }
+pub fn copy(from: i64, to: i64) { @unsafe { let mut i: i64 = 0; while i < VARS { st(to + i * 8, ld(from + i * 8)); i = i + 1; } } }
+
+fn has_empty(p: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < @unsafe { VARS } { let v: i64 = ld(p + i * 8); if v != NONE && value.has_empty(plain(v)) { return true; } i = i + 1; }
+    false
+}
+// Whether an expression, or a definition that it uses, has an EXCEPT.
+fn uses_except(n: i64, met: i64) -> bool {
+    if n == 0 { return false; }
+    let k: i64 = parse.kind(n);
+    if k == parse.N_EXCEPT { return true; }
+    let d: i64 = if k == parse.R_CALL || k == parse.R_LETREF { parse.na(n) } else if k == parse.R_OPER && (parse.na(n) == parse.R_CALL || parse.na(n) == parse.R_LETREF) { parse.nb(n) } else { 0 };
+    let mut i: i64 = 0;
+    if d != 0 {
+        while i < cnt(met) && at(met, i) != d { i = i + 1; }
+        if i == cnt(met) { add(met, d); if uses_except(ld(d + resolve.F_BODY), met) { return true; } }
+    }
+    i = 0;
+    while resolve.part(n, i) != -1 { if uses_except(resolve.part(n, i), met) { return true; } i = i + 1; }
+    false
+}
+// Before the search starts again although a report had begun.
+pub fn no_report() { @unsafe { LOOPING = false; FAILED = 0; FAILING = 0; ERROR_MORE = false; ERROR_CODE = 0; AGAIN = 0; } }
+
+// The trace being printed: its states, last first, one further state or 0, how many of them are done.
+static mut PATH: i64 = 0;
+static mut EXTRA: i64 = 0; static mut EXTRA_SHAPED: i64 = 0;
+static mut AFTER: i64 = 0;
+static mut WRITTEN: i64 = 0;    // the rows of the first states of the trace, as the spec writes them
+static mut AHEAD: i64 = 0;      // 1 while the state after the one that is shown is found
+static mut SHOWN: i64 = 0;
+static mut CODE: i64 = 0;       // the exit status that follows it
+static mut WITH_DEGREES: i64 = 0;
+static mut FAILED: i64 = 0;     // the work in which an error came up
+
+static mut NO_KEY: bool = false;        // the last state of the trace is being tried, or has no key
+// Prints the way from an initial state to the one being expanded and, when more is set, one further step to the state
+// in NEXT. Then come the counts, and the program ends.
+fn end_with_trace(more: bool, code: i64, degrees: bool) {
+    before_report();
+    @unsafe {
+        let s: i64 = HEAD;
+        // Only the ALIAS looks at a state in a way that the search did not. See eval.ALIKE.
+        if eval.ALIKE && NOT_ALIAS == 0 && ALIAS != 0 && uses_except(ALIAS, arr(0)) {
+            let mut x: i64 = s;
+            let mut unsure: bool = more && has_empty(NEXT);
+            while x >= 0 { unsure = unsure || has_empty(stored(x)); x = at(PARENT, x); }
+            if unsure { let again: fn() -> i64 = eval.UNSURE; again(); }
+        }
+        // TLC leaves the ALIAS out when there is only the initial state, and no complete one after it.
+        if !more && at(PARENT, s) < 0 && FAILED != W_ARRIVE && !LOOPING { ALIAS = 0; }
+        CODE = code;
+        WITH_DEGREES = if degrees { 1 } else { 0 };
+        if more && KEYED && FAILED == W_CHECK && !NO_KEY {
+            // TLC works out the key of every state that it shows. An error there ends the trace before that state.
+            NO_KEY = true;
+            WORK = W_SHOWN;
+            key(PLAIN, SHAPED);
+        }
+        eval.EMIT = matches;
+        if more {
+            EXTRA = grab(VARS + 1); EXTRA_SHAPED = grab(VARS + 1);
+            let mut i: i64 = 0;
+            while i < VARS { let v: i64 = ld(NEXT + i * 8); st(EXTRA + i * 8, if v == NONE { NONE } else { plain(v) }); st(EXTRA_SHAPED + i * 8, if v == NONE { NONE } else { value.shaped(v) }); i = i + 1; }
+        }
+        // With an ALIAS TLC also shows the state whose values it could not list.
+        let mut storable: bool = FAILED == W_ARRIVE && ALIAS != 0 && NOT_ALIAS == 0;
+        let mut j: i64 = 0;
+        while j < VARS && storable { storable = value.endless(ld(NEXT + j * 8)); j = j + 1; }
+        if storable { EXTRA = grab(VARS + 1); EXTRA_SHAPED = EXTRA; copy(NEXT, EXTRA); }
+        // A primed name in the ALIAS of the last state means the state that could not be completed.
+        else if FAILED == W_ARRIVE { AFTER = grab(VARS + 1); copy(NEXT, AFTER); }
+        if LOOPING { AFTER = working_row(if live.BACK < 0 { s } else { live.BACK }); }
+        PATH = arr(0);
+        let mut x: i64 = s;
+        while x >= 0 { add(PATH, x); x = at(PARENT, x); }
+        GOAL = grab(VARS + 1); WRITTEN = arr(0); FOUND = arr(0);
+        // With one initial state before the error TLC shows that one as it is.
+        if KEYED && !LOOPING && cnt(PATH) > 1 && cnt(CONSTRAINTS) + cnt(ACTION_CONSTRAINTS) > 0 {
+            WORK = W_TRACE;
+            FINDING = true;
+            let mut i: i64 = 0;
+            while i < cnt(PATH) - 1 { run_step(i); if MATCHED == 0 { lost_state(2); } i = i + 1; }
+        }
+    }
+    show_steps();
+}
+
+// The i-th state of the trace.
+// The same as the evaluator needs it.
+fn on_path_shaped(i: i64) -> i64 { @unsafe { if i < cnt(PATH) { working_row(at(PATH, cnt(PATH) - 1 - i)) } else { EXTRA_SHAPED } } }
+fn on_path(i: i64) -> i64 { @unsafe { if i < cnt(PATH) { stored(at(PATH, cnt(PATH) - 1 - i)) } else { EXTRA } } }
+
+static mut FINDING: bool = false;       // the states of the trace are found by their keys
+// Runs the step to the i-th state of the trace again. PLAIN is then the state as the spec writes it, if it was found.
+fn run_step(i: i64) {
+    @unsafe {
+        copy(on_path(i), GOAL);
+        eval.no_part();
+        MATCHED = 0;
+        BY_KEY = FINDING && i < cnt(PATH);
+        if BY_KEY {
+            mem.cut(FOUND, i);
+            // What the VIEW writes here TLC has written before.
+            let out: i64 = mem.hold();
+            GOAL_KEY = key(GOAL, on_path_shaped(i));
+            mem.out_cut(out);
+            mem.release();
+        }
+        if i == 0 {
+            LEVEL = 0;
+            clear(ROW);
+            // TLC takes the initial state as it is when it is the last one before the error, so nothing is printed again.
+            if cnt(PATH) == 1 && AGAIN == 0 && eval.PRINTED == 1 { copy(working_row(at(PATH, 0)), ROW); matches(); }
+            else { eval.look_at(ROW, UNSET, 1); eval.run_all(INITS); }
+        } else {
+            LEVEL = 1;
+            copy(if BY_KEY { at(FOUND, i - 1) } else { working_row(at(PATH, cnt(PATH) - i)) }, ROW);
+            if cnt(WRITTEN) >= i {
+                // What the step passes on keeps the form it had, such as 1..3.
+                let before: i64 = at(WRITTEN, i - 1);
+                let mut j: i64 = 0;
+                while j < VARS { if !value.lazy(ld(ROW + j * 8)) && (!FINDING || plain(ld(before + j * 8)) == ld(ROW + j * 8)) { st(ROW + j * 8, ld(before + j * 8)); } j = j + 1; }
+            }
+            clear(NEXT);
+            eval.look_at(ROW, NEXT, 0);
+            eval.run_parts(ACTION, 0);
+        }
+        if MATCHED == 1 && cnt(WRITTEN) == i { let w: i64 = grab(VARS + 1); copy(PLAIN, w); add(WRITTEN, w); }
+    }
+}
+
+// Each step runs again, which finds its action and the values as the spec writes them.
+fn show_steps() {
+    @unsafe {
+        let last: i64 = cnt(PATH) + (if EXTRA != 0 { 1 } else { 0 });
+        while SHOWN < last {
+            WORK = W_TRACE;
+            let i: i64 = SHOWN;
+            SHOWN = SHOWN + 1;
+            if AGAIN == 2 { show_state(on_path_shaped(i), on_path_shaped(if SHOWN < last { SHOWN } else { i })); continue; }
+            // An ALIAS shows primed names as the next step writes them. That step is not run early when it could print.
+            let mut after: i64 = if i + 1 < last { on_path_shaped(i + 1) } else if AFTER != 0 { AFTER } else { NEXT };
+            if i + 1 < last && ALIAS != 0 && NOT_ALIAS == 0 && eval.PRINTED == 0 {
+                if i == 0 { run_step(0); }
+                AHEAD = 1;
+                run_step(i + 1);
+                AHEAD = 0;
+                if MATCHED == 1 { after = at(WRITTEN, i + 1); }
+            }
+            run_step(i);
+            if MATCHED == 0 && BY_KEY { lost_state(4); }
+            if MATCHED == 0 { copy(GOAL, PLAIN); }
+            copy(PLAIN, NEXT);
+            if AGAIN == 1 { continue; }
+            show_state(NEXT, after);
+            ch(10);
+        }
+        // TLC makes the trace a second time for its counterexample, which shows only what the specification prints.
+        if AGAIN < (if ALIAS == 0 { 1 } else { 2 }) && eval.PRINTED == 1 && (CODE == 11 || CODE == 12) {
+            AGAIN = AGAIN + 1;
+            SHOWN = 0;
+            show_steps();
+        }
+        if LOOPING { show_loop(); }
+        show_counts();
+        if WITH_DEGREES == 1 { count_degree(); show_degrees(); }
+        quit(CODE);
+    }
+}
+
+static mut AGAIN: i64 = 0;      // 1 while the steps, 2 while the ALIAS of every state is worked out once more
+
+fn say_step() {
+    @unsafe {
+        if PATH == 0 { return; }
+        say("State "); num(SHOWN); say(": ");
+        if SHOWN == 1 { say("<Initial predicate>"); } else { eval.show_part(); }
+        ch(10);
+    }
+}
+
+// TLC shows the state itself when its ALIAS fails, with the message.
+fn show_failed_alias(a: &str, s: i64, b: &str) {
+    @unsafe {
+        if VARS == 1 { say("/\\ "); }
+        show_row(SHOWING);
+        say("/\\ _ALIASEvalError = \""); say(a); say_name(s); say(b); say("\"\n");
+    }
+}
+
+// The same for an error, which ends here through error_end. Then the output goes on where it was.
+fn alias_failed() {
+    @unsafe {
+        let from: i64 = OUT_BEFORE + 7;     // after "Error: "
+        let n: i64 = mem.out_len() - from;
+        let text: i64 = grab(n / 8 + 1);
+        let mut i: i64 = 0;
+        while i < n { mem.stb(text + i, mem.out_byte(from + i)); i = i + 1; }
+        mem.out_cut(OUT_BEFORE);
+        FAILING = 0;
+        eval.abandon(STACK_BEFORE);
+        mem.hold_again(HOLDS_BEFORE);
+        if AGAIN == 2 { show_steps(); }
+        say_step();
+        if VARS == 1 { say("/\\ "); }
+        show_row(SHOWING);
+        say("/\\ _ALIASEvalError = "); show(value.str_of(lex.name_of(text, n))); say("\n\n");
+        if PATH == 0 { quit(12); }
+    }
+    show_steps();
+}
+
+// ---------- results ----------
+
+fn show_counts() {
+    show_shapes.end();
+    @unsafe {
+        num(GENERATED); say(" states generated, ");
+        num(COUNT); say(" distinct states found, ");
+        num(COUNT - KEPT_BACK - TAKEN); say(" states left on queue.\nThe depth of the complete state graph search is ");
+        num(DEPTH); say(".\n");
+    }
+}
+
+fn finish(code: i64) {
+    show_counts();
+    quit(code);
+}
+
+fn count_degree() {
+    @unsafe {
+        // TLC keeps 32 counters and puts every larger outdegree in the last one.
+        let d: i64 = if FRESH > 31 { 31 } else { FRESH };
+        while cnt(DEGREES) <= d { add(DEGREES, 0); }
+        put(DEGREES, d, at(DEGREES, d) + 1);
+    }
+}
+
+fn show_degrees() {
+    @unsafe {
+        let n: i64 = cnt(DEGREES);
+        let mut total: i64 = 0;
+        let mut states: i64 = 0;
+        let mut low: i64 = -1;
+        let mut high: i64 = 0;
+        let mut i: i64 = 0;
+        while i < n {
+            let c: i64 = at(DEGREES, i);
+            if c > 0 { if low < 0 { low = i; } high = i; }
+            states = states + c;
+            total = total + c * i;
+            i = i + 1;
+        }
+        if states == 0 { return; }
+        let mut seen: i64 = 0;
+        let mut p95: i64 = 0;
+        i = 0;
+        while i < n && seen * 100 < states * 95 { seen = seen + at(DEGREES, i); p95 = i; i = i + 1; }
+        say("The average outdegree of the complete state graph is "); num((total * 2 + states) / (states * 2));
+        say(" (minimum is "); num(low); say(", the maximum "); num(high); say(" and the 95th percentile is "); num(p95); say(").\n");
+    }
+}
+
+// ---------- errors ----------
+
+static mut ERROR_MORE: bool = false;    // whether the state that is being made is shown too, and the exit status,
+static mut ERROR_CODE: i64 = 0;         // while the properties of whole behaviours are tried after an error
+static mut ARRIVING: i64 = 0;       // the variable whose value is listed
+static mut FAILING: i64 = 0;
+static mut OUT_BEFORE: i64 = 0;     // where the message starts
+
+fn error_start() -> i64 {
+    @unsafe {
+        FAILING = FAILING + 1;
+        if FAILING == 1 { OUT_BEFORE = mem.out_len(); }
+        if FAILING > 1 { ch(10); }
+        say("Error: ");
+        if WORK == W_ASSUME { say("Evaluating assumption "); resolve.say_place(WHICH); say(" failed.\n"); }
+        if WORK == W_INVARIANT && LEVEL > 0 { say("Evaluating invariant "); say_name(WHICH); say(" failed.\n"); }
+        if WORK == W_STEP { say("Evaluating action property "); say_name(WHICH); say(" failed.\n"); }
+    }
+    0
+}
+
+fn error_end() -> i64 {
+    @unsafe {
+        let class: i64 = value.FAIL_CLASS;
+        let work: i64 = WORK;
+        let made_here: bool = eval.from_value();
+        // TLC does not get over a set that it cannot put in order here.
+        if work == W_ALIAS && (FAILED == W_ARRIVE || value.UNORDERED == 1) { ch(10); show_counts(); quit(CODE); }
+        if work == W_ALIAS { alias_failed(); }
+        if work == W_SECOND { mem.out_cut(OUT_BEFORE); FAILING = 0; end_with_trace(ERROR_MORE, if made_here { ERROR_CODE } else if FAILED == W_STEP { 13 } else if FAILED == W_INVARIANT { 76 } else { 255 }, false); }
+        if work == W_SHOWN { mem.out_cut(OUT_BEFORE); FAILING = 0; eval.abandon(STACK_BEFORE); end_with_trace(false, CODE, WITH_DEGREES == 1); }
+        if work == W_ARRIVE && VIEW != 0 && !sym.ON && value.UNORDERED == 0 {
+            mem.out_cut(OUT_BEFORE);
+            say("Error: unsupported: a VIEW with a state that holds a value which cannot be listed\n");
+            quit(75);
+        }
+        if work == W_RECOUNT {
+            mem.out_cut(OUT_BEFORE);
+            if FAILED_AT > 0 && made_here { FAILED_AT = 0; recount(); }
+            finish(75);
+        }
+        if work == W_CONSTANT {
+            // TLC says nothing here: the definition is worked out again wherever it is used.
+            mem.out_cut(OUT_BEFORE);
+            FAILING = 0;
+            no_value(at(resolve.CONSTANTS, TRIED - 1));
+            go_through_constants();
+        }
+        ch(10);
+        // An error while an error is printed ends the output there.
+        if FAILING > 1 { quit(75); }
+        if class == value.E_UNSUPPORTED { quit(75); }
+        if work == W_TRACE { show_counts(); quit(if CODE == 76 { 255 } else { CODE }); }
+        if work == W_ASSUME { quit(10); }
+        if work == W_SETUP { quit(if live.EARLY { 255 } else { 75 }); }
+        let expanded: fn() -> i64 = EXPANDED;
+        if live.ON && LEVEL > 0 && !LOOPING && live.stops(expanded(), INITIALS) {
+            mem.out_cut(OUT_BEFORE);
+            mem.hold_again(HOLDS_BEFORE);
+            FAILING = 0;
+            eval.abandon(STACK_BEFORE);
+            report_loop();
+        }
+        before_report();
+        if LEVEL == 0 && work == W_LIVE { recount_live(); }
+        if LEVEL == 0 {
+            // TLC puts the values in order before it counts the state, outside its usual handling of errors.
+            if work == W_ARRIVE && value.UNORDERED == 1 { quit(255); }
+            say("While working on the initial state:\n");
+            show_row(ROW);
+            if made_here && (work == W_CHECK || work == W_INVARIANT || work == W_VIEW && eval.CRASHED == 1) { recount(); }
+            finish(75);
+        }
+        say("Error: The behavior up to this point is:\n");
+        // TLC adds the outdegree line to an error in an invariant, and only there.
+        let wrong_invariant: bool = work == W_INVARIANT && class != value.E_DEEP;
+        let wrong_behaviour: bool = work == W_LIVE;
+        // TLC tests the invariants once more to say where the error is, but not on a state that it has stored by then.
+        let mut code: i64 = if wrong_invariant && KEPT_BACK == 1 { 76 } else if wrong_behaviour && class != value.E_ASSERT { 255 } else if class == value.E_VALUE || class == value.E_DEEP { 255 } else if class == value.E_ASSERT { 14 } else { 75 };
+        FAILING = 0;
+        FAILED = work;
+        let more: bool = (work == W_CHECK || work == W_INVARIANT || work == W_STEP) && class != value.E_DEEP;
+        // TLC goes on to the properties of whole behaviours with the successors it has. The status is another one when
+        // that fails too, unless a value that an expression made is to blame.
+        if live.ON && (work == W_STATE || work == W_CHECK || work == W_ARRIVE || work == W_STEP || wrong_invariant) && (class != value.E_ASSERT || work == W_STEP || wrong_invariant) {
+            ERROR_MORE = more; ERROR_CODE = code;
+            WORK = W_SECOND;
+            eval.abandon(STACK_BEFORE);
+            live.close(ROW, grab(live.WORDS));
+            // The second error can also be the first one again, when TLC has to make the successors once more.
+            if code == 75 && !made_here && (work == W_STATE || work == W_CHECK) && live.comes_again(expanded(), INITIALS) { code = 255; }
+        }
+        end_with_trace(more, code, wrong_invariant || wrong_behaviour);
+    }
+    0
+}
+
+// To say where an error comes from, TLC makes the initial states again. When the error is one that a value
+// carries, it goes on to the last of them, so the count it gives is that of all initial states.
+fn recount() {
+    @unsafe {
+        WORK = W_RECOUNT;
+        FAILING = 0;
+        GENERATED = 0;
+        eval.abandon(STACK_BEFORE);
+        mem.hold_again(HOLDS_BEFORE);
+        eval.EMIT = count_one;
+        clear(ROW);
+        eval.look_at(ROW, UNSET, 1);
+        eval.run_all(INITS);
+    }
+}
+fn count_one() -> i64 { @unsafe { GENERATED = GENERATED + 1; } 0 }
+
+// The same for an error in a property of whole behaviours. The state is known by then, so TLC goes on behind it, and
+// tests the invariants on every initial state, also on that one.
+static mut FAILED_AT: i64 = 0;      // which initial state it was, 0 outside of this
+fn recount_live() {
+    @unsafe {
+        FAILED_AT = GENERATED;
+        FAILING = 0; GENERATED = 0; TAKEN = 0; KEPT_BACK = 0;
+        no_states();
+        eval.abandon(STACK_BEFORE);
+        mem.hold_again(HOLDS_BEFORE);
+        eval.EMIT = arrived_again;
+        clear(ROW);
+        eval.look_at(ROW, UNSET, 1);
+        eval.run_all(INITS);
+        finish(255);
+    }
+}
+fn arrived_again() -> i64 {
+    @unsafe {
+        let area: i64 = eval.area();
+        let state: i64 = eval.state();
+        GENERATED = GENERATED + 1;
+        let inside: bool = accepted();
+        WORK = W_RECOUNT;
+        if inside && insert(if KEYED { key(PLAIN, SHAPED) } else { 0 }) && GENERATED > FAILED_AT { live.first(SHAPED); eval.look_at(SHAPED, UNSET, 0); }
+        let mut i: i64 = 0;
+        while i < cnt(INVARIANTS) {
+            if check(at(INVARIANTS, i + 1)) == FALSE {
+                say("Error: Invariant "); say_name(at(INVARIANTS, i)); say(" is violated by the initial state:\n");
+                show_row(ROW); ch(10);
+                finish(255);
+            }
+            i = i + 2;
+        }
+        i = 0;
+        while i < live.many(live.STARTS) {
+            if check(at(live.STARTS, i + 1)) == FALSE {
+                say("Error: Property "); say_name(at(live.STARTS, i)); say(" is violated by the initial state:\n");
+                show_row(ROW); ch(10);
+                finish(255);
+            }
+            i = i + 2;
+        }
+        evaluator_back(area, 1, state);
+    }
+    0
+}
+
+// With keys: the successors of the state at live.B, which has the key of an expanded state but may be another one.
+fn successors_of() -> i64 {
+    @unsafe {
+        let emit: fn() -> i64 = eval.EMIT;
+        let out: i64 = mem.hold();
+        eval.EMIT = passed_on;
+        LEVEL = 1;
+        copy(live.B, ROW);
+        clear(NEXT);
+        eval.look_at(ROW, NEXT, 0);
+        eval.run(ACTION, 0);
+        mem.out_cut(out);
+        mem.release();
+        eval.EMIT = emit;
+    }
+    0
+}
+fn passed_on() -> i64 {
+    @unsafe {
+        let area: i64 = eval.area(); let initial: i64 = eval.initial(); let state: i64 = eval.state();
+        if accepted() {
+            live.successor(SHAPED);
+            live.add_target(place_of(if KEYED { key(PLAIN, SHAPED) } else { 0 }));
+        }
+        evaluator_back(area, initial, state);
+    }
+    0
+}
+
+// ---------- the search ----------
+
+pub fn setup() {
+    @unsafe {
+        value.FAIL_START = error_start;
+        value.FAIL_HOOK = error_end;
+        BEFORE_REPORT = nothing;
+        ENGINE = nothing;
+        EXPANDED = expanded_here;
+        live.EXPAND = successors_of;
+        live.LOAD = load_state; live.IS_DISABLED = live.work_out_disabled; live.IS_TAKEN = live.work_out_taken;
+        WORK = W_SETUP;
+    }
+}
+fn load_state() -> i64 { @unsafe { copy(working_row(live.A), live.B); } 0 }
+
+pub static mut DEADLOCK: i64 = 0;
+static mut TRIED: i64 = 0;          // how many constant definitions have been tried
+static mut STACK_BEFORE: i64 = 0;
+static mut HOLDS_BEFORE: i64 = 0;
+
+pub fn run(deadlock: i64) {
+    @unsafe {
+        DEADLOCK = deadlock;
+        VARS = cnt(resolve.VARS);
+        ROW = grab(VARS + 1); NEXT = grab(VARS + 1); PLAIN = grab(VARS + 1); UNSET = grab(VARS + 1);
+        SHAPED = grab(VARS + 1);
+        clear(ROW); clear(NEXT); clear(UNSET);
+        STACK_BEFORE = value.top();
+        HOLDS_BEFORE = mem.holds();
+    }
+    go_through_constants();
+}
+
+// Works out the constant definitions and goes on with the search. An error in one of them comes back
+// here through error_end, because Blood cannot leave an evaluation half-way. So this never returns.
+fn go_through_constants() {
+    @unsafe {
+        WORK = W_CONSTANT;
+        eval.abandon(STACK_BEFORE);
+        mem.hold_again(HOLDS_BEFORE);
+        eval.look_at(UNSET, UNSET, 0);
+        while TRIED < cnt(resolve.CONSTANTS) {
+            let d: i64 = at(resolve.CONSTANTS, TRIED);
+            TRIED = TRIED + 1;
+            if ld(d + resolve.F_BODY) != 0 && tried(d, ld(d + resolve.F_BODY)) { eval.keep_constant(d); }
+        }
+        WORK = W_SETUP;
+    }
+    search();
+    quit(0);
+}
+
+// TLC tries what is constant by its rules, except a definition of the spec that is just a number or a string.
+fn tried(d: i64, b: i64) -> bool {
+    if ld(d + resolve.F_DECLARED) == 0 && ld(d + resolve.F_PLAIN) == 0 && (kind(b) == parse.N_INT && nc(b) == 0) || kind(b) == parse.N_STR { return false; }
+    ld(d + resolve.F_DECLARED) == 1 || resolve.bound(b) == 0
+}
+
+fn no_value(d: i64) {
+    if ld(d + resolve.F_DECLARED) == 1 && resolve.bound(ld(d + resolve.F_BODY)) > 0 {
+        config_error("The configuration file substitutes something that is not constant for the constant ", ld(d + resolve.F_NAME), "");
+    }
+}
+
+fn search() {
+    @unsafe {
+        read_config();
+        WORK = W_ASSUME;
+        let mut i: i64 = 0;
+        while i < cnt(resolve.ASSUMES) {
+            WHICH = at(resolve.ASSUMES, i);
+            if check(WHICH) == FALSE {
+                say("Error: Assumption "); resolve.say_place(WHICH); say(" is false.\n");
+                quit(10);
+            }
+            i = i + 1;
+        }
+        show_shapes.start(INITS, ACTION, INVARIANTS, CONSTRAINTS);
+        no_states();
+        say("Computing initial states...\n");
+        eval.FIRST = INITS;
+        // The one place that chooses between the engine and the path below. The engine comes back only when
+        // it cannot run here.
+        let f: fn() -> i64 = ENGINE;
+        // For a property of whole behaviours a state is not enough when states have keys, see live.blood.
+        if !(live.ON && (KEYED || config.SYMMETRY != 0)) { f(); }
+        eval.EMIT = arrived;
+        let start: i64 = eval.area();
+        if cnt(INITS) > 0 {
+            WORK = W_STATE;
+            eval.look_at(ROW, UNSET, 1);
+            eval.run_all(INITS);
+        }
+        initial_done();
+        LEVEL = 1;
+        let label: i64 = if live.ON { grab(live.WORDS) } else { 0 };
+        let mut edge: i64 = COUNT;
+        while HEAD < COUNT {
+            if HEAD == edge { LEVEL = LEVEL + 1; edge = COUNT; }
+            copy(working_row(HEAD), ROW);
+            clear(NEXT);
+            eval.look_at(ROW, NEXT, 0);
+            eval.area_back(start);
+            TAKEN = HEAD + 1;
+            FOLLOWERS = 0;
+            FRESH = 0;
+            if live.ON { live.begin_source(); }
+            eval.run(ACTION, 0);
+            if FOLLOWERS == 0 && DEADLOCK == 1 { deadlocked(); }
+            if live.ON { WORK = W_LIVE; live.close(ROW, label); live.end_edges(label); WORK = W_STATE; }
+            count_degree();
+            HEAD = HEAD + 1;
+        }
+        completed();
+    }
+}
+
+pub static mut ENGINE: fn() -> i64 = nothing;
+
+// An empty store, also after another search.
+pub fn no_states() {
+    @unsafe {
+        STATES = arr(65536); SHAPES = arr(8192); PARENT = arr(8192); KEYS = arr(0); DEGREES = arr(512);
+        TAB = mem.pages(8192 * 8);
+        MASK = 8191;
+        COUNT = 0;
+    }
+}
+
+static mut INITIALS: i64 = 0;   // how many different initial states there are
+static mut INITIALLY_MADE: i64 = 0; // the same with those that came up again
+pub fn initial_done() {
+    @unsafe {
+        INITIALS = COUNT; INITIALLY_MADE = GENERATED;
+        say("Finished computing initial states: "); num(GENERATED);
+        if GENERATED != COUNT { say(" states generated, with "); num(COUNT); say(" of them distinct.\n"); }
+        else { say(if COUNT == 1 { " distinct state generated.\n" } else { " distinct states generated.\n" }); }
+        if cnt(INITS) > 0 && ACTION == 0 {
+            say("Error: No next state actions defined to generate successor states from.\n");
+            quit(75);
+        }
+    }
+}
+
+pub fn completed() {
+    @unsafe {
+        if live.ON && live.check(COUNT, INITIALS) { report_loop(); }
+        say("Model checking completed. No error has been found.\n");
+        show_counts();
+        show_degrees();
+    }
+}

@@ -1,0 +1,474 @@
+// Temporal formulas, as live.blood hands them over: what TLC does to them before it looks at any state. Its classes are
+// LiveExprNode and those below it, and the steps are those of Liveness.processLiveness. The order in which things come
+// out is TLC's too, because an error in a predicate depends on what is worked out before it.
+//
+// A formula is [kind, what, level, 1 when an action is in it, number, next in its chain]. A list is [count, items...].
+
+mod mem;
+use mem.{ld, st, grab, arr, cnt, at, put, add, cut, say, quit};
+
+pub const BOOL: i64 = 1;    // what: 1 or 0
+pub const STATE: i64 = 2;   // what: the place where the predicate stands. Two places are never the same, as in TLC
+pub const ACTION: i64 = 3;  // the same for an action
+pub const NOT: i64 = 4;     // what: a formula
+pub const AND: i64 = 5;     // what: a list
+pub const OR: i64 = 6;
+pub const ALL: i64 = 7;     // []
+pub const EV: i64 = 8;      // <>
+pub const NEXT: i64 = 9;    // only in a tableau
+pub const STRONG: i64 = 10; // SF_v(A), what: [2, ENABLED <<A>>_v, <<A>>_v]. TLC writes <>[]~a \/ []<>b, which doubles the branches
+
+pub fn kind(l: i64) -> i64 { ld(l) }
+pub fn what(l: i64) -> i64 { ld(l + 8) }
+pub fn level(l: i64) -> i64 { ld(l + 16) }
+pub fn acts(l: i64) -> bool { ld(l + 24) == 1 }
+pub fn count(l: i64) -> i64 { ld(ld(l + 8)) }
+pub fn part(l: i64, i: i64) -> i64 { ld(ld(l + 8) + 8 + i * 8) }
+
+fn make(k: i64, x: i64, level: i64, acts: i64) -> i64 {
+    let r: i64 = grab(6);
+    st(r, k); st(r + 8, x); st(r + 16, level); st(r + 24, acts);
+    r
+}
+pub fn constant(b: bool) -> i64 { make(BOOL, if b { 1 } else { 0 }, 0, 0) }
+pub fn predicate(place: i64) -> i64 { make(STATE, place, 1, 0) }
+pub fn action(place: i64) -> i64 { make(ACTION, place, 2, 1) }
+pub fn negation(x: i64) -> i64 { make(NOT, x, level(x), ld(x + 24)) }
+pub fn always(x: i64) -> i64 { make(ALL, x, 3, ld(x + 24)) }
+pub fn eventually(x: i64) -> i64 { make(EV, x, 3, ld(x + 24)) }
+pub fn strong(enabled: i64, step: i64) -> i64 { make(STRONG, two(enabled, step), 3, 1) }
+fn next(x: i64) -> i64 { make(NEXT, x, 2, ld(x + 24)) }
+fn two(x: i64, y: i64) -> i64 { let r: i64 = grab(3); st(r, 2); st(r + 8, x); st(r + 16, y); r }
+
+// Lists are made on a stack: begin, give for each item, and taken.
+static mut GIVEN: i64 = 0;
+pub fn begin() -> i64 { @unsafe { if GIVEN == 0 { GIVEN = arr(0); } cnt(GIVEN) } }
+pub fn give(x: i64) { @unsafe { add(GIVEN, x); } }
+pub fn taken(from: i64) -> i64 {
+    @unsafe {
+        let n: i64 = cnt(GIVEN) - from;
+        let r: i64 = grab(n + 1);
+        st(r, n);
+        let mut i: i64 = 0;
+        while i < n { st(r + 8 + i * 8, at(GIVEN, from + i)); i = i + 1; }
+        cut(GIVEN, from);
+        r
+    }
+}
+pub fn was_given(x: i64, from: i64) -> bool { @unsafe { let mut i: i64 = from; while i < cnt(GIVEN) { if same(at(GIVEN, i), x) { return true; } i = i + 1; } false } }
+// A part of a conjunction that is one itself gives its own parts.
+pub fn give_flat(k: i64, x: i64) {
+    if x == 0 { return; }
+    if kind(x) != k { give(x); return; }
+    let mut i: i64 = 0;
+    while i < count(x) { give_flat(k, part(x, i)); i = i + 1; }
+}
+pub fn joined(k: i64, list: i64) -> i64 {
+    let mut l: i64 = 0; let mut a: i64 = 0;
+    let mut i: i64 = 1;
+    while i <= ld(list) { let x: i64 = ld(list + i * 8); if level(x) > l { l = level(x); } if acts(x) { a = 1; } i = i + 1; }
+    make(k, list, l, a)
+}
+pub fn either(x: i64, y: i64) -> i64 { joined(OR, two(x, y)) }
+pub fn both(x: i64, y: i64) -> i64 { joined(AND, two(x, y)) }
+
+// ---------- normal form ----------
+
+pub fn is_false(l: i64) -> bool { kind(l) == BOOL && what(l) == 0 }
+fn other(k: i64) -> i64 { if k == AND { OR } else if k == OR { AND } else if k == ALL { EV } else { ALL } }
+
+// The same formula, or its negation, with ~ only before predicates and actions.
+pub fn pushed(l: i64, negated: bool) -> i64 {
+    let k: i64 = kind(l);
+    if k == NOT { return pushed(what(l), !negated); }
+    if k == BOOL { return if negated { constant(what(l) == 0) } else { l }; }
+    if k == STATE || k == ACTION { return if negated { negation(l) } else { l }; }
+    if k == ALL { let x: i64 = pushed(what(l), negated); return if negated { eventually(x) } else { always(x) }; }
+    if k == EV { let x: i64 = pushed(what(l), negated); return if negated { always(x) } else { eventually(x) }; }
+    if k == STRONG {
+        if !negated { return l; }
+        return both(always(eventually(part(l, 0))), eventually(always(negation(part(l, 1)))));
+    }
+    let to: i64 = if negated { other(k) } else { k };
+    let from: i64 = begin();
+    let mut i: i64 = 0;
+    while i < count(l) { give_flat(to, pushed(part(l, i), negated)); i = i + 1; }
+    joined(to, taken(from))
+}
+
+pub fn simple(l: i64) -> i64 {
+    let k: i64 = kind(l);
+    if k == ALL || k == EV {
+        let mut x: i64 = simple(what(l));
+        if kind(x) == k { x = what(x); }
+        return if k == ALL { always(x) } else { eventually(x) };
+    }
+    if k != AND && k != OR { return l; }
+    let from: i64 = begin();
+    let mut i: i64 = 0;
+    while i < count(l) {
+        let x: i64 = simple(part(l, i));
+        if kind(x) != BOOL { give_flat(k, x); }
+        else if (what(x) == 0) == (k == AND) { taken(from); return x; }
+        i = i + 1;
+    }
+    let list: i64 = taken(from);
+    if ld(list) == 0 { return constant(k == AND); }
+    if ld(list) == 1 { return ld(list + 8); }
+    joined(k, list)
+}
+
+const MOST_BRANCHES: i64 = 100000;
+pub fn too_large() { say("Error: unsupported: a temporal formula with too many cases\n"); quit(75); }
+
+fn again_and_again(l: i64) -> i64 { if kind(l) == ALL && kind(what(l)) == EV { what(what(l)) } else { 0 } }
+
+// The disjunctive normal form. []<>p \/ []<>q becomes []<>(p \/ q).
+pub fn normal(l: i64) -> i64 {
+    let k: i64 = kind(l);
+    let mut i: i64 = 0;
+    if k == OR {
+        let from: i64 = begin();
+        while i < count(l) { give_flat(OR, normal(part(l, i))); i = i + 1; }
+        let list: i64 = taken(from);
+        i = 1;
+        while i <= ld(list) { give_flat(OR, again_and_again(ld(list + i * 8))); i = i + 1; }
+        let often: i64 = taken(from);
+        i = 1;
+        while i <= ld(list) { if again_and_again(ld(list + i * 8)) == 0 { give(ld(list + i * 8)); } i = i + 1; }
+        if ld(often) == 1 { give(always(eventually(ld(often + 8)))); }
+        if ld(often) > 1 { give(always(eventually(joined(OR, often)))); }
+        return joined(OR, taken(from));
+    }
+    if k != AND { return l; }
+    let from: i64 = begin();
+    let mut total: i64 = 1;
+    while i < count(l) {
+        let x: i64 = normal(part(l, i));
+        let mut j: i64 = 0;
+        if kind(x) == AND { while j < count(x) { give(part(x, j)); j = j + 1; } }
+        else { give(x); if kind(x) == OR { total = total * count(x); } }
+        if total > MOST_BRANCHES { too_large(); }
+        i = i + 1;
+    }
+    let list: i64 = taken(from);
+    if total == 1 { return joined(AND, list); }
+    let cases: i64 = begin();
+    let mut c: i64 = 0;
+    while c < total {
+        let one: i64 = begin();
+        let mut each: i64 = total;
+        i = 1;
+        while i <= ld(list) {
+            let x: i64 = ld(list + i * 8);
+            if kind(x) == OR { each = each / count(x); give_flat(AND, part(x, (c / each) % count(x))); } else { give_flat(AND, x); }
+            i = i + 1;
+        }
+        give(joined(AND, taken(one)));
+        c = c + 1;
+    }
+    joined(OR, taken(cases))
+}
+
+// Without conjunctions and disjunctions of one part.
+pub fn flat(l: i64) -> i64 {
+    let k: i64 = kind(l);
+    if k == ALL { return always(flat(what(l))); }
+    if k == EV { return eventually(flat(what(l))); }
+    if k != AND && k != OR { return l; }
+    if count(l) == 1 { return flat(part(l, 0)); }
+    let from: i64 = begin();
+    let mut i: i64 = 0;
+    while i < count(l) { give_flat(k, flat(part(l, i))); i = i + 1; }
+    joined(k, taken(from))
+}
+
+// What a conjunct of a branch is: something that holds in every step from one on, again and again of a state or of a
+// step, strong fairness, or a formula for the tableau. The first three give what stands behind <>[] or []<>.
+pub const ENDS_IN: i64 = 0; pub const OFTEN_STATE: i64 = 1; pub const OFTEN_STEP: i64 = 2; pub const FAIR: i64 = 3; pub const TEMPORAL: i64 = 4;
+pub fn sort_of(l: i64) -> i64 {
+    if kind(l) == STRONG { return FAIR; }
+    if kind(l) == EV && kind(what(l)) == ALL && level(what(what(l))) < 3 { return ENDS_IN; }
+    if kind(l) == ALL && kind(what(l)) == EV && level(what(what(l))) < 2 { return OFTEN_STATE; }
+    if kind(l) == ALL && kind(what(l)) == EV && level(what(what(l))) == 2 { return OFTEN_STEP; }
+    if acts(l) { say("Error: Temporal formulas containing actions must be of forms <>[]A or []<>A.\n"); quit(255); }
+    TEMPORAL
+}
+// The conjuncts of one sort.
+pub fn sorted(l: i64, sort: i64) -> i64 {
+    let from: i64 = begin();
+    let mut i: i64 = 0;
+    while i < (if kind(l) == AND { count(l) } else { 1 }) {
+        let x: i64 = if kind(l) == AND { part(l, i) } else { l };
+        if sort_of(x) == sort { give(if sort < FAIR { what(what(x)) } else { x }); }
+        i = i + 1;
+    }
+    taken(from)
+}
+
+// Whether two formulas are written the same way at the same places.
+pub fn same(a: i64, b: i64) -> bool {
+    if a == b { return true; }
+    if a == 0 || b == 0 || kind(a) != kind(b) { return false; }
+    let k: i64 = kind(a);
+    if k == BOOL || k == STATE || k == ACTION { return what(a) == what(b); }
+    if k != AND && k != OR && k != STRONG { return same(what(a), what(b)); }
+    if count(a) != count(b) { return false; }
+    let mut i: i64 = 0;
+    while i < count(a) { if !same(part(a, i), part(b, i)) { return false; } i = i + 1; }
+    true
+}
+
+// ---------- the tableau ----------
+
+// The tableau of Manna and Pnueli. A node is a set of formulas that hold together, and an edge leads to what they ask of the
+// next state. A behaviour satisfies the formula when it has a way through the tableau, the predicates of each node hold in
+// its state, and no <>p stays a promise.
+
+// Here two formulas are the same only when they are one object.
+const HEADS: i64 = 4096;
+static mut CHAINS: i64 = 0;
+static mut MET: i64 = 0;
+fn chain_of(l: i64) -> i64 {
+    let k: i64 = kind(l);
+    let mut h: i64 = k * 31;
+    if k == BOOL || k == STATE { h = h + what(l); }
+    else if k == AND || k == OR { h = h + ld(part(l, 0) + 32) * 7; }     // met compares the second half
+    else { h = h + ld(what(l) + 32) * 5; }
+    @unsafe { CHAINS + (h % HEADS) * 8 }
+}
+fn met(l: i64) -> i64 {
+    @unsafe {
+        if CHAINS == 0 { CHAINS = grab(HEADS); }
+        let head: i64 = chain_of(l);
+        let mut x: i64 = ld(head);
+        while x != 0 {
+            if kind(x) == kind(l) {
+                if kind(l) == AND || kind(l) == OR { if part(x, 0) == part(l, 0) && part(x, 1) == part(l, 1) { return x; } }
+                else if what(x) == what(l) { return x; }
+            }
+            x = ld(x + 40);
+        }
+        MET = MET + 1;
+        st(l + 32, MET); st(l + 40, ld(head)); st(head, l);
+        l
+    }
+}
+
+// Conjunctions and disjunctions in halves, and every formula once.
+fn halved(l: i64) -> i64 {
+    let k: i64 = kind(l);
+    if k == BOOL || k == STATE { return met(if k == BOOL { constant(what(l) == 1) } else { predicate(what(l)) }); }
+    if k == NOT { return met(negation(halved(what(l)))); }
+    if k == ALL { return met(always(halved(what(l)))); }
+    if k == EV { return met(eventually(halved(what(l)))); }
+    halves(l, 0, count(l))
+}
+fn halves(l: i64, from: i64, to: i64) -> i64 {
+    if to - from == 1 { return halved(part(l, from)); }
+    let middle: i64 = from + (to - from) / 2;
+    let x: i64 = halves(l, from, middle);
+    let y: i64 = halves(l, middle, to);
+    met(joined(kind(l), two(x, y)))
+}
+
+fn has(list: i64, x: i64) -> bool {
+    let mut i: i64 = ld(list);
+    while i > 0 { if ld(list + i * 8) == x { return true; } i = i - 1; }
+    false
+}
+fn added(list: i64, x: i64) -> i64 {
+    let n: i64 = ld(list);
+    let r: i64 = grab(n + 2);
+    st(r, n + 1);
+    let mut i: i64 = 1;
+    while i <= n { st(r + i * 8, ld(list + i * 8)); i = i + 1; }
+    st(r + (n + 1) * 8, x);
+    r
+}
+
+fn consistent(list: i64) -> bool {
+    let mut i: i64 = 1;
+    while i <= ld(list) {
+        let x: i64 = ld(list + i * 8);
+        if kind(x) == NOT && has(list, what(x)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// [a, b, c]: a holds when b and c do, or, behind the count of those, when one of them does.
+static mut TRIPLES: i64 = 0;
+static mut ALPHAS: i64 = 0;
+fn give_triple(x: i64) {
+    let k: i64 = kind(x);
+    let split: bool = k == AND || k == OR;
+    give(x); give(if split { part(x, 0) } else { what(x) }); give(if split { part(x, 1) } else { met(next(x)) });
+}
+fn give_triples(l: i64, alphas: bool) {
+    let k: i64 = kind(l);
+    if k == AND || k == ALL { if alphas { give_triple(l); } }
+    if k == OR || k == EV { if !alphas { give_triple(l); } }
+    if k == AND || k == OR { give_triples(part(l, 1), alphas); give_triples(part(l, 0), alphas); }
+    else if k != BOOL && k != STATE { give_triples(what(l), alphas); }
+}
+fn find_triples(list: i64) {
+    @unsafe {
+        let from: i64 = begin();
+        let mut i: i64 = ld(list);
+        while i > 0 { give_triples(ld(list + i * 8), true); i = i - 1; }
+        ALPHAS = (cnt(GIVEN) - from) / 3;
+        i = ld(list);
+        while i > 0 { give_triples(ld(list + i * 8), false); i = i - 1; }
+        TRIPLES = taken(from);
+    }
+}
+fn triple(i: i64, j: i64) -> i64 { ld(@unsafe { TRIPLES } + 8 + (3 * i + j) * 8) }
+
+// Gives all nodes that hold the formulas of a list.
+fn close(terms: i64) {
+    if !consistent(terms) { return; }
+    let mut t: i64 = terms;
+    let mut i: i64 = 1;
+    while i <= ld(t) {
+        let x: i64 = ld(t + i * 8);
+        if kind(x) == ALL || kind(x) == AND {
+            let a: i64 = if kind(x) == ALL { what(x) } else { part(x, 0) };
+            let b: i64 = if kind(x) == ALL { met(next(x)) } else { part(x, 1) };
+            let had: bool = has(t, a);
+            if !had { t = added(t, a); }
+            if !has(t, b) { t = added(t, b); }
+        }
+        i = i + 1;
+    }
+    let mut done: bool = false;
+    while !done {
+        done = true;
+        i = 0;
+        while i < @unsafe { ALPHAS } {
+            if has(t, triple(i, 1)) && has(t, triple(i, 2)) && !has(t, triple(i, 0)) { t = added(t, triple(i, 0)); done = false; }
+            i = i + 1;
+        }
+    }
+    if ld(t) > ld(terms) && !consistent(t) { return; }
+    i = 1;
+    while i <= ld(t) {
+        let x: i64 = ld(t + i * 8);
+        if kind(x) == EV || kind(x) == OR {
+            let a: i64 = if kind(x) == EV { what(x) } else { part(x, 0) };
+            let b: i64 = if kind(x) == EV { met(next(x)) } else { part(x, 1) };
+            if !has(t, a) && !has(t, b) {
+                let from: i64 = begin();
+                close(added(t, a));
+                let first: i64 = taken(from);
+                close(added(t, b));
+                let second: i64 = taken(from);
+                // One that both give comes where the second gives it.
+                i = 1;
+                while i <= ld(first) { if !has_node(second, ld(first + i * 8)) { give(ld(first + i * 8)); } i = i + 1; }
+                i = 1;
+                while i <= ld(second) { give(ld(second + i * 8)); i = i + 1; }
+                return;
+            }
+        }
+        i = i + 1;
+    }
+    i = @unsafe { ALPHAS };
+    while i < ld(@unsafe { TRIPLES }) / 3 {
+        if (has(t, triple(i, 1)) || has(t, triple(i, 2))) && !has(t, triple(i, 0)) { close(added(t, triple(i, 0))); return; }
+        i = i + 1;
+    }
+    give(t);
+}
+fn same_set(a: i64, b: i64) -> bool {
+    if ld(a) != ld(b) { return false; }
+    let mut i: i64 = 1;
+    while i <= ld(a) { if !has(b, ld(a + i * 8)) { return false; } i = i + 1; }
+    true
+}
+fn has_node(list: i64, t: i64) -> bool {
+    let mut i: i64 = 1;
+    while i <= ld(list) { if same_set(ld(list + i * 8), t) { return true; } i = i + 1; }
+    false
+}
+fn closure(terms: i64) -> i64 { find_triples(terms); let from: i64 = begin(); close(terms); taken(from) }
+
+// A tableau is [its nodes, how many of them are first, the promises]. A node is [its formulas, those about one state, the
+// numbers of the next ones].
+pub const NODE_TERMS: i64 = 0; pub const NODE_TESTS: i64 = 8; pub const NODE_NEXT: i64 = 16;
+const MOST_NODES: i64 = 20000;
+static mut NODES: i64 = 0;
+fn new_node(t: i64) -> i64 {
+    @unsafe {
+        let r: i64 = grab(3);
+        st(r, t);
+        let from: i64 = begin();
+        let mut i: i64 = 1;
+        while i <= ld(t) { if level(ld(t + i * 8)) < 2 { give(ld(t + i * 8)); } i = i + 1; }
+        st(r + NODE_TESTS, taken(from));
+        if cnt(NODES) == MOST_NODES { too_large(); }
+        add(NODES, r);
+        cnt(NODES) - 1
+    }
+}
+fn number_of(t: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(NODES) { if same_set(ld(at(NODES, i)), t) { return i; } i = i + 1; }
+        new_node(t)
+    }
+}
+
+static mut PROMISES: i64 = 0;
+fn find_promises(l: i64) {
+    let k: i64 = kind(l);
+    if k == BOOL || k == STATE { return; }
+    if k == EV { @unsafe { if !has(PROMISES, l) { PROMISES = added(PROMISES, l); } } }
+    if k == AND || k == OR { find_promises(part(l, 0)); find_promises(part(l, 1)); } else { find_promises(what(l)); }
+}
+
+pub fn tableau(formula: i64) -> i64 {
+    @unsafe {
+        if NODES == 0 { NODES = arr(0); }
+        cut(NODES, 0);
+        let f: i64 = halved(formula);
+        let mut list: i64 = closure(added(grab(1), f));
+        let mut i: i64 = 1;
+        while i <= ld(list) { new_node(ld(list + i * 8)); i = i + 1; }
+        let first: i64 = cnt(NODES);
+        i = 0;
+        while i < cnt(NODES) {
+            let n: i64 = at(NODES, i);
+            let from: i64 = begin();
+            let mut j: i64 = 1;
+            while j <= ld(ld(n)) { let x: i64 = ld(ld(n) + j * 8); if kind(x) == NEXT { give(what(x)); } j = j + 1; }
+            list = closure(taken(from));
+            let to: i64 = begin();
+            j = 1;
+            while j <= ld(list) { give(number_of(ld(list + j * 8))); j = j + 1; }
+            st(n + NODE_NEXT, taken(to));
+            i = i + 1;
+        }
+        let from: i64 = begin();
+        i = 0;
+        while i < cnt(NODES) { give(at(NODES, i)); i = i + 1; }
+        PROMISES = grab(1);
+        find_promises(f);
+        let r: i64 = grab(3);
+        st(r, taken(from)); st(r + 8, first); st(r + 16, PROMISES);
+        r
+    }
+}
+pub fn has_box(l: i64) -> bool {
+    let k: i64 = kind(l);
+    if k == BOOL || k == STATE { return false; }
+    if k == AND || k == OR { return has_box(part(l, 0)) || has_box(part(l, 1)); }
+    k == ALL || has_box(what(l))
+}
+// Whether a node keeps a promise, or does not make it.
+pub fn keeps(n: i64, promise: i64) -> bool { !has(ld(n), promise) || has(ld(n), what(promise)) }
+// Whether every behaviour goes on from node i of a tableau: nothing is asked of it.
+pub fn accepts(nodes: i64, i: i64) -> bool {
+    let n: i64 = ld(nodes + 8 + i * 8);
+    ld(ld(n)) == 0 && ld(ld(n + NODE_NEXT)) == 1 && ld(ld(n + NODE_NEXT) + 8) == i
+}

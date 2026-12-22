@@ -1,0 +1,351 @@
+// Operators that use themselves as functions of generated code. An argument and the result are written as the leaves of
+// a description, each in a word of memory, and the function returns 1 when it asks, which its caller then does too.
+//
+// Which values an argument or the result can have is found by writing the function without keeping it, until nothing
+// grows any more: a call inside it adds what it passes, and gives what is known of the result so far. What keeps
+// growing becomes any number, or a held value. How deep the calls go is counted, and the code asks when that is too deep.
+
+mod mem;
+mod ctx;
+mod parse;
+mod resolve;
+mod infer;
+mod value;
+mod search;
+mod drive;
+mod shape;
+mod tape;
+mod x64;
+mod code;
+mod seqs;
+mod tables;
+mod recall;
+use mem.{ld, st, grab, cnt, at, add, cut};
+use parse.{kind, na, nb, nn, item, R_CALL, R_LETREF, R_OPER, N_LAMBDA};
+use tape.{int, two};
+use code.{words, opened, a_of, b_of, c_of, part, set_part, is_known, ask_if, KNOWN, NUM, FCN};
+
+const DEEPEST: i64 = 2000;
+const MOST_LEAVES: i64 = 128;       // of all arguments, or of the result
+const MOST_PARAMS: i64 = 8;
+const MOST_ROUNDS: i64 = 16;
+const NUMBERS_GROW: i64 = 3;        // rounds in which a range of numbers may grow before it becomes endless
+const OTHERS_GROW: i64 = 6;         // the same for everything else, which then is held
+const MOST_FUNCTIONS: i64 = 24;     // for one shape of the states
+
+// [definition, 0 the source or 1 an entry, not used, result or 0, address of the arguments, of the result, the word with
+// the address of its code, x64.ROUND when that was written, the bits of a state it reads, forms of the arguments...]
+const F_DEFINITION: i64 = 0; const F_WHICH: i64 = 8; const F_RESULT: i64 = 24; const F_GIVEN: i64 = 32; const F_GIVES: i64 = 40;
+const F_CODE: i64 = 48; const F_ROUND: i64 = 56; const F_READS: i64 = 64; const F_FORMS: i64 = 72;
+static mut FUNCTIONS: i64 = 0; static mut FAILED: i64 = 0;
+static mut SHAPES_OF: i64 = -1;     // code.PREPARED when these were written
+static mut ACTIVE: i64 = 0;         // the function that is being written, and those around it
+static mut GROWN: bool = false; static mut BROKEN: bool = false; static mut TURN: i64 = 0;
+static mut DEPTH: i64 = 0; static mut ENTRY: i64 = 0;       // words in memory: calls inside calls, and the address of the entry that is tested
+
+fn form(f: i64, i: i64) -> i64 { ld(f + F_FORMS + i * 8) }
+fn params(f: i64) -> i64 { ld(ld(f + F_DEFINITION) + resolve.F_COUNT) }
+
+// ---------- forms ----------
+
+fn any_value() -> i64 { let s: i64 = seqs.held_shape(); code.new(code.RAW, 0, s, 1, 1) }
+fn same_form(a: i64, b: i64) -> bool {
+    let s: i64 = tables.shape_for(a);
+    let t: i64 = tables.shape_for(b);
+    s != 0 && t != 0 && tables.shape_id(s) == tables.shape_id(t)
+}
+// A form has no operations, and who opens a small set or goes through the bits of one reads them. So it gets some, of which nothing
+// is known. This leaves its parts as they are when they are no such set.
+fn with_operations(t: i64) -> i64 {
+    if !code.is_small(t) && ld(t) != code.BITS { return t; }
+    let n: i64 = c_of(t);
+    let d: i64 = code.new(ld(t), 0, b_of(t), n, n);
+    let o: i64 = tape.emit(tape.AT, int(@unsafe { DEPTH }), 0, 0);
+    let mut i: i64 = 0;
+    while i < n { set_part(d, i, o); i = i + 1; }
+    d
+}
+// A form for the values of the form x and for the value y. What has grown for too many turns gets room for everything.
+fn wider(x: i64, y: i64) -> i64 {
+    let a: i64 = opened(with_operations(x));
+    let b: i64 = opened(y);
+    if a == 0 || b == 0 { return 0; }
+    if ld(a) == FCN && ld(b) == FCN && b_of(a) == b_of(b) && c_of(a) > 0 {
+        let n: i64 = c_of(a);
+        let f: i64 = code.new(FCN, 0, b_of(a), n, n);
+        let mut i: i64 = 0;
+        while i < n { let p: i64 = wider(part(a, i), part(b, i)); if p == 0 { return 0; } set_part(f, i, p); i = i + 1; }
+        return f;
+    }
+    if ld(b) == code.POWERS { return 0; }
+    let c: i64 = if ld(b) == code.RANGE { code.listed(b) } else { b };
+    if c == 0 { return 0; }
+    let t: i64 = code.either(a, c);
+    if t == 0 || ld(t) != code.RAW && tables.shape_for(t) == 0 { return any_value(); }
+    if @unsafe { TURN } < NUMBERS_GROW || same_form(t, a) { return t; }
+    if ld(t) == NUM && code.numbers_only(a) {
+        return code.new(NUM, 0, if b_of(t) < code.lowest(a) { code.LOWEST } else { b_of(t) }, if c_of(t) > code.highest(a) { code.HIGHEST } else { c_of(t) }, 0);
+    }
+    if @unsafe { TURN } < OTHERS_GROW { t } else { any_value() }
+}
+// The same in memory that lasts. It is not opened, because a row that is opened is no form.
+fn lasting(d: i64) -> i64 {
+    let n: i64 = if ld(d) == FCN { c_of(d) } else { 0 };
+    let c: i64 = grab(code.DESCRIPTION + n);
+    let mut i: i64 = 0;
+    while i < code.DESCRIPTION { st(c + i * 8, ld(d + i * 8)); i = i + 1; }
+    i = 0;
+    while i < n { let p: i64 = lasting(part(d, i)); set_part(c, i, p); i = i + 1; }
+    c
+}
+
+// ---------- a call ----------
+
+// code.N with the names code.E. Returns the description of its value, or 0 without an ask when this is no function.
+fn called() -> i64 {
+    @unsafe {
+        let n: i64 = code.N; let e: i64 = code.E;
+        if SHAPES_OF != code.PREPARED { SHAPES_OF = code.PREPARED; cut(FUNCTIONS, 0); cut(FAILED, 0); }
+        let m: i64 = code.mark();
+        let d: i64 = call(n, e);
+        if d == 0 && !(ACTIVE != 0 && !code.LIVE && !code.ASKING) { code.undo(m); }
+        d
+    }
+}
+fn has_failed(d: i64) -> bool { @unsafe { let mut i: i64 = 0; while i < cnt(FAILED) { if at(FAILED, i) == d { return true; } i = i + 1; } } false }
+// Whether the body of a definition only sees its parameters
+fn stands_alone(d: i64) -> bool {
+    let mut left: i64 = infer.look(ld(d + resolve.F_BODY)) & infer.NAMES;
+    let mut i: i64 = 0;
+    while i < ld(d + resolve.F_COUNT) { left = left & (infer.name_bit(item(ld(d + resolve.F_PARAMS), 2 * i)) ^ -1); i = i + 1; }
+    left == 0
+}
+// Which state the variables are read from that a text names: 0 the source, 1 an entry, or -1 when they have other values here
+fn state_read(d: i64) -> i64 {
+    @unsafe {
+        let t: i64 = recall.text_of(ld(d + resolve.F_BODY));
+        if ld(t + 24) == 1 || ld(t + 16) != 0 { return -1; }
+        let mut which: i64 = -1;
+        let mut v: i64 = 0;
+        while v < search.VARS {
+            if ((ld(t + 8) >> v) & 1) == 1 {
+                let x: i64 = if code.PRIMED || code.INITIALLY { 0 } else { ld(code.CUR + v * 8) };
+                if x == 0 || ld(x) != code.PART || b_of(x) != ld(drive.ROOTS + v * 8) || which >= 0 && which != a_of(x) { return -1; }
+                which = a_of(x);
+            }
+            v = v + 1;
+        }
+        if which < 0 { 0 } else { which }
+    }
+}
+fn call(n: i64, e: i64) -> i64 {
+    @unsafe {
+        let d: i64 = na(n);
+        let k: i64 = nn(n);
+        if ld(d + resolve.F_BODY) == 0 || k == 0 || k > MOST_PARAMS || search.VARS > 62 || has_failed(d) || !stands_alone(d) { return 0; }
+        let which: i64 = state_read(d);
+        if which < 0 { return 0; }
+        // One inside another may only call itself or one that is done.
+        let mut f: i64 = ACTIVE;
+        if f != 0 && ld(f + F_DEFINITION) != d {
+            let mut i: i64 = 0;
+            while i < cnt(FUNCTIONS) { if ld(at(FUNCTIONS, i) + F_DEFINITION) == d && ld(at(FUNCTIONS, i) + F_ROUND) < 0 { return 0; } i = i + 1; }
+            f = 0;
+        }
+        let given: i64 = words(k);
+        let mut i: i64 = 0;
+        while i < k {
+            let a: i64 = item(nb(n), i);
+            if kind(a) == R_OPER || kind(a) == N_LAMBDA { return 0; }
+            let x: i64 = opened(code.eval_at(a, e));
+            if x == 0 { return 0; }
+            st(given + i * 8, x);
+            i = i + 1;
+        }
+        if f != 0 {
+            // A call of itself: what it passes has to have room, and the result is what is known so far.
+            i = 0;
+            while i < k {
+                let t: i64 = wider(form(f, i), ld(given + i * 8));
+                if t == 0 { BROKEN = true; return 0; }
+                if !same_form(t, form(f, i)) { st(f + F_FORMS + i * 8, t); GROWN = true; }
+                i = i + 1;
+            }
+            // Nothing is known yet of what it gives, so this way is not followed any further.
+            if ld(f + F_RESULT) == 0 { GROWN = true; code.LIVE = false; code.ASKING = false; return 0; }
+        } else {
+            f = function_for(d, k, which, given);
+            if f == 0 { return 0; }
+        }
+        write_call(f, k, given)
+    }
+}
+fn write_call(f: i64, k: i64, given: i64) -> i64 {
+    @unsafe {
+        let ops: i64 = words(MOST_LEAVES + 1);
+        let mut c: i64 = 0;
+        let mut i: i64 = 0;
+        while i < k {
+            let l: i64 = code.leaves_of(ld(given + i * 8), form(f, i));
+            if l == 0 { return 0; }
+            let m: i64 = code.leaf_total(form(f, i));
+            if c + m > MOST_LEAVES { BROKEN = true; return 0; }
+            let mut j: i64 = 0;
+            while j < m { st(ops + c * 8, ld(l + j * 8)); c = c + 1; j = j + 1; }
+            i = i + 1;
+        }
+        code.flush();
+        i = 0;
+        while i < c { tape.emit(tape.PUT, int(ld(f + F_GIVEN)), ld(ops + i * 8), i * 8); i = i + 1; }
+        if ACTIVE == 0 { tape.emit(tape.PUT, int(DEPTH), int(0), 0); }
+        if ld(f + F_WHICH) == 1 && ACTIVE == 0 { tape.emit(tape.PUT, int(ENTRY), code.ENTRY_AT, 0); }
+        code.EFFECTS = code.EFFECTS + 1; code.QUESTIONS = code.QUESTIONS + 1; code.CUT_OFF = true;
+        if ld(f + F_READS) != 0 { code.note_reads(ld(f + F_READS)); }
+        ask_if(tape.NE, tape.emit(tape.CODE_CALL, 0, 0, ld(f + F_CODE)), int(0), code.Q_DEEP);
+        if !code.LIVE { return 0; }
+        let r: i64 = ld(f + F_RESULT);
+        let m: i64 = code.leaf_total(r);
+        let values: i64 = words(m + 1);
+        i = 0;
+        while i < m { st(values + i * 8, tape.emit(tape.AT, int(ld(f + F_GIVES)), 0, i * 8)); i = i + 1; }
+        code.built_from(r, values)
+    }
+}
+
+// ---------- a function ----------
+
+// One that has been written for the same definition and has room for these arguments, or a new one. 0 when there is none.
+fn function_for(d: i64, k: i64, which: i64, given: i64) -> i64 {
+    @unsafe {
+        let turn: i64 = TURN;
+        TURN = 0;
+        let mut i: i64 = 0;
+        while i < cnt(FUNCTIONS) {
+            let f: i64 = at(FUNCTIONS, i);
+            if ld(f + F_DEFINITION) == d && ld(f + F_WHICH) == which && ld(f + F_ROUND) >= 0 {
+                let mut j: i64 = 0;
+                while j < k { let t: i64 = wider(form(f, j), ld(given + j * 8)); if t == 0 || !same_form(t, form(f, j)) { j = k + 1; } j = j + 1; }
+                if j == k { TURN = turn; return if written(f) { f } else { 0 }; }
+            }
+            i = i + 1;
+        }
+        TURN = turn;
+        // Each function inside another takes a list of its own.
+        if cnt(FUNCTIONS) >= MOST_FUNCTIONS || !tape.may_begin_list() { return 0; }
+        let f: i64 = grab(F_FORMS / 8 + k);
+        st(f, d); st(f + F_WHICH, which); st(f + F_CODE, grab(1)); st(f + F_GIVEN, grab(MOST_LEAVES)); st(f + F_GIVES, grab(MOST_LEAVES));
+        st(f + F_ROUND, -1);
+        i = 0;
+        while i < k { let x: i64 = ld(given + i * 8); let t: i64 = wider(x, x); if t == 0 { return 0; } st(f + F_FORMS + i * 8, t); i = i + 1; }
+        add(FUNCTIONS, f);
+        if find_forms(f) {
+            i = 0;
+            while i < k { st(f + F_FORMS + i * 8, lasting(form(f, i))); i = i + 1; }
+            st(f + F_RESULT, lasting(ld(f + F_RESULT)));
+            st(f + F_ROUND, 0);
+            if written(f) { return f; }
+        }
+        // Its entry stays, with a definition that nobody looks for.
+        if ld(f + F_DEFINITION) != 0 { st(f + F_DEFINITION, 0); add(FAILED, d); }
+        0
+    }
+}
+fn find_forms(f: i64) -> bool {
+    @unsafe {
+        let turn: i64 = TURN; let grown: bool = GROWN; let broken: bool = BROKEN;
+        let mut good: bool = false;
+        BROKEN = false;
+        TURN = 0;
+        while TURN < MOST_ROUNDS && !good && !BROKEN {
+            GROWN = false;
+            write_body(f, false);
+            good = !GROWN && ld(f + F_RESULT) != 0;
+            if !GROWN && !good { BROKEN = true; }
+            TURN = TURN + 1;
+        }
+        good = good && !BROKEN;
+        TURN = turn; GROWN = grown; BROKEN = broken;
+        good
+    }
+}
+// Makes sure that its code is among what is being written.
+fn written(f: i64) -> bool {
+    @unsafe {
+        if !x64.OPEN || ld(f + F_ROUND) == x64.ROUND { return true; }
+        if !tape.may_begin_list() { return false; }
+        let grown: bool = GROWN; let broken: bool = BROKEN; let turn: i64 = TURN;
+        GROWN = false; BROKEN = false; TURN = 0;
+        // Until its code is there nobody else may call it, as when its forms were found. All that a function passes is known by
+        // now. When it grows all the same, because more stands in loops in this round, there is no code, and it is given up.
+        st(f + F_ROUND, -1);
+        write_body(f, true);
+        let good: bool = !GROWN && !BROKEN;
+        GROWN = grown; BROKEN = broken; TURN = turn;
+        if good { st(f + F_ROUND, x64.ROUND); }
+        else { let d: i64 = ld(f + F_DEFINITION); st(f + F_DEFINITION, 0); if d != 0 { add(FAILED, d); } }
+        good
+    }
+}
+// Writes the function into a list of its own. Only when it is kept does it become code.
+fn write_body(f: i64, keep: bool) {
+    @unsafe {
+        let d: i64 = ld(f + F_DEFINITION);
+        let k: i64 = params(f);
+        let outer: i64 = ACTIVE;
+        let place: i64 = code.begin_other(ld(f + F_WHICH));
+        // As in a test, also for a step: what the evaluator cannot work out is undecided, and the function asks. So one function does for both.
+        let testing: bool = code.TESTING;
+        code.TESTING = true;
+        ACTIVE = f;
+        let ask_label: i64 = tape.label();
+        let depth: i64 = tape.emit(tape.AT, int(DEPTH), 0, 0);
+        ask_if(tape.GE, depth, int(DEEPEST), code.Q_DEEP);
+        tape.emit(tape.PUT, int(DEPTH), two(tape.ADD, depth, int(1)), 0);
+        if ld(f + F_WHICH) == 1 { code.ENTRY_AT = tape.emit(tape.AT, int(ENTRY), 0, 0); }
+        let mut e: i64 = 0;
+        let mut c: i64 = 0;
+        let mut i: i64 = 0;
+        while i < k {
+            let m: i64 = code.leaf_total(form(f, i));
+            let ops: i64 = words(m + 1);
+            let mut j: i64 = 0;
+            while j < m && c < MOST_LEAVES { st(ops + j * 8, tape.emit(tape.AT, int(ld(f + F_GIVEN)), 0, c * 8)); c = c + 1; j = j + 1; }
+            if j < m { BROKEN = true; } else { e = code.bind_to(item(ld(d + resolve.F_PARAMS), 2 * i), code.built_from(form(f, i), ops), e); }
+            i = i + 1;
+        }
+        let x: i64 = if BROKEN { 0 } else { opened(code.eval_at(ld(d + resolve.F_BODY), e)) };
+        if x != 0 && code.LIVE { take_result(f, x); }
+        if x != 0 && code.LIVE && keep && !BROKEN && !GROWN {
+            let l: i64 = code.leaves_of(x, ld(f + F_RESULT));
+            code.flush();
+            i = 0;
+            while l != 0 && code.LIVE && i < code.leaf_total(ld(f + F_RESULT)) { tape.emit(tape.PUT, int(ld(f + F_GIVES)), ld(l + i * 8), i * 8); i = i + 1; }
+            if code.LIVE { tape.emit(tape.PUT, int(DEPTH), depth, 0); }
+        }
+        if keep && !BROKEN && !GROWN {
+            code.end_of_function(ask_label);
+            st(f + F_READS, code.reads_of_other());
+            st(ld(f + F_CODE), x64.assemble());
+        }
+        ACTIVE = outer;
+        code.TESTING = testing;
+        code.end_other(place);
+    }
+}
+fn take_result(f: i64, x: i64) {
+    @unsafe {
+        let old: i64 = ld(f + F_RESULT);
+        let t: i64 = wider(if old == 0 { x } else { old }, x);
+        if t == 0 || code.leaf_total(t) > MOST_LEAVES { BROKEN = true; return; }
+        if old == 0 || !same_form(old, t) { st(f + F_RESULT, t); GROWN = true; }
+    }
+}
+
+// After recall.choose().
+pub fn choose() {
+    @unsafe {
+        code.CALLED = called;
+        if FUNCTIONS != 0 { return; }
+        FUNCTIONS = mem.arr(0); FAILED = mem.arr(0); DEPTH = grab(1); ENTRY = grab(1);
+    }
+}

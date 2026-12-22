@@ -1,0 +1,5 @@
+settled: NUM 0..1
+follows: NUM 0..1
+busy: HELD   (finding out more takes too long)
+1 word, 34 bits
+0 times too small

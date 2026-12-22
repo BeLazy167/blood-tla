@@ -1,0 +1,8 @@
+---- MODULE T ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = IF x < 4 THEN x + 1 ELSE 2
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+P == []<>(x = 1)
+====

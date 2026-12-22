@@ -1,0 +1,331 @@
+// Shapes against the value store: what goes into bits comes out again, equal values have equal bits, and a
+// shape that was widened takes the value it refused and everything it took before.
+
+mod mem;
+mod lex;
+mod value;
+mod parse;
+mod resolve;
+mod eval;
+mod shape;
+mod random;
+use mem.{ld, st, grab, say, ch};
+use value.{int, top, push_word, make, show};
+use random.{below, chance};
+
+// Some strings and model values.
+fn string(s: &str) -> i64 { let n: i64 = lex.name(s); lex.meet(n); value.str_of(n) }
+fn model(s: &str) -> i64 { let n: i64 = lex.name(s); lex.meet(n); value.model(n) }
+
+fn domain(k: i64) -> i64 {
+    let t: i64 = top();
+    if k == 0 { push_word(int(1)); push_word(int(2)); push_word(int(3)); }
+    else if k == 1 { push_word(string("a")); push_word(string("b")); }
+    else { push_word(model("p1")); push_word(model("p2")); push_word(model("p3")); push_word(model("p4")); }
+    value.set(t)
+}
+
+fn some_shape(depth: i64) -> i64 {
+    let k: i64 = below(if depth == 0 { 9 } else { 12 });
+    if k == 6 { return shape.subset(numbers(60 + below(197))); }
+    if k == 7 || k == 8 {
+        // Members and elements of up to 64 bits, so that many of these take several words.
+        let e: i64 = some_leaf();
+        let most: i64 = 1 + below(12);
+        let s: i64 = if k == 7 { shape.small(most, e) } else { shape.sequence(most, e) };
+        return if s == 0 { shape.held() } else { s };
+    }
+    if k == 0 { return shape.held(); }
+    if k == 1 { let low: i64 = below(20) - 10; return shape.number(low, low + below(40)); }
+    if k == 2 { return shape.one(domain(below(3))); }
+    if k == 3 { return shape.subset(domain(below(3))); }
+    if k == 4 { return shape.one(numbers(1 + below(9))); }
+    if k == 5 {
+        let s: i64 = shape.sequence(1 + below(4), if chance(2) { shape.one(domain(below(3))) } else { shape.number(0, below(9)) });
+        return if s == 0 { shape.held() } else { s };
+    }
+    shape.function(domain(below(3)), some_shape(depth - 1))
+}
+fn some_leaf() -> i64 {
+    let k: i64 = below(5);
+    if k == 0 { return shape.held(); }
+    if k == 1 { return shape.number(-5, below(100000)); }
+    if k == 2 { return shape.one(domain(below(3))); }
+    if k == 3 { return shape.sequence(2, shape.number(0, 9)); }
+    shape.subset(numbers(1 + below(64)))
+}
+fn numbers(n: i64) -> i64 { let t: i64 = top(); let mut i: i64 = 0; while i < n { push_word(int(i * 3)); i = i + 1; } value.set(t) }
+
+// A value that may or may not fit anything.
+fn some_value(depth: i64) -> i64 {
+    let k: i64 = below(if depth == 0 { 5 } else { 9 });
+    if k < 2 { return int(if chance(3) { below(2147483647) - 1073741824 } else { below(60) - 20 }); }
+    if k == 2 { return value.elem(domain(1), below(2)); }
+    if k == 3 { return value.elem(domain(2), below(4)); }
+    if k == 4 { return if chance(2) { value.TRUE } else { value.EMPTY_TUP }; }
+    let t: i64 = top();
+    let mut n: i64 = below(6);
+    if k < 7 { while n > 0 { let v: i64 = some_value(0); push_word(v); n = n - 1; } return make(value.TUP, t); }
+    let d: i64 = domain(below(3));
+    if k == 7 { return some_subset(if chance(2) { d } else { numbers(200) }); }
+    n = 0;
+    while n < value.size(d) { let v: i64 = some_value(depth - 1); push_word(value.elem(d, n)); push_word(v); n = n + 1; }
+    value.function(t)
+}
+fn some_subset(d: i64) -> i64 {
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < value.size(d) { if chance(2) { push_word(value.elem(d, i)); } i = i + 1; }
+    make(value.SET, t)
+}
+// A value that a shape takes.
+fn fitting(s: i64) -> i64 {
+    let k: i64 = shape.kind(s);
+    if k == shape.HELD { return some_value(1); }
+    if k == shape.NUM { return int(shape.a(s) + below(shape.b(s) - shape.a(s) + 1)); }
+    if k == shape.ONE { return value.elem(shape.a(s), below(shape.b(s))); }
+    if k == shape.BITS { return some_subset(shape.a(s)); }
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    if k == shape.SEQ {
+        let n: i64 = below(shape.a(s) + 1);
+        while i < n { let v: i64 = fitting(shape.b(s)); push_word(v); i = i + 1; }
+        return make(value.TUP, t);
+    }
+    if k == shape.SMALL {
+        let n: i64 = below(shape.a(s) + 1);
+        // Values that TLC cannot compare do not stand in one set.
+        while i < n {
+            let v: i64 = fitting(shape.b(s));
+            let mut good: bool = true;
+            let mut p: i64 = t;
+            while p < top() { if !shape.comparable(ld(p), v) { good = false; } p = p + 8; }
+            if good { push_word(v); }
+            i = i + 1;
+        }
+        return value.set(t);
+    }
+    while i < shape.b(s) { let v: i64 = fitting(shape.part(s, i)); push_word(value.elem(shape.a(s), i)); push_word(v); i = i + 1; }
+    value.function(t)
+}
+
+fn put(roots: i64, v: i64, words: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < 512 { st(words + i * 8, 0); i = i + 1; }
+    shape.encode(ld(roots), v, words)
+}
+fn wrong(what: &str, v: i64) -> bool { say(what); say(": "); show(v); ch(10); false }
+
+// One random shape with values that fit and values that do not.
+pub fn agree(seed: i64) -> bool {
+    random.begin(seed);
+    let roots: i64 = grab(1);
+    st(roots, some_shape(2));
+    let words: i64 = grab(512);
+    let kept: i64 = grab(24);
+    shape.place(roots, 1);
+    let mut i: i64 = 0;
+    while i < 24 {
+        let v: i64 = if i < 16 { fitting(ld(roots)) } else { some_value(2) };
+        let mut tries: i64 = 0;
+        loop {
+            let node: i64 = put(roots, v, words);
+            if node == 0 { break; }
+            if i < 16 { return wrong("refused a value that fits", v); }
+            let r: i64 = shape.widen(ld(roots), node, shape.refused_value());
+            if r == 0 { return wrong("no wider shape", v); }
+            st(roots, r);
+            shape.place(roots, 1);
+            tries = tries + 1;
+            if tries > 60 { return wrong("widened too often", v); }
+        }
+        if shape.decode(ld(roots), words) != v { return wrong("another value came out", v); }
+        st(kept + i * 8, v);
+        i = i + 1;
+        if tries > 0 {
+            let mut j: i64 = 0;
+            while j < i {
+                if put(roots, ld(kept + j * 8), words) != 0 || shape.decode(ld(roots), words) != ld(kept + j * 8) { return wrong("a wider shape lost", ld(kept + j * 8)); }
+                j = j + 1;
+            }
+        }
+    }
+    true
+}
+
+fn same_bits(s: i64, x: i64, y: i64) -> bool {
+    let roots: i64 = grab(1);
+    st(roots, s);
+    let p: i64 = grab(512);
+    let q: i64 = grab(512);
+    shape.place(roots, 1);
+    put(roots, x, p) == 0 && put(roots, y, q) == 0 && ld(p) == ld(q)
+}
+
+fn some_set(n: i64) -> i64 { numbers(n) }
+
+// The rules of the document one by one. Returns the number of the first that does not hold, or 0.
+pub fn rule() -> i64 {
+    // <<1, 2>> and [i \in 1..2 |-> i]
+    let two: i64 = value.make2(value.TUP, int(1), int(2));
+    let t: i64 = top();
+    push_word(int(2)); push_word(int(2)); push_word(int(1)); push_word(int(1));
+    let f: i64 = value.function(t);
+    if !same_bits(shape.held(), two, f) || !same_bits(shape.sequence(3, shape.number(0, 7)), two, f) { return 1; }
+    // Numbers around the 29 bits of a held value
+    let words: i64 = grab(512);
+    let roots: i64 = shape.all_held(1);
+    if shape.place(roots, 1) != 1 || shape.used() != 32 { return 2; }
+    let mut i: i64 = 0;
+    while i < 9 {
+        let x: i64 = if i < 3 { 268435454 + i } else if i < 6 { -268435459 + i } else if i == 6 { 2147483647 } else if i == 7 { -2147483648 } else { 0 };
+        if put(roots, int(x), words) != 0 || shape.decode(ld(roots), words) != int(x) { return 3; }
+        i = i + 1;
+    }
+    // A value without an end
+    if put(roots, value.NAT, words) == 0 || shape.widen(ld(roots), ld(roots), shape.refused_value()) != 0 { return 4; }
+    // A record that changes its fields is refused at the function, which is then held
+    let t2: i64 = top();
+    push_word(string("a"));
+    let r: i64 = shape.function(value.set(t2), shape.number(0, 3));
+    st(roots, r);
+    shape.place(roots, 1);
+    let t3: i64 = top();
+    push_word(string("b")); push_word(int(0));
+    let other: i64 = value.function(t3);
+    if put(roots, other, words) != r || shape.refused_value() != other { return 5; }
+    if shape.kind(shape.widen(r, r, other)) != shape.HELD { return 6; }
+    // Which values can stand in one list
+    if shape.comparable(int(1), string("a")) || !shape.comparable(model("m"), string("a")) || shape.comparable(model("A_m"), model("B_m")) { return 7; }
+    if shape.comparable(value.make1(value.SET, int(1)), value.make1(value.SET, string("a"))) { return 8; }
+    // A number goes to 8 bits and then to 32, in every argument at once
+    let n: i64 = shape.function(domain(0), shape.number(0, 2));
+    let w: i64 = shape.widen(n, shape.part(n, 1), int(3));
+    if shape.bits(shape.part(w, 0)) != 8 || shape.bits(shape.part(w, 2)) != 8 { return 9; }
+    if shape.bits(shape.widen(shape.number(0, 2), shape.number(0, 2), int(300))) != 32 { return 12; }
+    let w2: i64 = shape.widen(w, shape.part(w, 0), int(256));
+    if shape.bits(shape.part(w2, 1)) != 32 { return 10; }
+    // Nothing that can change still takes a word
+    let t4: i64 = top();
+    push_word(int(7));
+    st(roots, shape.one(value.set(t4)));
+    if shape.place(roots, 1) != 1 || shape.used() != 0 { return 11; }
+    // At most ten sets of twenty take four words: the length and three sets, three, three and one
+    st(roots, shape.small(10, shape.subset(numbers(20))));
+    if shape.place(roots, 1) != 4 || shape.leaves(ld(roots)) != 11 || shape.leaf_shift(ld(roots), 3) != 44 || shape.leaf_word(ld(roots), 4) != 1 { return 13; }
+    // A set has the same bits whatever order it was made in, and a set that grows past the most doubles it
+    let t5: i64 = top();
+    push_word(some_set(3)); push_word(some_set(1)); push_word(some_set(2));
+    let back: i64 = value.set(t5);
+    let t6: i64 = top();
+    push_word(some_set(2)); push_word(some_set(3)); push_word(some_set(1));
+    if !same_bits(ld(roots), back, value.set(t6)) { return 14; }
+    // What would take more than four words is given up
+    if shape.small(12, shape.subset(numbers(20))) == 0 || shape.small(13, shape.subset(numbers(20))) != 0 { return 26; }
+    let two_sets: i64 = shape.small(2, shape.subset(numbers(20)));
+    if shape.a(shape.widen(two_sets, two_sets, back)) != 4 { return 15; }
+    // A list longer than 256 is given up, one longer than 64 is not
+    if shape.subset(numbers(256)) == 0 || shape.subset(numbers(257)) != 0 || shape.kind(shape.widen(shape.subset(numbers(200)), shape.subset(numbers(200)), numbers(256))) != shape.BITS { return 16; }
+    // A function without an end is refused by every shape, and TLC cannot compare it
+    let endless: i64 = endless_function();
+    if !value.is_fcn(endless) || !value.lazy(endless) { return 17; }
+    st(roots, shape.function(domain(0), shape.number(0, 5)));
+    shape.place(roots, 1);
+    if put(roots, endless, words) != ld(roots) || shape.refused_value() != endless || shape.widen(ld(roots), ld(roots), endless) != 0 { return 18; }
+    st(roots, shape.function(domain(0), shape.held()));
+    shape.place(roots, 1);
+    let t8: i64 = top();
+    push_word(int(4)); push_word(endless); push_word(int(5));
+    if put(roots, make(value.TUP, t8), words) == 0 { return 19; }
+    st(roots, shape.held());
+    if put(roots, endless, words) == 0 || shape.refused_value() != endless { return 19; }
+    // A sequence of held values is held itself, also after an element was widened
+    if shape.sequence(3, shape.held()) != 0 || shape.small(3, shape.held()) != 0 { return 27; }
+    let strings: i64 = shape.sequence(3, shape.one(numbers(2)));
+    if shape.kind(shape.widen(strings, shape.b(strings), string("a"))) != shape.HELD { return 28; }
+    // The empty function comes out plain
+    st(roots, shape.function(value.EMPTY_SET, shape.held()));
+    shape.place(roots, 1);
+    if put(roots, value.EMPTY_TUP, words) != 0 || shape.decode(ld(roots), words) != value.EMPTY_TUP { return 29; }
+    if shape.comparable(endless, two) || shape.comparable(two, endless) || shape.comparable(value.NAT, value.NAT) { return 20; }
+    if shape.joined(numbers(2), value.make1(value.SET, endless), 256) != 0 { return 21; }
+    // The first element that does not fit is the one that is refused
+    let row: i64 = shape.sequence(3, shape.number(0, 5));
+    st(roots, row);
+    shape.place(roots, 1);
+    let late: i64 = value.make2(value.TUP, int(300), int(10));
+    if put(roots, late, words) != shape.b(row) || shape.refused_value() != int(300) { return 22; }
+    st(roots, shape.widen(row, shape.b(row), int(300)));
+    shape.place(roots, 1);
+    if put(roots, late, words) != 0 || shape.decode(ld(roots), words) != late { return 23; }
+    // New members are compared with each other too, also when the list is empty
+    let t7: i64 = top();
+    push_word(value.make2(value.TUP, int(1), string("a"))); push_word(value.make2(value.TUP, int(2), int(3)));
+    let apart: i64 = value.set(t7);
+    if shape.joined(value.EMPTY_SET, apart, 256) != 0 || shape.joined(value.make1(value.SET, value.EMPTY_TUP), apart, 256) != 0 { return 24; }
+    // Untyped model values stand between two values that cannot be compared
+    let t9: i64 = top();
+    push_word(model("m1")); push_word(int(1)); push_word(model("m2")); push_word(string("a"));
+    if shape.agree(t9, 0) { return 35; }
+    value.drop_to(t9);
+    push_word(model("m1")); push_word(string("b")); push_word(model("m2")); push_word(string("a"));
+    if !shape.agree(t9, 0) { return 36; }
+    value.drop_to(t9);
+    if shape.joined(numbers(3), numbers(5), 256) != numbers(5) || shape.joined(numbers(5), numbers(3), 256) != numbers(5) || shape.joined(numbers(3), numbers(5), 4) != 0 { return 25; }
+    edges()
+}
+
+// [x \in Nat |-> x]
+fn endless_function() -> i64 {
+    let x: i64 = lex.name("x");
+    let bound: i64 = grab(4);
+    st(bound + 8, parse.new_node(parse.R_PRIM, 0, resolve.P_NAT, 0, 0, 0)); st(bound + 16, 1); st(bound + 24, x);
+    let bounds: i64 = grab(1);
+    st(bounds, bound);
+    value.plain(eval.eval(parse.new_node(parse.N_FCN, 0, parse.new_node(parse.R_LOCAL, 0, x, 0, 0, 0), bounds, 0, 1), 0))
+}
+
+// Several variables in exactly the words that place() asks for, between two words that nobody may touch.
+fn exact(roots: i64, n: i64, values: i64) -> bool {
+    let w: i64 = shape.place(roots, n);
+    let area: i64 = grab(w + 2);
+    st(area, -1); st(area + 8 + w * 8, -1);
+    let mut i: i64 = 0;
+    while i < n { if shape.encode(ld(roots + i * 8), ld(values + i * 8), area + 8) != 0 { return false; } i = i + 1; }
+    i = 0;
+    while i < n { if shape.decode(ld(roots + i * 8), area + 8) != ld(values + i * 8) { return false; } i = i + 1; }
+    i = 0;
+    while i < n { if shape.word(ld(roots + i * 8)) >= w { return false; } i = i + 1; }
+    ld(area) == -1 && ld(area + 8 + w * 8) == -1
+}
+fn edges() -> i64 {
+    let roots: i64 = grab(8);
+    let values: i64 = grab(8);
+    // Two held values fill a word, and what has no bits comes behind it
+    st(roots, shape.held()); st(roots + 8, shape.held()); st(roots + 16, shape.one(value.make1(value.SET, int(7)))); st(roots + 24, shape.number(3, 3));
+    st(values, int(1)); st(values + 8, int(2)); st(values + 16, int(7)); st(values + 24, int(3));
+    if !exact(roots, 4, values) || shape.place(roots, 4) != 1 { return 30; }
+    // It still refuses another value
+    let words: i64 = grab(4);
+    if shape.encode(ld(roots + 16), int(8), words) == 0 || shape.encode(ld(roots + 24), int(2), words) == 0 { return 31; }
+    // A set of 64 members and a sequence of 64 bits take a word each, the next bit starts another
+    let row: i64 = shape.sequence(20, shape.number(0, 7));      // 5 + 60 bits: two words or more
+    let full: i64 = shape.sequence(4, shape.number(0, 32767));  // 3 + 60 bits
+    let exact_row: i64 = shape.sequence(3, shape.sequence(2, shape.number(0, 511)));    // 2 + 3 * 20 bits
+    if shape.leaves(row) != 21 || shape.bits(full) != 63 || shape.leaves(full) != 1 || shape.bits(exact_row) != 62 { return 32; }
+    let word_row: i64 = shape.sequence(1, shape.subset(numbers(63)));    // 1 + 63 bits
+    if shape.bits(word_row) != 64 || shape.leaves(word_row) != 1 { return 33; }
+    st(roots, shape.subset(numbers(64))); st(roots + 8, word_row); st(roots + 16, shape.number(0, 1)); st(roots + 24, shape.subset(numbers(65))); st(roots + 32, shape.number(5, 5));
+    st(values, numbers(64)); st(values + 8, value.make1(value.TUP, numbers(63))); st(values + 16, int(1)); st(values + 24, numbers(65)); st(values + 32, int(5));
+    if !exact(roots, 5, values) || shape.place(roots, 5) != 5 { return 34; }
+    // Random variables side by side
+    let mut k: i64 = 0;
+    while k < 300 {
+        random.begin(k + 1);
+        let mut i: i64 = 0;
+        while i < 6 { st(roots + i * 8, some_shape(1)); st(values + i * 8, fitting(ld(roots + i * 8))); i = i + 1; }
+        if !exact(roots, 6, values) { return 1000 + k; }
+        k = k + 1;
+    }
+    0
+}

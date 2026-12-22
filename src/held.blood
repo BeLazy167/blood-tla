@@ -1,0 +1,275 @@
+// Sets and functions of the value store in generated code, besides what seqs.blood does with them: the operators on sets,
+// membership, the arguments of a function, a held set in another form, and loops over the members in an action. It
+// stands in front of the hook of seqs.blood and passes on what it does not know.
+
+mod mem;
+mod resolve;
+mod parse;
+mod value;
+mod sym;
+mod shape;
+mod tape;
+mod link;
+mod code;
+mod seqs;
+mod tables;
+use mem.{ld, st};
+use value.{kind_of, elem, size, top, push_word, make};
+use tape.{two, int};
+use code.{words, new, ask_if, a_of, b_of, c_of, part, is_held, boolean, ROWS, FEW, BITS};
+use tables.{operation};
+
+fn live() -> bool { @unsafe { code.LIVE } }
+
+// The numbers up to 31 are those of seqs.blood.
+const H_DOMAIN: i64 = 32; const H_IN: i64 = 33; const H_ADD: i64 = 34; const H_CUP: i64 = 35; const H_CAP: i64 = 36; const H_DIFF: i64 = 37;
+const H_WITHIN: i64 = 38; const H_POSITION: i64 = 39; const H_BITS: i64 = 40; const H_HAS: i64 = 41; const H_SAME: i64 = 42; const H_CHOSEN: i64 = 43;
+
+// ---------- the operators ----------
+
+fn of_two(what: i64, x: i64, y: i64) -> i64 {
+    let a: i64 = seqs.hold(x);
+    let b: i64 = if a == 0 { 0 } else { seqs.hold(y) };
+    operation(what, a, b, 0)
+}
+fn condition(what: i64, x: i64, y: i64) -> i64 { let o: i64 = of_two(what, x, y); if o == 0 { 0 } else { boolean(o, 1, 1) } }
+
+// The bits of a held set for a list. It asks when the set has another member.
+fn bits(x: i64, list: i64) -> i64 {
+    let n: i64 = code.leaf_count(list);
+    let ops: i64 = words(n);
+    let h: i64 = seqs.handle_of(x);
+    let mut j: i64 = 0;
+    while j < n { let o: i64 = operation(H_BITS, h, int(seqs.set_number(list) * 8 + j), 0); if o == 0 { return 0; } st(ops + j * 8, o); j = j + 1; }
+    code.some_of(ops, list)
+}
+
+fn is_simple(d: i64) -> bool { code.is_known(d) && kind_of(a_of(d)) <= value.STR }
+// Whether a held value is this number, boolean or string. One of another kind is mostly an error, but not a model value.
+fn equal_to_simple(x: i64, v: i64) -> i64 {
+    @unsafe {
+        code.flush();
+        code.EFFECTS = code.EFFECTS + 1;
+        let word: bool = a_of(x) == 1;
+        let r: i64 = tape.emit(tape.CELL, tape.test(tape.EQ, part(x, 0), int(if word { v } else { shape.handle(v) })), 0, 0);
+        let end: i64 = tape.label();
+        code.go_if(tape.EQ, seqs.kind_in(x), int(kind_of(v)), end);
+        let o: i64 = operation(H_SAME, seqs.handle_of(x), int(shape.handle(v)), 0);
+        if o != 0 { tape.emit(tape.SET, r, o, 0); }
+        code.put(end);
+        boolean(tape.emit(tape.ADD, r, int(0), 0), 1, 1)
+    }
+}
+
+const MOST_ADDED: i64 = 4;
+// Member i of a set that is written out, or 0 when it may not be there
+fn written_member(y: i64, i: i64) -> i64 {
+    if ld(y) == BITS { return ld(ld(a_of(y)) + i * 8); }
+    let there: i64 = part(y, i * 4);
+    if tape.known(there) && tape.oc(there) == 1 { part(y, i * 4 + 1) } else { 0 }
+}
+// \cup, \cap and \ where one of the sets is held. A few members that are written out are added one by one, because the
+// set that they make would be another one for each of their values.
+fn combined(p: i64, x: i64, y: i64) -> i64 {
+    if p == resolve.P_CUP && !is_held(x) { return combined(p, y, x); }
+    let n: i64 = if p != resolve.P_CUP { 0 } else if ld(y) == FEW { c_of(y) } else if ld(y) == BITS && a_of(y) != 0 { ld(a_of(y) + 8) } else { 0 };
+    let mut i: i64 = 0;
+    while i < n && written_member(y, i) != 0 { i = i + 1; }
+    let what: i64 = if p == resolve.P_CUP { H_CUP } else if p == resolve.P_CAP { H_CAP } else { H_DIFF };
+    if n == 0 || n > MOST_ADDED || i < n { let o: i64 = of_two(what, x, y); return if o == 0 { 0 } else { seqs.stored(o) }; }
+    let mut a: i64 = seqs.hold(x);
+    i = 0;
+    while i < n && a != 0 { a = operation(H_ADD, a, seqs.hold(written_member(y, i)), 0); i = i + 1; }
+    if a == 0 { 0 } else { seqs.stored(a) }
+}
+
+// ---------- loops ----------
+
+// Over the members of a held set, or over the arguments of a held function. Both stand in TLC's order in their row, each
+// once: [the present member, its number, the head, the end, TIMES before it].
+const MANY_ROUNDS: i64 = 1000;      // nothing says how many there are, so the buffer is looked at after each entry
+fn rows_begin(d: i64) -> i64 {
+    @unsafe {
+        let x: i64 = a_of(d);
+        let arguments: bool = b_of(d) == 1;
+        let k: i64 = seqs.kind_in(x);
+        if arguments { ask_if(tape.GTU, code.plus(k, 0 - value.FCN), int(1), code.Q_KINDS); } else { seqs.need_kind(x, value.SET); }
+        if !live() { return 0; }
+        code.flush();
+        code.EFFECTS = code.EFFECTS + 1;
+        let r: i64 = words(7);
+        let i: i64 = tape.emit(tape.CELL, int(0), 0, 0);
+        let again: i64 = tape.label();
+        let end: i64 = tape.label();
+        tape.loop_here(again);
+        let at: i64 = tape.emit(tape.ADD, i, int(0), 0);
+        let p: i64 = seqs.row_at(x);
+        let size: i64 = seqs.fixed_word(p, 0);
+        // The row of a function has its arguments first, and those of a sequence are 1, 2, ...
+        let is_function: i64 = tape.test(tape.EQ, k, int(value.FCN));
+        code.go_if(tape.GE, at, if arguments { two(tape.SHR, size, is_function) } else { size }, end);
+        let next: i64 = tape.label();
+        // A set of more than 64 has a bit for every member.
+        if b_of(d) == 2 { code.go_if(tape.EQ, two(tape.AND, two(tape.SHR, part(d, 0), two(tape.AND, at, int(63))), int(1)), int(0), next); }
+        let one: i64 = tape.fixed(two(tape.ADD, p, two(tape.SHL, at, int(3))), 16);
+        st(r, seqs.from_word(if arguments { tape.pick(is_function, one, code.plus(two(tape.SHL, at, int(6)), 64)) } else { one }));
+        st(r + 8, i); st(r + 16, again); st(r + 24, end); st(r + 32, code.TIMES); st(r + 40, at); st(r + 48, next);
+        code.TIMES = code.least(code.TIMES * MANY_ROUNDS, 1000000000000);
+        r
+    }
+}
+fn rows_end(r: i64) {
+    @unsafe {
+        code.TIMES = ld(r + 32);
+        code.put(ld(r + 48));
+        code.flush();
+        if live() {
+            tape.emit(tape.SET, ld(r + 8), two(tape.ADD, ld(r + 8), int(1)), 0);
+            code.go(ld(r + 16));
+        }
+        code.put(ld(r + 24));
+    }
+}
+
+// {m \in S : p} for a held S, as a bit for each member of its row that passes. For a set of more than 64 members it is the set
+// that the evaluator works out and remembers, with all bits. All members are tested before anything is done with the result,
+// as TLC does it.
+const ALL: i64 = -1;
+fn filter(s: i64, n: i64, e: i64) -> i64 {
+    @unsafe {
+        let x: i64 = if ld(s) == ROWS { a_of(s) } else { s };
+        seqs.need_kind(x, value.SET);
+        let h: i64 = seqs.handle_of(x);
+        if h == 0 { return 0; }
+        code.flush();
+        code.EFFECTS = code.EFFECTS + 1;
+        let set: i64 = tape.emit(tape.CELL, h, 0, 0);
+        let bits: i64 = tape.emit(tape.CELL, int(0), 0, 0);
+        let many: i64 = tape.label();
+        let end: i64 = tape.label();
+        code.go_if(tape.GT, seqs.fixed_word(seqs.row_at(x), 0), int(64), many);
+        let r: i64 = rows_begin(if ld(s) == ROWS { s } else { new(ROWS, x, 0, 0, 0) });
+        if r != 0 {
+            let no: i64 = tape.label();
+            let env: i64 = code.bind_bound(parse.item(parse.nb(n), 0), ld(r), e);
+            if live() { code.go_true(parse.na(n), env, false, no); }
+            code.flush();
+            if live() { tape.emit(tape.SET, bits, two(tape.OR, bits, two(tape.SHL, int(1), ld(r + 40))), 0); }
+            code.put(no);
+            rows_end(r);
+        }
+        code.go(end);
+        code.put(many);
+        let all: i64 = if live() { code.recall(n, e, false) } else { 0 };
+        if live() {
+            if all == 0 { code.ask(code.Q_LARGE); }
+            else { tape.emit(tape.SET, set, part(all, 0), 0); tape.emit(tape.SET, bits, int(ALL), 0); }
+        }
+        code.put(end);
+        if !live() { return 0; }
+        let d: i64 = new(ROWS, seqs.stored(tape.emit(tape.ADD, set, int(0), 0)), 2, 1, 1);
+        code.set_part(d, 0, tape.emit(tape.ADD, bits, int(0), 0));
+        d
+    }
+}
+fn how_many(x: i64, d: i64) -> i64 {
+    let bits: i64 = part(d, 0);
+    code.number(tape.pick(two(tape.XOR, bits, int(ALL)), tape.one(tape.COUNT, bits), seqs.fixed_word(seqs.row_at(x), 0)), 0, 536870911)
+}
+
+// ---------- the hook ----------
+
+static mut NEXT: fn() -> i64 = nobody;
+fn nobody() -> i64 { 0 }
+fn about() -> i64 {
+    @unsafe {
+        let p: i64 = code.P; let x: i64 = code.X; let y: i64 = code.Y;
+        if code.N == 0 {
+            if p == code.R_ARGUMENTS { let o: i64 = operation(H_DOMAIN, seqs.handle_of(x), int(0), 0); return if o == 0 { 0 } else { seqs.stored(o) }; }
+            if p == code.R_FILTER { return filter(x, y, code.E); }
+            if p == code.R_HOW_MANY { return how_many(x, y); }
+            if p == code.R_CHOSEN { let o: i64 = operation(H_CHOSEN, seqs.handle_of(x), int(0), part(y, 0)); return if o == 0 { 0 } else { seqs.stored(o) }; }
+            if p == code.R_PLACE { return operation(H_POSITION, seqs.handle_of(x), int(seqs.set_number(a_of(y)) * 8), 0); }
+            if p == code.R_BITS { return bits(x, a_of(y)); }
+            if p == code.R_IN { return condition(H_IN, x, y); }
+            if p == code.R_WITHIN { return condition(H_WITHIN, x, y); }
+            if p == code.R_ARGUMENT { return condition(H_HAS, x, y); }
+            if p == resolve.P_CUP || p == resolve.P_CAP || p == resolve.P_DIFF { return combined(p, x, y); }
+            if p == resolve.P_DOMAIN && is_held(x) && !code.shown(tape.EQ, seqs.kind_in(x), value.TUP) { return new(ROWS, x, 1, 0, 0); }
+            if p == resolve.P_EQ && is_held(x) && is_simple(y) { return equal_to_simple(x, a_of(y)); }
+            if p == resolve.P_EQ && is_held(y) && is_simple(x) { return equal_to_simple(y, a_of(x)); }
+            if p == code.P_ROWS { return rows_begin(x); }
+            if p == code.P_ROWS_END { rows_end(x); return 0; }
+        }
+        let f: fn() -> i64 = NEXT;
+        f()
+    }
+}
+
+// ---------- what they work out ----------
+
+static mut OTHERS: fn() -> i64 = nobody;
+fn the_set(h: i64) -> i64 { let v: i64 = shape.from_handle(h); if kind_of(v) != value.SET { link.leave(); } v }
+fn work_out() -> i64 {
+    let what: i64 = tables.asked_for();
+    if tables.is_value() { return tables.the_value(); }
+    if what < H_DOMAIN || what > H_CHOSEN { let f: fn() -> i64 = @unsafe { OTHERS }; return f(); }
+    let v: i64 = shape.from_handle(tables.first());
+    let b: i64 = tables.second();
+    let mut i: i64 = 0;
+    if what == H_DOMAIN {
+        if !value.is_fcn(v) { link.leave(); }
+        return shape.handle(if kind_of(v) == value.TUP { code.numbers(size(v)) } else { value.arguments(v) });
+    }
+    if what == H_POSITION || what == H_BITS {
+        // The number of a list, and for a set which word of its bits
+        let list: i64 = seqs.numbered_set(b / 8);
+        if what == H_POSITION { while i < size(list) && !value.same(v, elem(list, i)) { i = i + 1; } return i; }
+        if kind_of(v) != value.SET { link.leave(); }
+        while i < size(v) { if code.index_in(list, elem(v, i)) < 0 { link.leave(); } i = i + 1; }
+        return code.bits_of(v, list, b % 8);
+    }
+    if what == H_SAME { return if value.same(v, shape.from_handle(b)) { 1 } else { 0 }; }
+    if what == H_HAS {
+        // The arguments of <<>> are 1..0, of which nothing is a member, whatever it is.
+        let f: i64 = shape.from_handle(b);
+        if !value.is_fcn(f) { link.leave(); }
+        return if value.member(v, value.arguments(f)) { 1 } else { 0 };
+    }
+    if what == H_IN { return if value.member(v, the_set(b)) { 1 } else { 0 }; }
+    if kind_of(v) != value.SET { link.leave(); }
+    let t: i64 = top();
+    if what == H_CHOSEN {
+        if tables.third() == ALL { return tables.first(); }
+        while i < size(v) { if ((tables.third() >> i) & 1) == 1 { push_word(elem(v, i)); } i = i + 1; }
+        return shape.handle(make(value.SET, t));
+    }
+    if what == H_ADD {
+        // It is compared with every member, because one of another kind has to be noticed. Its place is behind the lower ones.
+        let x: i64 = shape.from_handle(b);
+        let mut placed: bool = false;
+        while i < size(v) {
+            let e: i64 = elem(v, i);
+            if e == x { value.drop_to(t); return tables.first(); }
+            let c: i64 = sym.fast_compare(e, x);
+            if c == 0 { placed = true; }
+            if c > 0 && !placed { push_word(x); placed = true; }
+            push_word(e);
+            i = i + 1;
+        }
+        if !placed { push_word(x); }
+        return shape.handle(make(value.SET, t));
+    }
+    let u: i64 = the_set(b);
+    if what == H_WITHIN { while i < size(v) && value.member(elem(v, i), u) { i = i + 1; } return if i == size(v) { 1 } else { 0 }; }
+    if what == H_CUP { push_members(v); push_members(u); return shape.handle(value.set(t)); }
+    while i < size(v) { if value.member(elem(v, i), u) == (what == H_CAP) { push_word(elem(v, i)); } i = i + 1; }
+    shape.handle(make(value.SET, t))
+}
+fn push_members(v: i64) { let mut i: i64 = 0; while i < size(v) { push_word(elem(v, i)); i = i + 1; } }
+
+// After seqs.choose(). others works out what the tables of other modules ask for.
+pub fn choose(others: fn() -> i64) {
+    @unsafe { NEXT = code.SEQS; code.SEQS = about; OTHERS = others; }
+    tables.choose(work_out);
+}

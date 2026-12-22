@@ -1,0 +1,434 @@
+// Expressions without operations of their own, such as a call of an operator that uses itself. The evaluator works one
+// out, and its value is remembered by the bits of all that the expression reads: variables and names. So the evaluator
+// does so once for each combination of them, and generated code finds the value in a table of tables.blood.
+//
+// This gives what the evaluator gives, because nothing else can change its value. What prints or meets a new string
+// leaves the table alone and asks, and an expression that hangs on anything else, such as TLCGet, is refused here.
+
+mod mem;
+mod parse;
+mod resolve;
+mod value;
+mod eval;
+mod search;
+mod shape;
+mod tape;
+mod link;
+mod drive;
+mod code;
+mod seqs;
+mod tables;
+mod held;
+use mem.{ld, st, grab};
+use parse.{kind, na, nb, nn, item, R_LOCAL, N_AT, R_VAR, R_CALL, R_LETREF, R_OPER, R_PRIM, R_PARAM, N_PRIME, N_SQUARE, N_ANGLE, N_LAMBDA};
+use value.{NONE, push_word, top};
+use code.{words, B_WHAT, B_MARK, DESCRIBED, H_VALUE, H_LATER, H_LETDEF, H_OPER};
+
+// ---------- what a text reads ----------
+
+// By node: [node, the variables it reads, those it reads of the next state, 1 when it cannot be remembered, how many names, the names]. The
+// names are those that are used in it, also where it binds them itself, each with 1 when it is read, 2 when it is read under a prime, or both.
+const TEXTS: i64 = 4096;
+static mut USED_NAMES: i64 = 0;
+static mut TEXT: i64 = 0;
+static mut READS: i64 = 0; static mut READS_NEXT: i64 = 0; static mut REFUSED: bool = false;
+static mut MET: i64 = 0;        // definitions that have been looked at, each apart under a prime and inside a LET definition
+static mut INSIDE: bool = false;        // in a definition of a LET without arguments, whose names are those of where it stands
+pub fn text_of(n: i64) -> i64 {
+    @unsafe {
+        let p: i64 = TEXT + (((n >> 3) * 40503 >> 4) & (TEXTS - 1)) * 48;
+        if ld(p) != n {
+            READS = 0; READS_NEXT = 0; REFUSED = false; INSIDE = false;
+            mem.cut(MET, 0); mem.cut(USED_NAMES, 0);
+            read(n, false);
+            let c: i64 = mem.cnt(USED_NAMES);
+            let names: i64 = grab(c + 1);
+            let mut i: i64 = 0;
+            while i < c { st(names + i * 8, mem.at(USED_NAMES, i)); i = i + 1; }
+            st(p + 32, c / 2); st(p + 40, names);
+            st(p, n); st(p + 8, READS); st(p + 16, READS_NEXT); st(p + 24, if REFUSED { 1 } else { 0 });
+        }
+        p
+    }
+}
+fn changes(p: i64) -> bool {
+    p == resolve.P_PRINT || p == resolve.P_PRINTT || p == resolve.P_TIME || p == resolve.P_GET || p == resolve.P_SET || p == resolve.P_RANDOM || p == resolve.P_ANY || p >= resolve.P_CRASH
+        || p == resolve.P_ENABLED || p >= resolve.P_CDOT && p <= resolve.P_WHILE
+}
+fn read(n: i64, primed: bool) {
+    @unsafe {
+        if n == 0 { return; }
+        let k: i64 = kind(n);
+        if k == R_VAR {
+            if na(n) > 61 { REFUSED = true; }
+            else if primed { READS_NEXT = READS_NEXT | (1 << na(n)); } else { READS = READS | (1 << na(n)); }
+            return;
+        }
+        if k == N_PRIME { read(na(n), true); return; }
+        // A definition of a LET is found by its address. Its own names are looked up among those that it was bound with.
+        let own: bool = k == R_LETREF && nn(n) == 0;
+        if !INSIDE && (own || k == R_LOCAL || k == R_PARAM || k == N_AT || k == R_OPER && na(n) == R_PARAM) {
+            let s: i64 = if k == N_AT { 0 } else if k == R_OPER { nb(n) } else { na(n) };
+            let mut i: i64 = 0;
+            while i < mem.cnt(USED_NAMES) && mem.at(USED_NAMES, i) != s { i = i + 2; }
+            if i == mem.cnt(USED_NAMES) { mem.add(USED_NAMES, s); mem.add(USED_NAMES, 0); }
+            mem.put(USED_NAMES, i + 1, mem.at(USED_NAMES, i + 1) | (if primed { 2 } else { 1 }));
+        }
+        if k == N_SQUARE || k == N_ANGLE || k == R_PRIM && na(n) == resolve.P_UNCHANGED { read(if k == R_PRIM { item(nb(n), 0) } else { nb(n) }, true); }
+        if k == R_PRIM && changes(na(n)) || k == R_OPER && na(n) == R_PRIM && changes(nb(n)) { REFUSED = true; }
+        let d: i64 = if k == R_CALL || k == R_LETREF { na(n) } else if k == R_OPER && (na(n) == R_CALL || na(n) == R_LETREF) { nb(n) } else { 0 };
+        if d != 0 {
+            let inside: bool = INSIDE;
+            INSIDE = INSIDE || own;
+            let id: i64 = d * 4 + (if INSIDE { 2 } else { 0 }) + (if primed { 1 } else { 0 });
+            let mut i: i64 = 0;
+            while i < mem.cnt(MET) && mem.at(MET, i) != id { i = i + 1; }
+            if i == mem.cnt(MET) { mem.add(MET, id); read(ld(d + resolve.F_BODY), primed); }
+            INSIDE = inside;
+        }
+        let mut i: i64 = 0;
+        while resolve.part(n, i) != -1 { read(resolve.part(n, i), primed); i = i + 1; }
+    }
+}
+
+// ---------- what is read where it stands ----------
+
+// A job: [variables, variables of the next state, how many bindings, how many of them are part of the key, bindings...]. A binding is
+// [address, what becomes of it, its value or description].
+const J_READS: i64 = 0; const J_NEXT: i64 = 8; const J_COUNT: i64 = 16; const J_LIST: i64 = 24;
+const MOST_NAMES: i64 = 40;
+const AS_IS: i64 = 0; const FIXED: i64 = 1; const IN_KEY: i64 = 2;
+
+// Which binding each name has that is read, by its number in the list. Two expressions with the same bindings may use them in
+// different places.
+static mut WIRES: i64 = 0;
+
+// Collects what an expression reads, by its text and by what its names are bound to; primed when all of it stands under a prime.
+// False when it cannot be remembered.
+fn collect(j: i64, n: i64, e: i64, primed: bool) -> bool {
+    // The next text may take the place of this one, so nothing is read from there once that can happen.
+    let t: i64 = text_of(n);
+    let refused: bool = ld(t + 24) == 1; let reads: i64 = ld(t + 8); let reads_next: i64 = ld(t + 16);
+    let count: i64 = ld(t + 32); let names: i64 = ld(t + 40);
+    if refused || primed && reads_next != 0 { return false; }
+    if primed { st(j + J_NEXT, ld(j + J_NEXT) | reads); }
+    else { st(j + J_READS, ld(j + J_READS) | reads); st(j + J_NEXT, ld(j + J_NEXT) | reads_next); }
+    // The first binding of a name is the one that counts. Names that the text binds itself may be among them.
+    let mut i: i64 = 0;
+    while i < count {
+        let b: i64 = code.find(e, ld(names + i * 16));
+        let how: i64 = ld(names + i * 16 + 8);
+        if b != 0 && !primed && (how & 1) != 0 && !take(j, b, false) { return false; }
+        if b != 0 && (primed || (how & 2) != 0) && !take(j, b, true) { return false; }
+        // An operator that was passed on has the @ of the place where it is applied.
+        let a: i64 = if b != 0 && ld(b + 8) == H_OPER { code.find(e, 0) } else { 0 };
+        if a != 0 && !take(j, a, primed || (how & 2) != 0) { return false; }
+        i = i + 1;
+    }
+    true
+}
+fn place_of(j: i64, b: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < ld(j + J_COUNT) && ld(j + J_LIST + i * 24) != b { i = i + 1; }
+    if i < ld(j + J_COUNT) { j + J_LIST + i * 24 } else { 0 }
+}
+fn note(j: i64, b: i64, what: i64, x: i64) -> i64 {
+    let c: i64 = ld(j + J_COUNT);
+    let p: i64 = j + J_LIST + c * 24;
+    st(p, b); st(p + 8, what); st(p + 16, x);
+    st(j + J_COUNT, c + 1);
+    p
+}
+// A name under a prime has the value that its text has in the next state. So it is no part of the key, and what its text reads is.
+fn take(j: i64, b: i64, primed: bool) -> bool {
+    let p: i64 = place_of(j, b);
+    @unsafe { mem.add(WIRES, if p == 0 { ld(j + J_COUNT) } else { (p - j - J_LIST) / 24 }); }
+    if p != 0 {
+        if !primed || ld(p + 8) == FIXED || ld(p + 8) == AS_IS && ld(p + 16) == 1 { return true; }
+        if ld(b + B_MARK) == DESCRIBED { return false; }
+        let read: bool = ld(p + 8) == AS_IS;
+        st(p + 8, AS_IS); st(p + 16, 1);
+        return (read || by_text(j, b, false)) && by_text(j, b, true);
+    }
+    if ld(j + J_COUNT) == MOST_NAMES { return false; }
+    let how: i64 = ld(b + 8);
+    if how == H_VALUE { note(j, b, FIXED, ld(b + 16)); return true; }
+    if ld(b + B_MARK) == DESCRIBED { if primed { return false; } note(j, b, IN_KEY, ld(b + B_WHAT)); return true; }
+    let n: i64 = ld(b + 16);
+    if n == 0 { return false; }
+    if how == H_LATER {
+        if code.name_known(b) {
+            let v: i64 = code.closed(n, ld(b + 24));
+            if v != code.FAILED && v != NONE { note(j, b, FIXED, v); return true; }
+        }
+        // A name is worked out only where that cannot ask. The evaluator may not need it at all.
+        else if kind(n) != R_VAR && !primed {
+            let m: i64 = code.mark();
+            let d: i64 = code.opened(code.meaning(b));
+            if d != 0 && code.unchanged_since(m) && tables.shape_for(d) != 0 { note(j, b, IN_KEY, d); return true; }
+            code.undo(m);
+        }
+    }
+    // The evaluator works it out itself, so what it reads is read here.
+    note(j, b, AS_IS, if primed { 1 } else { 0 });
+    by_text(j, b, primed)
+}
+fn by_text(j: i64, b: i64, primed: bool) -> bool {
+    let n: i64 = ld(b + 16);
+    if ld(b + 8) == H_LETDEF { return collect(j, ld(n + resolve.F_BODY), ld(b + 24), primed); }
+    if kind(n) == R_OPER && na(n) == R_PRIM { return !changes(nb(n)); }
+    collect(j, n, ld(b + 24), primed)
+}
+
+const COPY_BYTES: i64 = 67108864;
+static mut COPY_FREE: i64 = 0;
+fn new_copy() -> i64 {
+    @unsafe {
+        if value.PASSING == 0 { value.PASSING = mem.pages(COPY_BYTES); value.PASSING_END = value.PASSING + COPY_BYTES; COPY_FREE = value.PASSING; }
+        // Behind the end it only costs more memory.
+        if COPY_FREE + 64 > value.PASSING_END { return grab(8); }
+        let c: i64 = COPY_FREE;
+        COPY_FREE = c + 64;
+        c
+    }
+}
+// A copy of the names that lasts, for the evaluator. Those that nobody needs are left out. COPIES has [old, new].
+static mut COPIES: i64 = 0;
+fn copy_of(b: i64) -> i64 { @unsafe { let mut i: i64 = 0; while i < mem.cnt(COPIES) { if mem.at(COPIES, i) == b { return mem.at(COPIES, i + 1); } i = i + 2; } } 0 }
+fn copied(j: i64, e: i64) -> i64 {
+    @unsafe {
+        let mut b: i64 = e;
+        while b != 0 && place_of(j, b) == 0 && ld(b + 8) != H_LETDEF { b = ld(b + 32); }
+        if b == 0 { return 0; }
+        if copy_of(b) != 0 { return copy_of(b); }
+        let c: i64 = new_copy();
+        mem.add(COPIES, b); mem.add(COPIES, c);
+        st(c, ld(b)); st(c + 8, ld(b + 8)); st(c + 16, ld(b + 16)); st(c + 40, NONE);
+        let rest: i64 = copied(j, ld(b + 32));
+        st(c + 32, rest);
+        let p: i64 = place_of(j, b);
+        if p != 0 && ld(p + 8) != AS_IS { st(c + 8, H_VALUE); st(c + 16, ld(p + 16)); return c; }
+        // A definition of a LET sees all of its LET, which may stand above it.
+        let env: i64 = copied(j, ld(b + 24));
+        st(c + 24, env);
+        c
+    }
+}
+
+// ---------- the expression in generated code ----------
+
+// Behind a table: [expression, names, 1 for a condition, state words in the key, address of their numbers, variables read
+// from them, the same for the next state, parts of the key behind them, their address, copied names, their address]. A part is
+// [where its value goes, shape].
+const O_NODE: i64 = 0; const O_ENV: i64 = 8; const O_CONDITION: i64 = 16; const O_WORDS: i64 = 24; const O_NUMBERS: i64 = 32; const O_READS: i64 = 40;
+const O_NEXT: i64 = 48; const O_PARTS: i64 = 56; const O_LIST: i64 = 64; const O_NAMES: i64 = 72; const O_COPIES: i64 = 80; const O_WORDS_IN_ALL: i64 = 11;
+
+static mut ROW: i64 = 0; static mut NEXT: i64 = 0;      // the states that the evaluator sees
+static mut STATE: i64 = 0;      // state words with the bits of the key
+static mut PLACE: i64 = 0;
+
+// code.N with the names code.E, as a condition when code.P is 1. Returns 0 when it cannot be remembered, without an ask.
+fn remembered() -> i64 {
+    @unsafe {
+        let n: i64 = code.N; let e: i64 = code.E; let condition: bool = code.P == 1;
+        let m: i64 = code.mark();
+        let d: i64 = recalled(n, e, condition);
+        if d == 0 { code.undo(m); }
+        d
+    }
+}
+fn recalled(n: i64, e: i64, condition: bool) -> i64 {
+    @unsafe {
+        let j: i64 = words(J_LIST / 8 + MOST_NAMES * 3);
+        st(j + J_READS, 0); st(j + J_NEXT, 0); st(j + J_COUNT, 0);
+        mem.cut(WIRES, 0);
+        if !collect(j, n, e, false) || !code.LIVE { return 0; }
+        // In Init and under a prime every variable is one of the state that is being made.
+        let made: bool = code.PRIMED || code.INITIALLY;
+        if made && ld(j + J_NEXT) != 0 { return 0; }
+        let vars: i64 = search.VARS;
+        let masks: i64 = words(drive.W);
+        let parts: i64 = words((vars * 2 + MOST_NAMES) * 3);        // [description, 0 this state, 1 the next, 2 a name; its number or binding]
+        let mut count: i64 = 0;
+        let mut whole: i64 = 0; let mut whole_next: i64 = 0; let mut which: i64 = -1;
+        let mut i: i64 = 0;
+        while i < drive.W { st(masks + i * 8, 0); i = i + 1; }
+        i = 0;
+        while i < 2 * vars {
+            let v: i64 = i % vars;
+            let next: bool = i >= vars;
+            if ((ld(j + (if next { J_NEXT } else { J_READS })) >> v) & 1) == 1 {
+                let d: i64 = ld((if next || made { code.NXT } else { code.CUR }) + v * 8);
+                if d == 0 { return 0; }
+                if ld(d) == code.PART && code.b_of(d) == ld(drive.ROOTS + v * 8) && (which < 0 || which == code.a_of(d)) {
+                    which = code.a_of(d);
+                    code.read_all(code.b_of(d), masks);
+                    if next { whole_next = whole_next | (1 << v); } else { whole = whole | (1 << v); }
+                } else { let p: i64 = parts + count * 24; st(p, d); st(p + 8, if next { 1 } else { 0 }); st(p + 16, v); count = count + 1; }
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < ld(j + J_COUNT) {
+            let b: i64 = j + J_LIST + i * 24;
+            if ld(b + 8) == IN_KEY { let p: i64 = parts + count * 24; st(p, ld(b + 16)); st(p + 8, 2); st(p + 16, ld(b)); count = count + 1; }
+            i = i + 1;
+        }
+        // The key: state words without the bits of other variables, then the other parts one after the other
+        let shapes: i64 = grab(count + 1);
+        i = 0;
+        while i < count { let s: i64 = tables.shape_for(ld(parts + i * 24)); if s == 0 { return 0; } st(shapes + i * 8, s); i = i + 1; }
+        let more: i64 = if count == 0 { 0 } else { shape.place(shapes, count) };
+        let mut from_state: i64 = 0;
+        i = 0;
+        while i < drive.W { if ld(masks + i * 8) != 0 { from_state = from_state + 1; } i = i + 1; }
+        let k: i64 = code.most(from_state + more, 1);
+        if k > tables.MOST_KEYS { return 0; }
+        let keys: i64 = tables.no_keys(k);
+        let mut at: i64 = 0;
+        i = 0;
+        while i < drive.W {
+            if ld(masks + i * 8) != 0 { st(keys + at * 8, code.masked(code.read_word(which, i, ld(masks + i * 8)), ld(masks + i * 8))); at = at + 1; }
+            i = i + 1;
+        }
+        i = 0;
+        while i < count { if !tables.put_bits(ld(shapes + i * 8), ld(parts + i * 24), keys + from_state * 8) { return 0; } i = i + 1; }
+        if !code.LIVE { return 0; }
+        // Copies of one expression that read the same share a table.
+        let id: i64 = signature(j, n, condition, whole, whole_next, masks, shapes, parts, count);
+        let mut t: i64 = code.known_table(id);
+        if t == 0 {
+            t = tables.new_table(tables.EXPRESSION, k);
+            let o: i64 = grab(O_WORDS_IN_ALL);
+            st(t + tables.T_OWN, o);
+            st(o + O_NODE, n); st(o + O_CONDITION, if condition { 1 } else { 0 });
+            st(o + O_READS, whole); st(o + O_NEXT, whole_next);
+            mem.cut(COPIES, 0);
+            st(o + O_ENV, copied(j, e));
+            let numbers: i64 = grab(from_state + 1);
+            at = 0;
+            i = 0;
+            while i < drive.W { if ld(masks + i * 8) != 0 { st(numbers + at * 8, i); at = at + 1; } i = i + 1; }
+            st(o + O_WORDS, from_state); st(o + O_NUMBERS, numbers);
+            let list: i64 = grab(count * 2 + 1);
+            i = 0;
+            while i < count {
+                let p: i64 = parts + i * 24;
+                // A name that nothing copied is one that only a text without a use of it named.
+                let to: i64 = if ld(p + 8) == 2 { let c: i64 = copy_of(ld(p + 16)); if c == 0 { grab(1) } else { c + 16 } } else { (if ld(p + 8) == 1 { NEXT } else { ROW }) + ld(p + 16) * 8 };
+                st(list + i * 16, to); st(list + i * 16 + 8, ld(shapes + i * 8));
+                i = i + 1;
+            }
+            st(o + O_PARTS, count); st(o + O_LIST, list);
+            let copies: i64 = mem.cnt(COPIES) / 2;
+            let names: i64 = grab(copies + 1);
+            i = 0;
+            while i < copies { st(names + i * 8, mem.at(COPIES, 2 * i + 1)); i = i + 1; }
+            st(o + O_NAMES, copies); st(o + O_COPIES, names);
+            code.know_table(id, t);
+            mem.add(TABLES, t);
+        }
+        let r: i64 = tables.looked_up(t, keys);
+        if r == 0 { return 0; }
+        if made || ld(j + J_NEXT) != 0 { code.READ_NEXT = true; }
+        if condition { code.boolean(r, 1, 1) } else { seqs.stored(r) }
+    }
+}
+// Everything that the evaluator's part depends on: what is worked out, where each part of the key goes, and what the names are.
+fn signature(j: i64, n: i64, condition: bool, whole: i64, whole_next: i64, masks: i64, shapes: i64, parts: i64, count: i64) -> i64 {
+    let t: i64 = top();
+    push_word(n); push_word(if condition { 1 } else { 0 }); push_word(ld(j + J_READS)); push_word(ld(j + J_NEXT));
+    push_word(whole); push_word(whole_next);
+    let mut i: i64 = 0;
+    while i < @unsafe { drive.W } { push_word(ld(masks + i * 8)); i = i + 1; }
+    i = 0;
+    while i < count { let f: i64 = tables.shape_id(ld(shapes + i * 8)); push_word(f); push_word(ld(parts + i * 24 + 8)); push_word(if ld(parts + i * 24 + 8) == 2 { -1 } else { ld(parts + i * 24 + 16) }); i = i + 1; }
+    i = 0;
+    while i < ld(j + J_COUNT) {
+        let b: i64 = j + J_LIST + i * 24;
+        push_word(ld(ld(b))); push_word(ld(b + 8)); push_word(if ld(b + 8) == FIXED { ld(b + 16) } else if ld(b + 8) == AS_IS { ld(ld(b) + 16) } else { 0 });
+        i = i + 1;
+    }
+    i = 0;
+    while i < mem.cnt(@unsafe { WIRES }) { push_word(mem.at(@unsafe { WIRES }, i)); i = i + 1; }
+    value.make(value.TUP, t)
+}
+
+// ---------- the evaluator's part ----------
+
+fn work_out() -> i64 {
+    @unsafe {
+        let t: i64 = tables.SITE;
+        let o: i64 = ld(t + tables.T_OWN);
+        let key: i64 = t + tables.T_KEY;
+        let mut i: i64 = 0;
+        while i < ld(o + O_WORDS) { st(STATE + ld(ld(o + O_NUMBERS) + i * 8) * 8, ld(key + i * 8)); i = i + 1; }
+        i = 0;
+        while i < search.VARS {
+            let s: i64 = ld(drive.ROOTS + i * 8);
+            st(ROW + i * 8, if ((ld(o + O_READS) >> least(i)) & 1) == 1 { shape.decode(s, STATE) } else { NONE });
+            st(NEXT + i * 8, if ((ld(o + O_NEXT) >> least(i)) & 1) == 1 { shape.decode(s, STATE) } else { NONE });
+            i = i + 1;
+        }
+        i = 0;
+        while i < ld(o + O_PARTS) { let p: i64 = ld(o + O_LIST) + i * 16; st(ld(p), shape.decode(ld(p + 8), key + ld(o + O_WORDS) * 8)); i = i + 1; }
+        // What the names gave the last time was for other values.
+        i = 0;
+        while i < ld(o + O_NAMES) { let b: i64 = ld(ld(o + O_COPIES) + i * 8); st(b + 40, NONE); st(b + 48, 0); st(b + 56, 0); i = i + 1; }
+        eval.save_place(PLACE);
+        eval.abandon(top());
+        eval.look_at(ROW, NEXT, 0);
+        let v: i64 = eval.eval(ld(o + O_NODE), ld(o + O_ENV));
+        let mut r: i64 = 0;
+        if ld(o + O_CONDITION) == 1 {
+            if v != value.TRUE && v != value.FALSE { link.leave(); }
+            r = if v == value.TRUE { 1 } else { 0 };
+        } else {
+            let w: i64 = value.plain(v);
+            if value.lazy(w) || !eval.ALIKE && value.shaped(v) != w { link.leave(); }
+            r = shape.handle(w);
+        }
+        eval.back_to_place(PLACE);
+        r
+    }
+}
+fn least(i: i64) -> i64 { if i > 62 { 62 } else { i } }
+
+// For the tables: this module's work, and what is left for seqs.blood
+fn answers() -> i64 { if tables.asked_for() == tables.EXPRESSION { work_out() } else { seqs.from_table() } }
+
+// For -stats: the expressions for which the evaluator has worked out most values, and where they stand
+static mut TABLES: i64 = 0;
+const MOST_SAID: i64 = 6; const FEW: i64 = 1000;
+static mut SAY_MORE: fn() -> i64 = remembered;
+fn say_stats() -> i64 {
+    @unsafe {
+        let f: fn() -> i64 = SAY_MORE;
+        f();
+        let mut said: i64 = 0;
+        while said < MOST_SAID {
+            let mut best: i64 = -1;
+            let mut i: i64 = 0;
+            while i < mem.cnt(TABLES) { if mem.at(TABLES, i) != 0 && (best < 0 || tables.answers_in(mem.at(TABLES, i)) > tables.answers_in(mem.at(TABLES, best))) { best = i; } i = i + 1; }
+            if best < 0 || tables.answers_in(mem.at(TABLES, best)) < FEW { return 0; }
+            let t: i64 = mem.at(TABLES, best);
+            mem.say("Engine: "); mem.num(tables.answers_in(t)); mem.say(" values worked out by the evaluator, for keys of "); mem.num(tables.key_words(t)); mem.say(" words, at ");
+            resolve.say_place(ld(ld(t + tables.T_OWN) + O_NODE)); mem.ch(10);
+            mem.put(TABLES, best, 0);
+            said = said + 1;
+        }
+    }
+    0
+}
+
+// After seqs.choose().
+pub fn choose() {
+    @unsafe {
+        code.RECALL = remembered;
+        held.choose(answers);
+        if TEXT != 0 { return; }
+        TABLES = mem.arr(0); SAY_MORE = drive.MORE_STATS; drive.MORE_STATS = say_stats;
+        TEXT = mem.pages(TEXTS * 48); USED_NAMES = mem.arr(0); MET = mem.arr(0); COPIES = mem.arr(0); WIRES = mem.arr(0);
+        ROW = grab(search.VARS + 1); NEXT = grab(search.VARS + 1); STATE = grab(256); PLACE = grab(eval.PLACE / 8);
+    }
+}

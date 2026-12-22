@@ -1,0 +1,1444 @@
+// TLA+ modules to trees. The operator ranges are those of SANY, TLC's parser, so an expression
+// SANY refuses as a precedence conflict is refused here too.
+
+mod mem;
+mod lex;
+use mem.{ld, st, grab, arr, cnt, cut, at, put, add, say, num, ch, quit};
+use lex.{name, say_name, T_END, T_NAME, T_NUM, T_STR, T_OP, T_DASH, T_CLOSE, T_STEP, TOK};
+
+// A node is ten words: kind, a, b, c, n, first line and column, last line and column, module name.
+pub fn kind(n: i64) -> i64 { ld(n) }
+pub fn na(n: i64) -> i64 { ld(n + 8) }
+pub fn nb(n: i64) -> i64 { ld(n + 16) }
+pub fn nc(n: i64) -> i64 { ld(n + 24) }
+pub fn nn(n: i64) -> i64 { ld(n + 32) }
+pub fn item(list: i64, i: i64) -> i64 { ld(list + i * 8) }
+
+pub const N_INT: i64 = 1;       // a value
+pub const N_STR: i64 = 2;       // a name
+pub const N_ID: i64 = 3;        // a name, b arguments, n
+pub const N_PATH: i64 = 4;      // b steps [name, arguments, count], n: A!B(x)!C
+pub const N_CONJ: i64 = 5;      // b items, n
+pub const N_DISJ: i64 = 6;      // b items, n
+pub const N_ALL: i64 = 7;       // b bounds, n, a body
+pub const N_EX: i64 = 8;        // b bounds, n, a body
+pub const N_CHOOSE: i64 = 9;    // b bounds, n = 1, a body
+pub const N_FILTER: i64 = 10;   // b bounds, n = 1, a body
+pub const N_MAP: i64 = 11;      // b bounds, n, a element
+pub const N_ENUM: i64 = 12;     // b items, n
+pub const N_FCN: i64 = 13;      // b bounds, n, a body, c 1 when written f[x \in S] == e, 2 when e also uses f
+pub const N_FSET: i64 = 14;     // a domain, b range
+pub const N_REC: i64 = 15;      // b pairs name, value; n
+pub const N_RSET: i64 = 16;     // b pairs name, set; n
+pub const N_TUP: i64 = 17;      // b items, n
+pub const N_PROD: i64 = 18;     // b sets, n
+pub const N_EXCEPT: i64 = 19;   // a function, b updates [value, count, (1 field | 0 index, x)...], n
+pub const N_AT: i64 = 20;
+pub const N_APPLY: i64 = 21;    // a function, c argument
+pub const N_DOT: i64 = 22;      // a record, c name
+pub const N_IF: i64 = 23;       // a, b, c
+pub const N_CASE: i64 = 24;     // b pairs guard, value; n; c the OTHER value or 0
+pub const N_LET: i64 = 25;      // b definitions, n, a body
+pub const N_PRIME: i64 = 26;    // a
+pub const N_BOX: i64 = 27;      // a: []a
+pub const N_DIAMOND: i64 = 28;  // a
+pub const N_SQUARE: i64 = 29;   // a action, b subscript: [a]_b
+pub const N_ANGLE: i64 = 30;    // a action, b subscript: <<a>>_b
+pub const N_FAIR: i64 = 31;     // a action, b subscript, c 0 weak or 1 strong
+pub const N_LAMBDA: i64 = 32;   // b parameters [name, arity], n, a body
+pub const N_TEMPORAL: i64 = 33; // \AA, \EE: b bounds, n, a body, c 0 all or 1 exists
+pub const N_LABEL: i64 = 34;    // P(x) :: a: b the nodes of its parameters, n, c its name; gone after resolving
+// Words 10 and 11 belong to infer.blood, and the last three to resolve.blood: the variables of instances that a node stands for,
+// for what ENABLED, WF or SF is about the instance around it, and the name A!P that a node was written as.
+pub const NODE: i64 = 15;
+pub const OWN: i64 = 96; pub const MARK: i64 = 104; pub const WRITTEN: i64 = 112;
+
+// Kinds that only name resolution and the config make.
+pub const R_LOCAL: i64 = 40;    // a name bound by a quantifier, a parameter or an update
+pub const R_VAR: i64 = 41;      // a number of a state variable
+pub const R_CALL: i64 = 42;     // a definition, b arguments, n, c 1 when some are those of an instance, as in A(x)!B
+pub const R_LETREF: i64 = 43;   // a definition made by LET, b arguments, n
+pub const R_PRIM: i64 = 44;     // a built-in operator, b arguments, n
+pub const R_PARAM: i64 = 45;    // a name of an operator parameter, b arguments, n
+pub const R_OPER: i64 = 46;     // an operator passed as an argument: a node kind above, b its a, n arity
+pub const R_MODEL: i64 = 47;    // a name of a model value
+
+// Units of a module: [kind, x, y].
+pub const U_CONST: i64 = 1;     // x name, y arity
+pub const U_VAR: i64 = 2;       // x name
+pub const U_DEF: i64 = 3;       // x definition
+pub const U_INSTANCE: i64 = 4;  // x instance, y 1 when LOCAL
+pub const U_ASSUME: i64 = 5;    // x expression, y its name or 0
+pub const U_REC: i64 = 6;       // x name, y arity
+pub const U_MODULE: i64 = 7;    // x module
+pub const U_THEOREM: i64 = 8;   // x expression or 0, y its name or 0
+
+// A definition: [name, parameters [name, arity], count, body, instance or 0, local, node with its place].
+pub const D_NAME: i64 = 0;
+pub const D_PARAMS: i64 = 8;
+pub const D_COUNT: i64 = 16;
+pub const D_BODY: i64 = 24;
+pub const D_INST: i64 = 32;
+pub const D_LOCAL: i64 = 40;
+pub const D_PLACE: i64 = 48;
+
+// An instance: [module name, substitutions [name, expression], count, node with its place].
+// A module: [name, units, count, extended names, count, first token, names it depends on, count].
+pub const M_NAME: i64 = 0;
+pub const M_UNITS: i64 = 8;
+pub const M_COUNT: i64 = 16;
+pub const M_EXT: i64 = 24;
+pub const M_EXTS: i64 = 32;
+pub const M_TOKENS: i64 = 40;
+pub const M_DEPS: i64 = 48;
+pub const M_DEP_COUNT: i64 = 56;
+
+static mut P: i64 = 0;        // current token
+static mut EDGE: i64 = 0;     // a token at or left of this column ends the current bullet item
+static mut MOD: i64 = 0;
+static mut DEPS: i64 = 0;     // modules named by EXTENDS and INSTANCE
+static mut LIST: i64 = 0;     // items of the lists being read
+static mut INFIX: i64 = 0;    // by name: [low, high, left associative]
+static mut PREFIX: i64 = 0;
+static mut POSTFIX: i64 = 0;
+static mut ARITY: i64 = 0;    // of the name declare() read last
+static mut SHAPE: i64 = 0;    // the last expression made by an infix or a postfix operator, unless in parentheses
+static mut LAST: i64 = 0;     // low end of the range of the operator read last
+static mut UPDATE: i64 = 0;   // 1 inside the updates of an EXCEPT, the only place for @ outside a proof
+static mut PROOF: i64 = 0;    // 1 inside a theorem and its proof, which are read but never evaluated
+static mut ODD: i64 = 0;      // 1 when the theorem holds a form that only a proof system understands
+pub static mut TOO_BIG: i64 = 0;  // the first number TLC refuses: its spelling
+pub static mut REAL: i64 = 0;     // the node of the first real number, such as 1.5
+
+pub static mut O_AND: i64 = 0; pub static mut O_OR: i64 = 0; pub static mut O_IN: i64 = 0;
+static mut O_LP: i64 = 0; static mut O_RP: i64 = 0; static mut O_LB: i64 = 0; static mut O_RB: i64 = 0;
+static mut O_LC: i64 = 0; static mut O_RC: i64 = 0; static mut O_LT: i64 = 0; static mut O_GT: i64 = 0;
+static mut O_GTU: i64 = 0; static mut O_RBU: i64 = 0; static mut O_COMMA: i64 = 0; static mut O_COLON: i64 = 0;
+static mut O_DOT: i64 = 0; static mut O_BANG: i64 = 0; static mut O_PRIME: i64 = 0; static mut O_DEF: i64 = 0;
+static mut O_MAPS: i64 = 0; static mut O_ARROW: i64 = 0; static mut O_FROM: i64 = 0; static mut O_BOX: i64 = 0;
+static mut O_DIAMOND: i64 = 0; static mut O_AT: i64 = 0; static mut O_X: i64 = 0; static mut O_LABEL: i64 = 0;
+static mut O_E: i64 = 0; static mut O_A: i64 = 0; static mut O_EE: i64 = 0; static mut O_AA: i64 = 0;
+static mut O_WF: i64 = 0; static mut O_SF: i64 = 0; static mut O_EQ: i64 = 0;
+pub static mut O_MINUS: i64 = 0; pub static mut O_NEG: i64 = 0;
+static mut O_LAND: i64 = 0; static mut O_LOR: i64 = 0;
+
+static mut K_IF: i64 = 0; static mut K_THEN: i64 = 0; static mut K_ELSE: i64 = 0; static mut K_CASE: i64 = 0;
+static mut K_OTHER: i64 = 0; static mut K_LET: i64 = 0; static mut K_IN: i64 = 0; static mut K_CHOOSE: i64 = 0;
+static mut K_EXCEPT: i64 = 0; static mut K_LAMBDA: i64 = 0; static mut K_INSTANCE: i64 = 0; static mut K_WITH: i64 = 0;
+static mut K_LOCAL: i64 = 0; static mut K_RECURSIVE: i64 = 0; static mut K_EXTENDS: i64 = 0; static mut K_MODULE: i64 = 0;
+static mut K_VARIABLE: i64 = 0; static mut K_VARIABLES: i64 = 0; static mut K_CONSTANT: i64 = 0; static mut K_CONSTANTS: i64 = 0;
+static mut K_ASSUME: i64 = 0; static mut K_ASSUMPTION: i64 = 0; static mut K_AXIOM: i64 = 0; static mut K_UNDER: i64 = 0;
+static mut K_PROOF: i64 = 0; static mut K_BY: i64 = 0; static mut K_OBVIOUS: i64 = 0; static mut K_OMITTED: i64 = 0;
+static mut K_QED: i64 = 0; static mut K_USE: i64 = 0; static mut K_HIDE: i64 = 0; static mut K_DEFINE: i64 = 0;
+static mut K_SUFFICES: i64 = 0; static mut K_PROVE: i64 = 0; static mut K_HAVE: i64 = 0; static mut K_TAKE: i64 = 0;
+static mut K_WITNESS: i64 = 0; static mut K_PICK: i64 = 0; static mut K_NEW: i64 = 0; static mut K_DEF: i64 = 0;
+static mut K_DEFS: i64 = 0; static mut K_ONLY: i64 = 0; static mut K_THEOREM: i64 = 0;
+static mut WORDS: i64 = 0;    // reserved words, which are never names
+
+fn infix(s: &str, low: i64, high: i64, left: i64) {
+    let r: i64 = grab(3);
+    st(r, low); st(r + 8, high); st(r + 16, left);
+    @unsafe { put(INFIX, name(s), r); }
+}
+fn prefix(s: &str, low: i64, high: i64) {
+    let r: i64 = grab(3);
+    st(r, low); st(r + 8, high);
+    @unsafe { put(PREFIX, name(s), r); }
+}
+fn postfix(s: &str) { @unsafe { put(POSTFIX, name(s), 1); } }
+fn word(s: &str) -> i64 {
+    let k: i64 = name(s);
+    @unsafe { add(WORDS, k); }
+    k
+}
+
+pub fn setup() {
+    @unsafe {
+        INFIX = arr(1024); PREFIX = arr(1024); POSTFIX = arr(1024); LIST = arr(0); DEPS = arr(0); WORDS = arr(0);
+        O_AND = name("/\\"); O_OR = name("\\/"); O_IN = name("\\in"); O_LP = name("("); O_RP = name(")");
+        O_LB = name("["); O_RB = name("]"); O_LC = name("{"); O_RC = name("}"); O_LT = name("<<"); O_GT = name(">>");
+        O_GTU = name(">>_"); O_RBU = name("]_"); O_COMMA = name(","); O_COLON = name(":"); O_DOT = name(".");
+        O_BANG = name("!"); O_PRIME = name("'"); O_DEF = name("=="); O_MAPS = name("|->"); O_ARROW = name("->");
+        O_FROM = name("<-"); O_BOX = name("[]"); O_DIAMOND = name("<>"); O_AT = name("@"); O_X = name("\\X");
+        O_LABEL = name("::"); O_E = name("\\E"); O_A = name("\\A"); O_EE = name("\\EE"); O_AA = name("\\AA");
+        O_WF = name("WF_"); O_SF = name("SF_"); O_EQ = name("="); O_MINUS = name("-"); O_NEG = name("-.");
+        O_LAND = name("\\land"); O_LOR = name("\\lor");
+        K_IF = word("IF"); K_THEN = word("THEN"); K_ELSE = word("ELSE"); K_CASE = word("CASE"); K_OTHER = word("OTHER");
+        K_LET = word("LET"); K_IN = word("IN"); K_CHOOSE = word("CHOOSE"); K_EXCEPT = word("EXCEPT"); K_LAMBDA = word("LAMBDA");
+        K_INSTANCE = word("INSTANCE"); K_WITH = word("WITH"); K_LOCAL = word("LOCAL"); K_RECURSIVE = word("RECURSIVE");
+        K_EXTENDS = word("EXTENDS"); K_MODULE = word("MODULE"); K_VARIABLE = word("VARIABLE"); K_VARIABLES = word("VARIABLES");
+        K_CONSTANT = word("CONSTANT"); K_CONSTANTS = word("CONSTANTS"); K_ASSUME = word("ASSUME");
+        K_ASSUMPTION = word("ASSUMPTION"); K_AXIOM = word("AXIOM"); K_UNDER = word("_");
+        K_PROOF = word("PROOF"); K_BY = word("BY"); K_OBVIOUS = word("OBVIOUS"); K_OMITTED = word("OMITTED"); K_QED = word("QED");
+        K_USE = word("USE"); K_HIDE = word("HIDE"); K_DEFINE = word("DEFINE"); K_SUFFICES = word("SUFFICES");
+        K_PROVE = word("PROVE"); K_HAVE = word("HAVE"); K_TAKE = word("TAKE"); K_WITNESS = word("WITNESS"); K_PICK = word("PICK");
+        K_NEW = word("NEW"); K_DEF = word("DEF"); K_DEFS = word("DEFS"); K_ONLY = word("ONLY"); K_THEOREM = word("THEOREM");
+    }
+    word("LEMMA"); word("PROPOSITION"); word("COROLLARY"); word("STATE"); word("ACTION"); word("ACTIONS"); word("TEMPORAL");
+    word("TEMPORALS");
+    infix("^", 140, 140, 0); infix("/", 130, 130, 0); infix("*", 130, 130, 1); infix("-", 110, 110, 1);
+    infix("+", 100, 100, 1); infix("=", 50, 50, 0); infix("/\\", 30, 30, 1); infix("\\/", 30, 30, 1);
+    infix("~>", 20, 20, 0); infix("=>", 10, 10, 0); infix("\\cdot", 50, 140, 1); infix("<=>", 20, 20, 0);
+    infix("-+->", 20, 20, 0); infix("/=", 50, 50, 0); infix("\\subseteq", 50, 50, 0); infix("\\in", 50, 50, 0);
+    infix("\\notin", 50, 50, 0); infix("<", 50, 50, 0); infix("<=", 50, 50, 0); infix(">", 50, 50, 0); infix(">=", 50, 50, 0);
+    infix("\\X", 100, 130, 1); infix("\\", 80, 80, 0); infix("\\cap", 80, 80, 1); infix("\\cup", 80, 80, 1);
+    infix("...", 90, 90, 0); infix("..", 90, 90, 0); infix("|", 100, 110, 1); infix("||", 100, 110, 1);
+    infix("&&", 130, 130, 1); infix("&", 130, 130, 1); infix("$$", 90, 130, 1); infix("$", 90, 130, 1);
+    infix("??", 90, 130, 1); infix("%%", 100, 110, 1); infix("%", 100, 110, 0); infix("##", 90, 130, 1);
+    infix("++", 100, 100, 1); infix("--", 110, 110, 1); infix("**", 130, 130, 1); infix("//", 130, 130, 0);
+    infix("^^", 140, 140, 0); infix("@@", 60, 60, 1); infix("!!", 90, 130, 0); infix("|-", 50, 50, 0);
+    infix("|=", 50, 50, 0); infix("-|", 50, 50, 0); infix("=|", 50, 50, 0); infix("<:", 70, 70, 0); infix(":>", 70, 70, 0);
+    infix(":=", 50, 50, 0); infix("::=", 50, 50, 0); infix("\\oplus", 100, 100, 1); infix("\\ominus", 110, 110, 1);
+    infix("\\odot", 130, 130, 1); infix("\\oslash", 130, 130, 0); infix("\\otimes", 130, 130, 1);
+    infix("\\uplus", 90, 130, 1); infix("\\sqcap", 90, 130, 1); infix("\\sqcup", 90, 130, 1); infix("\\div", 130, 130, 0);
+    infix("\\wr", 90, 140, 0); infix("\\star", 130, 130, 1); infix("\\o", 130, 130, 1); infix("\\bigcirc", 130, 130, 1);
+    infix("\\bullet", 130, 130, 1); infix("\\prec", 50, 50, 0); infix("\\succ", 50, 50, 0); infix("\\preceq", 50, 50, 0);
+    infix("\\succeq", 50, 50, 0); infix("\\sim", 50, 50, 0); infix("\\simeq", 50, 50, 0); infix("\\ll", 50, 50, 0);
+    infix("\\gg", 50, 50, 0); infix("\\asymp", 50, 50, 0); infix("\\subset", 50, 50, 0); infix("\\supset", 50, 50, 0);
+    infix("\\supseteq", 50, 50, 0); infix("\\approx", 50, 50, 0); infix("\\cong", 50, 50, 0); infix("\\sqsubset", 50, 50, 0);
+    infix("\\sqsubseteq", 50, 50, 0); infix("\\sqsupset", 50, 50, 0); infix("\\sqsupseteq", 50, 50, 0);
+    infix("\\doteq", 50, 50, 0); infix("\\propto", 50, 50, 0);
+    prefix("~", 40, 40); prefix("-", 120, 120); prefix("-.", 120, 120); prefix("[]", 40, 150); prefix("<>", 40, 150);
+    prefix("ENABLED", 40, 150); prefix("UNCHANGED", 40, 150); prefix("SUBSET", 80, 80); prefix("UNION", 80, 80);
+    prefix("DOMAIN", 90, 90);
+    word("ENABLED"); word("UNCHANGED"); word("SUBSET"); word("UNION"); word("DOMAIN");
+    postfix("^+"); postfix("^*"); postfix("^#");
+}
+
+fn table(t: i64, s: i64) -> i64 { if s < 1024 { at(t, s) } else { 0 } }
+
+fn reserved(s: i64) -> bool {
+    @unsafe {
+        let n: i64 = cnt(WORDS);
+        let mut i: i64 = 0;
+        while i < n {
+            if at(WORDS, i) == s { return true; }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+// ---------- the current token ----------
+
+fn tk() -> i64 { @unsafe { if ld(P + 24) <= EDGE { T_END } else { ld(P) } } }
+fn tv() -> i64 { @unsafe { ld(P + 8) } }
+fn col() -> i64 { @unsafe { ld(P + 24) } }
+fn next() { @unsafe { P = P + TOK; } }
+// The operator of a token. The words \land and \lor mean the signs, except as bullets.
+fn op_at(t: i64) -> i64 {
+    @unsafe {
+        let s: i64 = ld(t + 8);
+        if s == O_LAND { O_AND } else if s == O_LOR { O_OR } else { s }
+    }
+}
+fn is(s: i64) -> bool { tk() == T_OP && tv() == s }
+fn is_word(s: i64) -> bool { tk() == T_NAME && tv() == s }
+fn peek_is(k: i64, s: i64) -> bool { @unsafe { ld(P + TOK * k) == T_OP && ld(P + TOK * k + 8) == s } }
+
+fn sign_at(t: i64, s: i64) -> bool { ld(t) == T_OP && ld(t + 8) == s }
+fn word_at(t: i64, s: i64) -> bool { ld(t) == T_NAME && ld(t + 8) == s }
+fn name_at(t: i64) -> bool { ld(t) == T_NAME && !reserved(ld(t + 8)) }
+
+fn say_token(t: i64) {
+    let k: i64 = ld(t);
+    if k == T_END { say("end of file"); }
+    else if k == T_NUM { if ld(t + 8) >= lex.BIG { say_name(ld(t + 8) - lex.BIG); } else { num(ld(t + 8)); } }
+    else if k == T_STEP { say("a proof step"); }
+    else if k == T_DASH { say("----"); }
+    else if k == T_CLOSE { say("===="); }
+    else { say_name(ld(t + 8)); }
+}
+
+pub fn bad_module() {
+    say("\nError: Parsing or semantic analysis failed.\n");
+    quit(150);
+}
+
+fn wrong(expected: &str) -> i64 {
+    @unsafe {
+        say("***Parse Error***\nWas expecting ");
+        say(expected);
+        say("\nEncountered \"");
+        say_token(P);
+        say("\" at line ");
+        num(ld(P + 16));
+        say(", column ");
+        num(ld(P + 24));
+        say(" of module ");
+        say_name(MOD);
+    }
+    bad_module();
+    0
+}
+
+fn want(s: i64, text: &str) {
+    if !is(s) { wrong(text); }
+    next();
+}
+fn want_word(s: i64, text: &str) {
+    if !is_word(s) { wrong(text); }
+    next();
+}
+fn ident() -> i64 {
+    if tk() != T_NAME || reserved(tv()) { wrong("an identifier"); }
+    let s: i64 = tv();
+    next();
+    s
+}
+
+// The name of a field or a module, which may be a reserved word.
+fn any_name() -> i64 {
+    if tk() != T_NAME { wrong("a name"); }
+    let s: i64 = tv();
+    next();
+    s
+}
+
+// ---------- nodes and lists ----------
+
+pub fn new_node(k: i64, like: i64, a: i64, b: i64, c: i64, n: i64) -> i64 {
+    let r: i64 = grab(NODE);
+    st(r, k); st(r + 8, a); st(r + 16, b); st(r + 24, c); st(r + 32, n);
+    if like != 0 {
+        let mut i: i64 = 40;
+        while i < 80 { st(r + i, ld(like + i)); i = i + 8; }
+    }
+    r
+}
+
+fn node(k: i64, first: i64, a: i64, b: i64, c: i64, n: i64) -> i64 {
+    let r: i64 = grab(NODE);
+    st(r, k); st(r + 8, a); st(r + 16, b); st(r + 24, c); st(r + 32, n);
+    @unsafe {
+        let last: i64 = P - TOK;
+        st(r + 40, ld(first + 16)); st(r + 48, ld(first + 24));
+        st(r + 56, ld(last + 16)); st(r + 64, ld(last + 32));
+        st(r + 72, MOD);
+    }
+    r
+}
+fn mark() -> i64 { @unsafe { cnt(LIST) } }
+fn push_item(x: i64) { @unsafe { add(LIST, x); } }
+fn take(base: i64) -> i64 {
+    @unsafe {
+        let n: i64 = cnt(LIST) - base;
+        let r: i64 = grab(n + 1);
+        let mut i: i64 = 0;
+        while i < n { st(r + i * 8, at(LIST, base + i)); i = i + 1; }
+        cut(LIST, base);
+        r
+    }
+}
+fn list1(x: i64) -> i64 { let r: i64 = grab(1); st(r, x); r }
+fn list2(x: i64, y: i64) -> i64 { let r: i64 = grab(2); st(r, x); st(r + 8, y); r }
+
+// ---------- expressions ----------
+
+pub fn expr() -> i64 { climb(0, 0, 0, 0) }
+
+fn conflict(a: i64, b: i64) {
+    @unsafe {
+        say("***Parse Error***\nPrecedence conflict between ops ");
+        say_name(a);
+        say(" and ");
+        say_name(b);
+        say(" at line ");
+        num(ld(P + 16));
+        say(", column ");
+        num(ld(P + 24));
+        say(" of module ");
+        say_name(MOD);
+    }
+    bad_module();
+}
+
+// Reads an operand and every operator that binds tighter than the one on its left,
+// which has the range low..high.
+fn climb(low: i64, high: i64, left: i64, by: i64) -> i64 {
+    let first: i64 = @unsafe { P };
+    let mut l: i64 = operand(low, high, by);
+    loop {
+        if tk() != T_OP { break; }
+        let s: i64 = op_at(@unsafe { P });
+        let r: i64 = table(@unsafe { INFIX }, s);
+        if r == 0 { break; }
+        let lo: i64 = ld(r);
+        let hi: i64 = ld(r + 8);
+        if by != 0 {
+            if hi < low { break; }
+            if lo <= high {
+                if s == by && left == 1 { break; }
+                conflict(by, s);
+            }
+        }
+        next();
+        @unsafe { LAST = lo; }
+        if s == @unsafe { O_X } {
+            let m: i64 = mark();
+            push_item(l);
+            push_item(climb(lo, hi, 1, s));
+            while is(s) { next(); push_item(climb(lo, hi, 1, s)); }
+            let k: i64 = mark() - m;
+            l = node(N_PROD, first, 0, take(m), 0, k);
+            continue;
+        }
+        let q: i64 = climb(lo, hi, ld(r + 16), s);
+        if s == @unsafe { O_AND } { l = node(N_CONJ, first, 0, list2(l, q), 0, 2); }
+        else if s == @unsafe { O_OR } { l = node(N_DISJ, first, 0, list2(l, q), 0, 2); }
+        else { l = node(N_ID, first, s, list2(l, q), 0, 2); }
+        @unsafe { SHAPE = l; }
+    }
+    l
+}
+
+fn bullets(s: i64) -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        let c: i64 = col();
+        let outer: i64 = EDGE;
+        let m: i64 = mark();
+        while tk() == T_OP && tv() == s && col() == c {
+            next();
+            EDGE = c;
+            push_item(expr());
+            EDGE = outer;
+        }
+        let k: i64 = mark() - m;
+        node(if s == O_AND { N_CONJ } else { N_DISJ }, first, 0, take(m), 0, k)
+    }
+}
+
+// The token after "x, y, z" at t, or 0.
+fn after_names(t: i64) -> i64 {
+    let mut q: i64 = t;
+    loop {
+        if !name_at(q) { return 0; }
+        q = q + TOK;
+        if !sign_at(q, @unsafe { O_COMMA }) { return q; }
+        q = q + TOK;
+    }
+    0
+}
+
+// Whether the text reads "x, y \in" or "<<x, y>> \in". TLC decides on this alone, after "{" as after "[".
+fn bound_ahead() -> bool {
+    @unsafe {
+        let mut t: i64 = P;
+        if is(O_LT) {
+            let mut deep: i64 = 1;
+            while deep > 0 {
+                t = t + TOK;
+                if ld(t) == T_END || sign_at(t, O_AT) { return false; }
+                if sign_at(t, O_LT) { deep = deep + 1; }
+                if sign_at(t, O_GT) { deep = deep - 1; }
+            }
+            t = t + TOK;
+        } else {
+            t = after_names(P);
+            if t == 0 { return false; }
+        }
+        sign_at(t, O_IN)
+    }
+}
+
+// The names of a quantifier without a set, as a bound for each.
+fn loose_names() -> i64 {
+    let m: i64 = mark();
+    loop {
+        let r: i64 = grab(4);
+        st(r + 16, 1); st(r + 24, ident());
+        push_item(r);
+        if !is(@unsafe { O_COMMA }) { break; }
+        next();
+    }
+    m
+}
+
+// "x, y \in S, <<a, b>> \in T" as entries [1 when a tuple, set, count, names...].
+fn bounds() -> i64 {
+    @unsafe {
+        let m: i64 = mark();
+        loop {
+            if is(O_LT) {
+                let r: i64 = tuple_bound();
+                want(O_IN, "\"\\in\"");
+                st(r + 8, expr());
+                push_item(r);
+            } else {
+                let b: i64 = mark();
+                push_item(ident());
+                while is(O_COMMA) { next(); push_item(ident()); }
+                let n: i64 = mark() - b;
+                let list: i64 = take(b);
+                want(O_IN, "\"\\in\"");
+                let s: i64 = expr();
+                let mut i: i64 = 0;
+                while i < n {
+                    push_item(one_bound(item(list, i), s));
+                    i = i + 1;
+                }
+            }
+            if !is(O_COMMA) { break; }
+            next();
+        }
+        m
+    }
+}
+fn one_bound(x: i64, s: i64) -> i64 {
+    let r: i64 = grab(4);
+    st(r + 8, s); st(r + 16, 1); st(r + 24, x);
+    r
+}
+
+fn tuple_bound() -> i64 {
+    @unsafe {
+        want(O_LT, "\"<<\"");
+        let b: i64 = mark();
+        if !is(O_GT) {
+            push_item(ident());
+            while is(O_COMMA) { next(); push_item(ident()); }
+        }
+        want(O_GT, "\">>\"");
+        let n: i64 = mark() - b;
+        let list: i64 = take(b);
+        let r: i64 = grab(3 + n);
+        st(r, 1); st(r + 16, n);
+        let mut i: i64 = 0;
+        while i < n { st(r + 24 + i * 8, item(list, i)); i = i + 1; }
+        r
+    }
+}
+
+fn quantifier(k: i64, c: i64) -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        next();
+        let t: i64 = after_names(P);
+        let m: i64 = if k == N_TEMPORAL || (t != 0 && sign_at(t, O_COLON)) { loose_names() } else { bounds() };
+        let n: i64 = mark() - m;
+        let bs: i64 = take(m);
+        want(O_COLON, "\":\"");
+        let e: i64 = expr();
+        node(k, first, e, bs, c, n)
+    }
+}
+
+// Arguments after "(".
+fn arguments() -> i64 {
+    @unsafe {
+        let m: i64 = mark();
+        loop {
+            push_item(op_or_expr());
+            if !is(O_COMMA) { break; }
+            next();
+        }
+        want(O_RP, "\")\"");
+        m
+    }
+}
+
+fn is_operator(s: i64) -> bool { @unsafe { table(INFIX, s) != 0 || table(PREFIX, s) != 0 || table(POSTFIX, s) != 0 } }
+
+// An operator given by its symbol, as in Fold(+, s) or WITH Op <- +, or else an expression.
+fn op_or_expr() -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        let s: i64 = op_at(P);
+        if is(O_PRIME) && ends_operator(P + TOK, s) {
+            // ' is passed as LAMBDA a : a'.
+            next();
+            let a: i64 = lex.fresh(name("a"));
+            let list: i64 = grab(2);
+            st(list, a);
+            return node(N_LAMBDA, first, node(N_PRIME, first, node(N_ID, first, a, 0, 0, 0), 0, 0, 0), list, 0, 1);
+        }
+        if (tk() != T_OP && tk() != T_NAME) || !is_operator(s) || !ends_operator(P + TOK, s) { return expr(); }
+        if s == O_X { wrong("an operator other than \\X"); }
+        next();
+        if s != O_AND && s != O_OR { return node(N_ID, first, s, 0, 0, 0); }
+        // The junctions are no operators of ours, so /\ is passed as LAMBDA a, b : a /\ b.
+        let a: i64 = lex.fresh(name("a"));
+        let b: i64 = lex.fresh(name("b"));
+        let list: i64 = grab(4);
+        st(list, a); st(list + 16, b);
+        let both: i64 = list2(node(N_ID, first, a, 0, 0, 0), node(N_ID, first, b, 0, 0, 0));
+        let e: i64 = node(if s == O_AND { N_CONJ } else { N_DISJ }, first, 0, both, 0, 2);
+        node(N_LAMBDA, first, e, list, 0, 2)
+    }
+}
+
+// Whether an operator that stands before t has no operands.
+fn ends_operator(t: i64, o: i64) -> bool {
+    @unsafe {
+        let k: i64 = ld(t);
+        if k == T_DASH || k == T_CLOSE || sign_at(t, O_COMMA) || sign_at(t, O_RP) { return true; }
+        if definition_at(t) { return true; }
+        if k != T_NAME { return false; }
+        let s: i64 = ld(t + 8);
+        s == K_LOCAL || s == K_INSTANCE || s == K_THEOREM || s == K_ASSUME || s == K_ASSUMPTION || s == K_AXIOM
+            || s == K_CONSTANT || s == K_CONSTANTS || s == K_VARIABLE || s == K_VARIABLES || s == K_RECURSIVE
+            // TLC's parser takes these for the start of an operand of /\, \/ and -.
+            || o != O_AND && o != O_OR && o != O_MINUS && (s == K_IN || is_theorem(s) || s == K_USE || s == K_HIDE)
+    }
+}
+
+// Expressions that start with a word and reach as far as they can. Returns 0 at any other token.
+fn open_form() -> i64 {
+    @unsafe {
+        if tk() != T_NAME { return 0; }
+        let first: i64 = P;
+        let s: i64 = tv();
+        if s == K_IF {
+            next();
+            let a: i64 = expr();
+            want_word(K_THEN, "\"THEN\"");
+            let b: i64 = expr();
+            want_word(K_ELSE, "\"ELSE\"");
+            let c: i64 = expr();
+            return node(N_IF, first, a, b, c, 0);
+        }
+        if s == K_CASE {
+            next();
+            let m: i64 = mark();
+            let mut other: i64 = 0;
+            loop {
+                if is_word(K_OTHER) && mark() > m {
+                    next();
+                    want(O_ARROW, "\"->\"");
+                    other = expr();
+                    break;
+                }
+                push_item(expr());
+                want(O_ARROW, "\"->\"");
+                push_item(expr());
+                if !is(O_BOX) { break; }
+                next();
+            }
+            let n: i64 = (mark() - m) / 2;
+            return node(N_CASE, first, 0, take(m), other, n);
+        }
+        if s == K_LET {
+            next();
+            let m: i64 = mark();
+            loop {
+                if is_word(K_RECURSIVE) { recursive(); } else { push_item(U_DEF); push_item(definition()); push_item(0); }
+                if is_word(K_IN) { break; }
+            }
+            next();
+            let n: i64 = (mark() - m) / 3;
+            let ds: i64 = take(m);
+            let e: i64 = expr();
+            return node(N_LET, first, e, ds, 0, n);
+        }
+        if s == K_CHOOSE {
+            next();
+            let mut r: i64 = 0;
+            if is(O_LT) { r = tuple_bound(); } else { r = grab(4); st(r + 16, 1); st(r + 24, ident()); }
+            if is(O_IN) { next(); st(r + 8, expr()); }
+            want(O_COLON, "\":\"");
+            let e: i64 = expr();
+            return node(N_CHOOSE, first, e, list1(r), 0, 1);
+        }
+        if s == K_LAMBDA {
+            next();
+            let m: i64 = mark();
+            push_item(ident()); push_item(0);
+            while is(O_COMMA) { next(); push_item(ident()); push_item(0); }
+            let n: i64 = (mark() - m) / 2;
+            let ps: i64 = take(m);
+            want(O_COLON, "\":\"");
+            let e: i64 = expr();
+            return node(N_LAMBDA, first, e, ps, 0, n);
+        }
+        0
+    }
+}
+
+// A name, an operator written like a name, as in +(1, 2), or a proof step; then its arguments and
+// the parts of a longer name such as A!B(x)!C. high is the range of the operator on its left.
+fn primary(high: i64, by: i64) -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        let step: bool = tk() == T_STEP;
+        let s: i64 = if step { 0 } else { op_at(P) };
+        let called: bool = tk() == T_NAME;
+        if step { ODD = 1; }
+        next();
+        let mut list: i64 = 0;
+        let mut n: i64 = 0;
+        if is(O_LP) {
+            next();
+            let m: i64 = arguments();
+            n = mark() - m;
+            list = take(m);
+        }
+        if is(O_LABEL) {
+            let mut i: i64 = 0;
+            while i < n {
+                let x: i64 = item(list, i);
+                if kind(x) != N_ID || nn(x) != 0 || is_operator(na(x)) { wrong("a label before \"::\""); }
+                i = i + 1;
+            }
+            if !called { wrong("a label before \"::\""); }
+            next();
+            let e: i64 = expr();
+            // The label may not change how the expression around it reads.
+            if by != 0 && SHAPE == e && LAST <= high { conflict(by, O_LABEL); }
+            return node(N_LABEL, first, e, list, s, n);
+        }
+        if !is(O_BANG) { return node(N_ID, first, s, list, 0, n); }
+        let m: i64 = mark();
+        push_item(s); push_item(list); push_item(n);
+        while is(O_BANG) {
+            next();
+            if name_at(P) && tk() == T_NAME || tk() == T_OP && is_operator(op_at(P)) { push_item(op_at(P)); next(); }
+            else {
+                if tk() != T_NUM && !is(O_LT) && !is(O_GT) && !is(O_COLON) && !is(O_AT) && !is(O_LP) { wrong("a part of a name"); }
+                if PROOF == 0 {
+                    say("Error: unsupported: a subexpression name such as F!1 at line ");
+                    num(ld(P + 16));
+                    say(" of module ");
+                    say_name(MOD);
+                    ch(10);
+                    quit(75);
+                }
+                ODD = 1;
+                push_item(0);
+                if !is(O_LP) { next(); }
+            }
+            if is(O_LP) {
+                next();
+                let q: i64 = arguments();
+                let k: i64 = mark() - q;
+                let l: i64 = take(q);
+                push_item(l); push_item(k);
+            } else { push_item(0); push_item(0); }
+        }
+        let k: i64 = (mark() - m) / 3;
+        node(N_PATH, first, 0, take(m), 0, k)
+    }
+}
+
+fn prefixed(s: i64, p: i64, low: i64, by: i64) -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        if s == O_MINUS && by != 0 && low > ld(p + 8) { conflict(by, O_NEG); }
+        next();
+        LAST = ld(p);
+        let e: i64 = climb(ld(p), ld(p + 8), 1, s);
+        if s == O_BOX { return node(N_BOX, first, e, 0, 0, 0); }
+        if s == O_DIAMOND { return node(N_DIAMOND, first, e, 0, 0, 0); }
+        node(N_ID, first, if s == O_MINUS { O_NEG } else { s }, list1(e), 0, 1)
+    }
+}
+
+fn braces() -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        next();
+        if is(O_RC) { next(); return node(N_ENUM, first, 0, 0, 0, 0); }
+        let mut e: i64 = 0;
+        if bound_ahead() {
+            let start: i64 = P;
+            let tuple: i64 = if is(O_LT) { tuple_bound() } else { 0 };
+            let x: i64 = if tuple == 0 { ident() } else { 0 };
+            let v: i64 = node(N_ID, start, x, 0, 0, 0);
+            want(O_IN, "\"\\in\"");
+            let s: i64 = expr();
+            if is(O_COLON) {
+                next();
+                if tuple != 0 { st(tuple + 8, s); }
+                let r: i64 = if tuple != 0 { tuple } else { one_bound(x, s) };
+                let p: i64 = expr();
+                want(O_RC, "\"}\"");
+                return node(N_FILTER, first, p, list1(r), 0, 1);
+            }
+            if tuple != 0 { wrong("\":\""); }
+            // TLC has read all of s as the right side of \in: {x \in S = T} is {x \in (S = T)}.
+            e = node(N_ID, start, O_IN, list2(v, s), 0, 2);
+        } else {
+            e = expr();
+            if is(O_COLON) {
+                // TLC refuses {1 \in S : x \in T}; with parentheses around 1 \in S it is a map.
+                if SHAPE == e && kind(e) == N_ID && na(e) == O_IN { wrong("a name before \"\\in\""); }
+                next();
+                let m: i64 = bounds();
+                let n: i64 = mark() - m;
+                let bs: i64 = take(m);
+                want(O_RC, "\"}\"");
+                return node(N_MAP, first, e, bs, 0, n);
+            }
+        }
+        let m: i64 = mark();
+        push_item(e);
+        while is(O_COMMA) { next(); push_item(expr()); }
+        want(O_RC, "\"}\"");
+        let n: i64 = mark() - m;
+        node(N_ENUM, first, 0, take(m), 0, n)
+    }
+}
+
+fn brackets() -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        next();
+        if bound_ahead() {
+            let m: i64 = bounds();
+            let n: i64 = mark() - m;
+            let bs: i64 = take(m);
+            want(O_MAPS, "\"|->\"");
+            let e: i64 = expr();
+            want(O_RB, "\"]\"");
+            return node(N_FCN, first, e, bs, 0, n);
+        }
+        if tk() == T_NAME && (peek_is(1, O_MAPS) || (name_at(P) && peek_is(1, O_COLON))) {
+            let k: i64 = if peek_is(1, O_MAPS) { N_REC } else { N_RSET };
+            let sep: i64 = if k == N_REC { O_MAPS } else { O_COLON };
+            let m: i64 = mark();
+            // Only the first field may be called by a reserved word.
+            push_item(any_name());
+            loop {
+                want(sep, "a field");
+                push_item(expr());
+                if !is(O_COMMA) { break; }
+                next();
+                push_item(ident());
+            }
+            want(O_RB, "\"]\"");
+            let n: i64 = (mark() - m) / 2;
+            return node(k, first, 0, take(m), 0, n);
+        }
+        let e: i64 = expr();
+        if is_word(K_EXCEPT) {
+            next();
+            let m: i64 = mark();
+            let outer: i64 = UPDATE;
+            UPDATE = 1;
+            loop {
+                push_item(update());
+                if !is(O_COMMA) { break; }
+                next();
+            }
+            UPDATE = outer;
+            want(O_RB, "\"]\"");
+            let n: i64 = mark() - m;
+            return node(N_EXCEPT, first, e, take(m), 0, n);
+        }
+        if is(O_ARROW) {
+            next();
+            let r: i64 = expr();
+            want(O_RB, "\"]\"");
+            return node(N_FSET, first, e, r, 0, 0);
+        }
+        want(O_RBU, "\"]_\"");
+        let bare: bool = tk() == T_NAME;
+        let v: i64 = subscript();
+        if bare { take_arguments(v); }
+        node(N_SQUARE, first, e, v, 0, 0)
+    }
+}
+
+// <<a, b>> or <<A>>_v.
+fn angles() -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        next();
+        let m: i64 = mark();
+        if !is(O_GT) && !is(O_GTU) {
+            push_item(expr());
+            while is(O_COMMA) { next(); push_item(expr()); }
+        }
+        let n: i64 = mark() - m;
+        let list: i64 = take(m);
+        if is(O_GTU) {
+            if n != 1 { wrong("\">>\""); }
+            next();
+            let bare: bool = tk() == T_NAME;
+            let v: i64 = subscript();
+            if bare { take_arguments(v); }
+            return node(N_ANGLE, first, item(list, 0), v, 0, 0);
+        }
+        want(O_GT, "\">>\"");
+        node(N_TUP, first, 0, list, 0, n)
+    }
+}
+
+// An expression that starts with a bracket, or 0 at any other token.
+fn enclosed() -> i64 {
+    @unsafe {
+        let mut e: i64 = 0;
+        if is(O_LP) {
+            next();
+            let outer: i64 = EDGE;
+            e = expr();
+            EDGE = outer;
+            want(O_RP, "\")\"");
+        }
+        else if is(O_LC) { e = braces(); }
+        else if is(O_LB) { e = brackets(); }
+        else if is(O_LT) { e = angles(); }
+        SHAPE = 0;
+        e
+    }
+}
+
+// What may follow "]_", ">>_", "WF_" and "SF_": a name, possibly A!B(x), or an expression in brackets.
+// What comes next, such as ' or .f, belongs to the whole expression and not to the subscript.
+fn subscript() -> i64 {
+    if name_at(@unsafe { P }) && tk() == T_NAME { return primary(0, 0); }
+    let e: i64 = enclosed();
+    if e == 0 { return wrong("a name or an expression in brackets"); }
+    e
+}
+
+// Takes the arguments off a name read last and returns them as [list, count].
+fn take_arguments(e: i64) -> i64 {
+    let r: i64 = grab(2);
+    let mut p: i64 = 0;
+    let mut q: i64 = 0;
+    if kind(e) == N_ID && !is_operator(na(e)) { p = e + 16; q = e + 32; }
+    if kind(e) == N_PATH { p = nb(e) + (3 * nn(e) - 2) * 8; q = p + 8; }
+    if p == 0 { return r; }
+    st(r, ld(p)); st(r + 8, ld(q));
+    st(p, 0); st(q, 0);
+    r
+}
+
+// WF_v(A). In WF_v(1)(A) the subscript is v(1).
+fn fairness(strong: i64) -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        next();
+        let bare: bool = tk() == T_NAME;
+        let v: i64 = subscript();
+        let mut a: i64 = 0;
+        if is(O_LP) {
+            next();
+            a = expr();
+            want(O_RP, "\")\"");
+        } else {
+            let r: i64 = if bare { take_arguments(v) } else { grab(2) };
+            if ld(r + 8) != 1 { wrong("one action in parentheses"); }
+            a = item(ld(r), 0);
+        }
+        node(N_FAIR, first, a, v, strong, 0)
+    }
+}
+
+// "!.a[1] = e" as [value, count, (1, name) or (0, index)...].
+fn update() -> i64 {
+    @unsafe {
+        want(O_BANG, "\"!\"");
+        let m: i64 = mark();
+        loop {
+            if is(O_DOT) {
+                next();
+                push_item(1); push_item(any_name());
+            } else if is(O_LB) {
+                next();
+                push_item(0); push_item(indexes(P));
+            } else { break; }
+        }
+        if mark() == m { wrong("\".\" or \"[\""); }
+        want(O_EQ, "\"=\"");
+        let v: i64 = expr();
+        let n: i64 = (mark() - m) / 2;
+        let list: i64 = take(m);
+        let r: i64 = grab(2 + 2 * n);
+        st(r, v); st(r + 8, n);
+        let mut i: i64 = 0;
+        while i < 2 * n { st(r + 16 + i * 8, item(list, i)); i = i + 1; }
+        r
+    }
+}
+
+// The rest of f[a, b] after the bracket: one argument, a tuple when there are several.
+fn indexes(first: i64) -> i64 {
+    @unsafe {
+        let e: i64 = expr();
+        if !is(O_COMMA) { want(O_RB, "\"]\""); return e; }
+        let m: i64 = mark();
+        push_item(e);
+        while is(O_COMMA) { next(); push_item(expr()); }
+        let n: i64 = mark() - m;
+        let list: i64 = take(m);
+        let r: i64 = node(N_TUP, first, 0, list, 0, n);
+        want(O_RB, "\"]\"");
+        r
+    }
+}
+
+// An operand with the operators glued to it. by is the operator on its left, with the range low..high.
+fn operand(low: i64, high: i64, by: i64) -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        let k: i64 = tk();
+        let v: i64 = tv();
+        let mut e: i64 = 0;
+        SHAPE = 0;
+        if k == T_NUM {
+            next();
+            if v >= lex.BIG && TOO_BIG == 0 { TOO_BIG = v - lex.BIG; }
+            e = node(N_INT, first, if v >= lex.BIG { 0 } else { v }, 0, 0, 0);
+            if is(O_DOT) && ld(P + TOK) == T_NUM { next(); next(); if REAL == 0 { REAL = e; } }
+        }
+        else if k == T_STR { next(); e = node(N_STR, first, v, 0, 0, 0); }
+        else if k == T_NAME {
+            e = open_form();
+            if e != 0 { return e; }
+            let p: i64 = table(PREFIX, v);
+            if p != 0 { return prefixed(v, p, low, by); }
+            if reserved(v) { return wrong("an expression"); }
+            e = primary(high, by);
+        }
+        else if k == T_STEP && PROOF == 1 { e = primary(high, by); }
+        else if k == T_OP {
+            if v == O_E { return quantifier(N_EX, 0); }
+            if v == O_A { return quantifier(N_ALL, 0); }
+            if v == O_EE { return quantifier(N_TEMPORAL, 1); }
+            if v == O_AA { return quantifier(N_TEMPORAL, 0); }
+            if v == O_AND || v == O_OR { e = bullets(v); SHAPE = 0; }
+            else if v == O_AT && (UPDATE == 1 || PROOF == 1) { next(); e = node(N_AT, first, 0, 0, 0, 0); }
+            else if v == O_WF { e = fairness(0); }
+            else if v == O_SF { e = fairness(1); }
+            else {
+                e = enclosed();
+                if e == 0 {
+                    let p: i64 = table(PREFIX, v);
+                    if p != 0 && v != O_NEG { return prefixed(v, p, low, by); }
+                    // An operator before "(" is written like a name. A proof may also list one alone.
+                    if !is_operator(op_at(P)) || (PROOF == 0 && !peek_is(1, O_LP)) { return wrong("an expression"); }
+                    e = primary(high, by);
+                }
+            }
+        }
+        else { return wrong("an expression"); }
+        suffixes(e, first, high, by)
+    }
+}
+
+fn suffixes(start: i64, first: i64, high: i64, by: i64) -> i64 {
+    @unsafe {
+        let mut e: i64 = start;
+        loop {
+            if tk() != T_OP { break; }
+            let s: i64 = tv();
+            if s == O_PRIME || table(POSTFIX, s) != 0 {
+                // [], <>, ENABLED and UNCHANGED reach as high as a postfix operator.
+                if by != 0 && high >= 150 { conflict(by, s); }
+                next();
+                e = if s == O_PRIME { node(N_PRIME, first, e, 0, 0, 0) } else { node(N_ID, first, s, list1(e), 0, 1) };
+                SHAPE = e;
+                LAST = 150;
+            }
+            else if s == O_LB { next(); let x: i64 = indexes(P); e = node(N_APPLY, first, e, 0, x, 0); LAST = 160; }
+            else if s == O_DOT { next(); let f: i64 = any_name(); e = node(N_DOT, first, e, 0, f, 0); }
+            else { break; }
+        }
+        e
+    }
+}
+
+// ---------- units ----------
+
+fn unit(k: i64, x: i64, y: i64) { push_item(k); push_item(x); push_item(y); }
+
+fn recursive() {
+    @unsafe {
+        next();
+        loop {
+            let s: i64 = declare();
+            unit(U_REC, s, ARITY);
+            if !is(O_COMMA) { break; }
+            next();
+        }
+    }
+}
+
+// The "(_, _)" of a declaration.
+fn arity() -> i64 {
+    @unsafe {
+        if !is(O_LP) { return 0; }
+        let mut n: i64 = 0;
+        loop {
+            next();
+            want_word(K_UNDER, "\"_\"");
+            n = n + 1;
+            if !is(O_COMMA) { break; }
+        }
+        want(O_RP, "\")\"");
+        n
+    }
+}
+
+// A declared name: F, F(_, _), _ + _, _ ^+ or -. _. Sets ARITY.
+fn declare() -> i64 {
+    @unsafe {
+        let under: bool = is_word(K_UNDER);
+        if under { next(); }
+        if !under && tk() == T_NAME {
+            let s: i64 = ident();
+            ARITY = arity();
+            return s;
+        }
+        let s: i64 = op_at(P);
+        if tk() != T_OP || s == O_AND || s == O_OR || s == O_X { wrong("a name or an operator"); }
+        ARITY = 1;
+        if under && table(INFIX, s) != 0 { ARITY = 2; }
+        else if under && table(POSTFIX, s) == 0 { wrong("an infix or a postfix operator"); }
+        else if !under && (table(PREFIX, s) == 0 || s == O_MINUS) { wrong("a name or a prefix operator"); }
+        next();
+        if table(POSTFIX, s) == 0 { want_word(K_UNDER, "\"_\""); }
+        s
+    }
+}
+
+fn instance() -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        want_word(K_INSTANCE, "\"INSTANCE\"");
+        let s: i64 = any_name();
+        add(DEPS, s);
+        let m: i64 = mark();
+        if is_word(K_WITH) {
+            loop {
+                next();
+                if tk() == T_OP && is_operator(op_at(P)) { push_item(op_at(P)); next(); } else { push_item(ident()); }
+                want(O_FROM, "\"<-\"");
+                push_item(op_or_expr());
+                if !is(O_COMMA) { break; }
+            }
+        }
+        let n: i64 = (mark() - m) / 2;
+        let list: i64 = take(m);
+        let r: i64 = grab(4);
+        st(r, s); st(r + 8, list); st(r + 16, n);
+        st(r + 24, node(N_ID, first, s, 0, 0, 0));
+        r
+    }
+}
+
+fn definition() -> i64 {
+    @unsafe {
+        let first: i64 = P;
+        let d: i64 = grab(7);
+        if is_word(K_LOCAL) { next(); st(d + D_LOCAL, 1); }
+        let m: i64 = mark();
+        let mut s: i64 = 0;
+        let mut fcn: i64 = 0;
+        let mut fcns: i64 = 0;
+        // Only "Name ==" and "Name(x) ==" can name an instance.
+        let mut can_instance: bool = false;
+        if tk() == T_OP && table(PREFIX, tv()) != 0 && tv() != O_MINUS {
+            s = tv();
+            next();
+            push_item(ident()); push_item(0);
+        } else {
+            s = ident();
+            if tk() == T_OP && table(POSTFIX, tv()) != 0 {
+                push_item(s); push_item(0);
+                s = tv();
+                next();
+            } else if tk() == T_OP && table(INFIX, op_at(P)) != 0 {
+                push_item(s); push_item(0);
+                s = op_at(P);
+                next();
+                push_item(ident()); push_item(0);
+            } else if is(O_LP) {
+                loop {
+                    next();
+                    push_item(declare());
+                    push_item(ARITY);
+                    if !is(O_COMMA) { break; }
+                }
+                want(O_RP, "\")\"");
+            } else if is(O_LB) {
+                next();
+                let b: i64 = bounds();
+                fcns = mark() - b;
+                fcn = take(b);
+                want(O_RB, "\"]\"");
+            }
+            can_instance = fcn == 0 && !is_operator(s);
+        }
+        if s == O_AND || s == O_OR || s == O_X || s == O_BOX || s == O_DIAMOND { wrong("an operator that is not built in"); }
+        let n: i64 = (mark() - m) / 2;
+        st(d + D_NAME, s); st(d + D_PARAMS, take(m)); st(d + D_COUNT, n);
+        want(O_DEF, "\"==\"");
+        if can_instance && is_word(K_INSTANCE) { st(d + D_INST, instance()); }
+        else {
+            let mut e: i64 = expr();
+            if fcn != 0 { e = node(N_FCN, first, e, fcn, 1, fcns); }
+            st(d + D_BODY, e);
+        }
+        st(d + D_PLACE, node(N_ID, first, s, 0, 0, 0));
+        d
+    }
+}
+
+// Whether a definition starts at t.
+fn definition_at(t: i64) -> bool {
+    @unsafe {
+        let mut q: i64 = if word_at(t, K_LOCAL) { t + TOK } else { t };
+        if ld(q) == T_OP { return table(PREFIX, ld(q + 8)) != 0 && name_at(q + TOK) && sign_at(q + 2 * TOK, O_DEF); }
+        if !name_at(q) { return false; }
+        q = q + TOK;
+        if sign_at(q, O_DEF) { return true; }
+        if ld(q) != T_OP { return false; }
+        if sign_at(q, O_LP) || sign_at(q, O_LB) {
+            let mut deep: i64 = 0;
+            loop {
+                if ld(q) == T_END { return false; }
+                if sign_at(q, O_LP) || sign_at(q, O_LB) { deep = deep + 1; }
+                if sign_at(q, O_RP) || sign_at(q, O_RB) || sign_at(q, O_RBU) { deep = deep - 1; }
+                q = q + TOK;
+                if deep == 0 { return sign_at(q, O_DEF); }
+            }
+        }
+        if table(POSTFIX, ld(q + 8)) != 0 { return sign_at(q + TOK, O_DEF); }
+        table(INFIX, op_at(q)) != 0 && name_at(q + TOK) && sign_at(q + 2 * TOK, O_DEF)
+    }
+}
+
+// ---------- theorems and proofs ----------
+
+// Nothing here changes what is checked. It is read as TLC reads it, because only the grammar says
+// where a theorem ends and the next definition starts.
+fn theorem() {
+    @unsafe {
+        next();
+        let mut called: i64 = 0;
+        if name_at(P) && peek_is(1, O_DEF) { called = ident(); next(); }
+        PROOF = 1;
+        ODD = 0;
+        let mut e: i64 = 0;
+        if assume_ahead() { assume_prove(); } else { e = expr(); }
+        if ODD == 1 { e = 0; }
+        if proof_ahead(-1) { proof(-1); }
+        PROOF = 0;
+        unit(U_THEOREM, e, called);
+    }
+}
+
+fn is_theorem(s: i64) -> bool {
+    s == name("THEOREM") || s == name("LEMMA") || s == name("PROPOSITION") || s == name("COROLLARY")
+}
+
+// ASSUME or []ASSUME.
+fn assume_ahead() -> bool { @unsafe { is_word(K_ASSUME) || (is(O_BOX) && word_at(P + TOK, K_ASSUME)) } }
+
+fn assume_prove() {
+    @unsafe {
+        if is(O_BOX) { next(); }
+        next();
+        loop {
+            if assume_ahead() { assume_prove(); }
+            else if new_ahead() { new_symbol(); }
+            else { expr(); }
+            if !is(O_COMMA) { break; }
+            next();
+        }
+        if is(O_BOX) { next(); }
+        want_word(K_PROVE, "\"PROVE\"");
+        expr();
+    }
+}
+
+// Whether a word stands here that may follow NEW.
+fn new_kind() -> bool {
+    @unsafe {
+        if tk() != T_NAME { return false; }
+        let s: i64 = tv();
+        s == K_CONSTANT || s == K_CONSTANTS || s == K_VARIABLE || s == K_VARIABLES || s == name("STATE") || s == name("ACTION")
+            || s == name("ACTIONS") || s == name("TEMPORAL") || s == name("TEMPORALS")
+    }
+}
+fn new_ahead() -> bool { is_word(@unsafe { K_NEW }) || new_kind() }
+fn new_symbol() {
+    @unsafe {
+        if is_word(K_NEW) { next(); }
+        if new_kind() { next(); }
+        declare();
+        if is(O_IN) {
+            if ARITY != 0 { wrong("a name without arguments before \"\\in\""); }
+            next();
+            expr();
+        }
+    }
+}
+
+// Whether a proof starts here, inside a proof whose steps have this level, or -1 outside.
+fn proof_ahead(level: i64) -> bool {
+    @unsafe {
+        if tk() == T_NAME { let s: i64 = tv(); return s == K_BY || s == K_PROOF || s == K_OBVIOUS || s == K_OMITTED; }
+        if tk() != T_STEP { return false; }
+        let v: i64 = tv();
+        v == lex.NEXT_LEVEL || (v == lex.SAME_LEVEL && level < 0) || v > level
+    }
+}
+
+fn proof(outer: i64) {
+    @unsafe {
+        if is_word(K_PROOF) { next(); }
+        if is_word(K_BY) { facts(); return; }
+        if is_word(K_OBVIOUS) || is_word(K_OMITTED) { next(); return; }
+        let mut level: i64 = -1;
+        loop {
+            if tk() != T_STEP { wrong("a proof step"); }
+            let v: i64 = tv();
+            if level < 0 {
+                level = if v < 0 { outer + 1 } else { v };
+                if level <= outer { wrong("a proof step of a higher level"); }
+            } else if v != level && v != lex.SAME_LEVEL { wrong("a proof step of the same level"); }
+            next();
+            let last: bool = is_word(K_QED);
+            let mut provable: bool = true;
+            if last { next(); } else { provable = proof_step(); }
+            if proof_ahead(level) {
+                if !provable { wrong("a step, because the last one takes no proof"); }
+                proof(level);
+            }
+            if last { return; }
+        }
+    }
+}
+
+// The body of a step. Returns whether it takes a proof.
+fn proof_step() -> bool {
+    @unsafe {
+        let m: i64 = mark();
+        if is_word(K_USE) || is_word(K_HIDE) { facts(); return false; }
+        if is_word(K_INSTANCE) { instance(); return false; }
+        if is_word(K_DEFINE) || definition_at(P) {
+            if is_word(K_DEFINE) { next(); }
+            loop { definition(); if !definition_at(P) { break; } }
+            return false;
+        }
+        if is_word(K_HAVE) { next(); expr(); return false; }
+        if is_word(K_WITNESS) {
+            loop { next(); expr(); if !is(O_COMMA) { break; } }
+            return false;
+        }
+        let take_step: bool = is_word(K_TAKE);
+        if take_step || is_word(K_PICK) {
+            next();
+            if bound_ahead() { bounds(); } else { loose_names(); }
+            cut(LIST, m);
+            if take_step { return false; }
+            want(O_COLON, "\":\"");
+            expr();
+            return true;
+        }
+        if is_word(K_CASE) { next(); expr(); return true; }
+        if is_word(K_SUFFICES) { next(); }
+        if assume_ahead() { assume_prove(); } else { expr(); }
+        true
+    }
+}
+
+// BY, USE or HIDE with its facts and definitions.
+fn facts() {
+    @unsafe {
+        let by: bool = is_word(K_BY);
+        next();
+        if by && is_word(K_ONLY) { next(); }
+        if !is_word(K_DEF) && !is_word(K_DEFS) { fact_list(); }
+        if is_word(K_DEF) || is_word(K_DEFS) { next(); fact_list(); }
+    }
+}
+fn fact_list() {
+    @unsafe {
+        loop {
+            if is_word(K_MODULE) { next(); ident(); } else { expr(); }
+            if !is(O_COMMA) { break; }
+            next();
+        }
+    }
+}
+
+// Reads one module; the first token is the dashes before MODULE. Returns its record.
+pub fn read_module(t: i64, file: i64) -> i64 {
+    @unsafe {
+        let r: i64 = grab(8);
+        let outer: i64 = MOD;
+        let deps: i64 = cnt(DEPS);
+        P = t;
+        EDGE = 0;
+        MOD = file;
+        if tk() != T_DASH || tv() != 1 { wrong("\"---- MODULE\""); }
+        next();
+        MOD = any_name();
+        st(r + M_NAME, MOD); st(r + M_TOKENS, t);
+        if tk() != T_DASH || tv() != 0 { wrong("\"----\""); }
+        next();
+        if is_word(K_EXTENDS) {
+            let m: i64 = mark();
+            loop {
+                next();
+                let s: i64 = any_name();
+                push_item(s);
+                add(DEPS, s);
+                if !is(O_COMMA) { break; }
+            }
+            st(r + M_EXTS, mark() - m);
+            st(r + M_EXT, take(m));
+        }
+        let m: i64 = mark();
+        while tk() != T_CLOSE {
+            if tk() == T_DASH {
+                if tv() == 1 {
+                    let inner: i64 = read_module(P, MOD);
+                    unit(U_MODULE, inner, 0);
+                } else { next(); }
+            } else if tk() == T_NAME { module_unit(); }
+            else if tk() == T_OP && table(PREFIX, tv()) != 0 { let d: i64 = definition(); unit(U_DEF, d, 0); }
+            else { wrong("a definition, a declaration or \"====\""); }
+        }
+        next();
+        st(r + M_COUNT, (mark() - m) / 3);
+        st(r + M_UNITS, take(m));
+        // An inner module's dependencies stay in the list, so they count for the outer one too.
+        let n: i64 = cnt(DEPS) - deps;
+        let list: i64 = grab(n + 1);
+        let mut i: i64 = 0;
+        while i < n { st(list + i * 8, at(DEPS, deps + i)); i = i + 1; }
+        st(r + M_DEPS, list); st(r + M_DEP_COUNT, n);
+        MOD = outer;
+        r
+    }
+}
+
+fn module_unit() {
+    @unsafe {
+        let s: i64 = tv();
+        if s == K_VARIABLE || s == K_VARIABLES {
+            loop {
+                next();
+                unit(U_VAR, ident(), 0);
+                if !is(O_COMMA) { break; }
+            }
+        } else if s == K_CONSTANT || s == K_CONSTANTS {
+            loop {
+                next();
+                let c: i64 = declare();
+                unit(U_CONST, c, ARITY);
+                if !is(O_COMMA) { break; }
+            }
+        } else if s == K_RECURSIVE { recursive(); }
+        else if s == K_ASSUME || s == K_ASSUMPTION || s == K_AXIOM {
+            next();
+            let mut called: i64 = 0;
+            if name_at(P) && peek_is(1, O_DEF) { called = ident(); next(); }
+            unit(U_ASSUME, expr(), called);
+        }
+        else if s == K_INSTANCE { unit(U_INSTANCE, instance(), 0); }
+        else if s == K_LOCAL && ld(P + TOK) == T_NAME && ld(P + TOK + 8) == K_INSTANCE {
+            next();
+            unit(U_INSTANCE, instance(), 1);
+        }
+        else if is_theorem(s) { theorem(); }
+        else if s == K_USE || s == K_HIDE { PROOF = 1; facts(); PROOF = 0; }
+        else { let d: i64 = definition(); unit(U_DEF, d, 0); }
+    }
+}

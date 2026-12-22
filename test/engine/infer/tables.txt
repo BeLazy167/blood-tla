@@ -1,0 +1,5 @@
+grid: 6 x NUM 0..4
+marks: 3 x ONE of 2, 3 x ONE of 1
+typed: 3 x NUM 0..1, 3 x NUM 0..2
+1 word, 30 bits
+0 times too small

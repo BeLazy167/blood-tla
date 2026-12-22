@@ -1,0 +1,1304 @@
+// Sequences and stored values as operations. Sections 2 and 4 of docs/engine.md have the rules.
+//
+// A sequence of a known length is a function on 1..n, which code.blood describes part by part. This module does the
+// others: SEQ, whose length is worked out, and HELD, any value of the value store. Len, Head, an index and a field of
+// a held value are read from its row. What makes a new value is a function of this module, whose results are
+// remembered in a table that the code looks into first. Every place where eval.blood or value.blood fails asks.
+
+mod mem;
+mod ctx;
+mod lex;
+mod parse;
+mod resolve;
+mod value;
+mod eval;
+mod shape;
+mod tape;
+mod x64;
+mod link;
+mod drive;
+mod code;
+mod tables;
+use mem.{ld, st, grab};
+use parse.{item};
+use value.{kind_of, lazy, elem, size, top, push_word, make, make1, NONE, TRUE, EMPTY_SET, EMPTY_TUP};
+use tape.{two, int};
+use code.{ask, ask_if, flush, words, new, known, is_known, truth, number, boolean, one_of, opened, part, set_part, a_of, b_of, c_of, is_held};
+use code.{RAW, FCN, NUM, ONE, BITS, BOOL, RANGE};
+use code.{Q_DOMAIN, Q_FIT, Q_KINDS, Q_CLOSED, Q_EMPTY, Q_HELD, Q_SET, Q_LARGE, Q_TWO, Q_OPERATOR};
+
+fn live() -> bool { @unsafe { code.LIVE } }
+fn high_of(d: i64) -> i64 { if is_known(d) { value.load(a_of(d)) } else { c_of(d) } }
+fn low_of(d: i64) -> i64 { if is_known(d) { value.load(a_of(d)) } else { b_of(d) } }
+fn op_of(d: i64) -> i64 { if is_known(d) { int(value.load(a_of(d))) } else { a_of(d) } }
+fn is_row(d: i64) -> bool { ld(d) == RAW && shape.kind(b_of(d)) == shape.SEQ }
+
+// Asks when a test says so, unless one before this place has shown that it cannot.
+fn need(ne_or_ge: i64, v: i64, c: i64, why: i64) {
+    if code.shown(ne_or_ge, v, c) { return; }
+    ask_if(ne_or_ge ^ 1, v, int(c), why);
+    code.note(ne_or_ge, v, int(c));
+}
+
+// ---------- fields of words ----------
+
+// Bits of a value that may itself be a field of a word: read from the word at once.
+fn bits_at(v: i64, from: i64, width: i64) -> i64 {
+    if width == 0 { return int(0); }
+    if tape.known(v) { return tape.field(v, from, width); }
+    let mut x: i64 = v;
+    let mut at: i64 = from;
+    let mut mask: i64 = tape.ones(width);
+    if tape.what(x) == tape.AND && tape.known(tape.ob(x)) && tape.passed(tape.oa(x)) {
+        mask = mask & tape.fold(tape.SHR, tape.oc(tape.ob(x)), at);
+        x = tape.oa(x);
+        if tape.what(x) == tape.SHR && tape.known(tape.ob(x)) && tape.passed(tape.oa(x)) && at + tape.oc(tape.ob(x)) < 64 { at = at + tape.oc(tape.ob(x)); x = tape.oa(x); }
+    }
+    two(tape.AND, two(tape.SHR, x, int(at)), int(mask & tape.fold(tape.SHR, -1, at)))
+}
+fn times(v: i64, w: i64) -> i64 {
+    if w > 1 && (w & (w - 1)) == 0 { return two(tape.SHL, v, int(shape.width(w))); }
+    two(tape.MUL, v, int(w))
+}
+
+// ---------- shapes of elements ----------
+
+// The shape for an element with a description, or 0 when it has none that fits in a word.
+fn shape_of(d: i64) -> i64 {
+    let k: i64 = ld(d);
+    if is_known(d) {
+        let v: i64 = code.worked_out(a_of(d));
+        if v == NONE || lazy(v) { return 0; }
+        return if kind_of(v) == value.INT { shape.number(value.load(v), value.load(v)) } else { shape.one(make1(value.SET, v)) };
+    }
+    if k == NUM { return shape.number(b_of(d), c_of(d)); }
+    if k == BITS { return if c_of(d) == 1 { shape.subset(b_of(d)) } else { 0 }; }
+    if k == RAW { return if is_row(d) && shape.bits(b_of(d)) <= 64 { b_of(d) } else { 0 }; }
+    if k == RANGE { return 0; }
+    let list: i64 = code.list_of(d);
+    if list == 0 { 0 } else if code.all_numbers(list) { shape.number(code.first_number(list), code.last_number(list)) } else { shape.one(list) }
+}
+// All values of a shape as a list, or 0. Only for ONE and short ranges.
+fn values_of(s: i64) -> i64 {
+    if shape.kind(s) == shape.ONE { return shape.a(s); }
+    if shape.kind(s) != shape.NUM || shape.b(s) - shape.a(s) >= code.LONGEST { return 0; }
+    let t: i64 = top();
+    let mut i: i64 = shape.a(s);
+    while i <= shape.b(s) { push_word(value.int(i)); i = i + 1; }
+    make(value.SET, t)
+}
+// A shape for the values of both, or 0 when TLC cannot compare them or they are too many.
+fn joined(s: i64, t: i64) -> i64 {
+    if code.same_layout(s, t) { return s; }
+    let k: i64 = shape.kind(s);
+    let q: i64 = shape.kind(t);
+    if k == shape.NUM && q == shape.NUM { return shape.number(code.least(shape.a(s), shape.a(t)), code.most(shape.b(s), shape.b(t))); }
+    if k == shape.SEQ && q == shape.SEQ {
+        let e: i64 = joined(shape.b(s), shape.b(t));
+        let r: i64 = if e == 0 { 0 } else { shape.sequence(code.most(shape.a(s), shape.a(t)), e) };
+        return if r != 0 && shape.bits(r) <= 64 { r } else { 0 };
+    }
+    if k == shape.BITS && q == shape.BITS { return as_subset(shape.joined(shape.a(s), shape.a(t), 64)); }
+    if k == shape.BITS && q == shape.ONE || k == shape.ONE && q == shape.BITS {
+        let mut all: i64 = shape.a(if k == shape.BITS { s } else { t });
+        let sets: i64 = shape.a(if k == shape.BITS { t } else { s });
+        let mut i: i64 = 0;
+        while i < size(sets) && all != 0 { all = if kind_of(elem(sets, i)) == value.SET { shape.joined(all, elem(sets, i), 64) } else { 0 }; i = i + 1; }
+        return as_subset(all);
+    }
+    if k == shape.SEQ && q == shape.ONE { return with_rows(s, shape.a(t)); }
+    if k == shape.ONE && q == shape.SEQ { return with_rows(t, shape.a(s)); }
+    let x: i64 = values_of(s);
+    let y: i64 = values_of(t);
+    let all: i64 = if x == 0 || y == 0 { 0 } else { shape.joined(x, y, code.LONGEST) };
+    if all == 0 { 0 } else { shape.one(all) }
+}
+fn as_subset(list: i64) -> i64 { if list == 0 { 0 } else { shape.subset(list) } }
+fn with_rows(s: i64, list: i64) -> i64 {
+    let t: i64 = rows_shape(list);
+    if t == 0 { 0 } else { joined(s, t) }
+}
+// The shape of the sequences in a list, or 0 when one of its members is none.
+fn rows_shape(list: i64) -> i64 {
+    let mut e: i64 = 0;
+    let mut longest: i64 = 0;
+    let mut i: i64 = 0;
+    while i < size(list) {
+        let v: i64 = elem(list, i);
+        if kind_of(v) != value.TUP || lazy(v) { return 0; }
+        longest = code.most(longest, size(v));
+        let mut j: i64 = 0;
+        while j < size(v) {
+            let one: i64 = shape_of(known(elem(v, j)));
+            if one == 0 { return 0; }
+            e = if e == 0 { one } else { joined(e, one) };
+            if e == 0 { return 0; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if e == 0 { shape.sequence(1, shape.number(0, 0)) } else { shape.sequence(longest, e) }
+}
+
+// The description of an element from its bits.
+fn coded(s: i64, o: i64) -> i64 {
+    let k: i64 = shape.kind(s);
+    if shape.bits(s) == 0 { return opened(known(shape.decode(s, 0))); }
+    if k == shape.NUM { return number(code.plus(o, shape.a(s)), shape.a(s), shape.b(s)); }
+    if k == shape.ONE { return one_of(o, shape.a(s)); }
+    if k == shape.BITS { let p: i64 = words(1); st(p, o); return code.some_of(p, shape.a(s)); }
+    let d: i64 = new(RAW, 0, s, 1, 1);
+    set_part(d, 0, o);
+    d
+}
+// Whether values of a description can be written in a shape at all, as far as their kinds tell.
+fn may_code(d: i64, s: i64) -> bool {
+    let k: i64 = shape.kind(s);
+    if k == shape.NUM { return code.numbers_only(d) || is_held(d) || ld(d) == ONE && code.has_numbers(b_of(d)); }
+    if k == shape.BITS { return ld(d) == BITS || is_known(d) && kind_of(a_of(d)) == value.SET && !lazy(a_of(d)) || ld(d) == ONE && kind_of(elem(b_of(d), 0)) == value.SET; }
+    if k == shape.SEQ { return is_row(d) || is_held(d) || fixed(d) != 0 || ld(d) == ONE && rows_shape(b_of(d)) != 0; }
+    if k == shape.SMALL { return ld(d) == code.FEW || ld(d) == BITS || is_known(d) && kind_of(a_of(d)) == value.SET && !lazy(a_of(d)); }
+    if k != shape.ONE { return false; }
+    if is_held(d) { return true; }
+    let list: i64 = code.list_of(d);
+    list != 0 && code.mates(list, shape.a(s))
+}
+// An element with a known value in full, when that is possible: 0..2 has no place in a list, and {0, 1, 2} has one.
+fn in_full(x: i64) -> i64 {
+    let d: i64 = opened(x);
+    if d == 0 || !is_known(d) || !lazy(a_of(d)) { return d; }
+    let p: i64 = code.worked_out(a_of(d));
+    if p == NONE || lazy(p) || code.hides_empty(a_of(d), p) { d } else { opened(known(p)) }
+}
+// The bits of an element in a shape, or 0 after an ask. UNFIT is an operation that is not 0 when the value has none.
+static mut UNFIT: i64 = 0;
+fn code_of(d: i64, s: i64) -> i64 {
+    @unsafe {
+        UNFIT = int(0);
+        if !may_code(d, s) { UNFIT = int(1); return int(0); }
+        let k: i64 = shape.kind(s);
+        if k == shape.NUM {
+            let mixed: bool = ld(d) == ONE && !code.numbers_only(d);
+            let n: i64 = if mixed { code.number_or_other(d) } else { code.numeric(d) };
+            if n == 0 { return 0; }
+            let fits: i64 = code.within(n, shape.a(s), shape.b(s));
+            UNFIT = code.strict(code.negated(fits));
+            // An element that is not there may seem to be another value.
+            if mixed { UNFIT = two(tape.OR, UNFIT, code.NO_NUMBER); }
+            return code.plus(a_of(n), 0 - shape.a(s));
+        }
+        if k == shape.ONE {
+            let p: i64 = code.place_in(d, shape.a(s));
+            if p == 0 { return 0; }
+            if code.MAY_MISS { UNFIT = tape.test(tape.GEU, p, int(size(shape.a(s)))); }
+            return p;
+        }
+        if k == shape.BITS {
+            let x: i64 = code.as_set(d);
+            if x == 0 { return 0; }
+            let ops: i64 = code.bits_for(x, shape.a(s));
+            if code.MISSED != 0 { UNFIT = code.MISSED; }
+            return ld(ops);
+        }
+        let r: i64 = if k == shape.SMALL { code.hand_set(code.P_ROW, d, s) } else { into_row(d, s) };
+        if r == 0 { 0 } else { UNFIT = int(0); part(r, 0) }
+    }
+}
+
+// ---------- sequences whose length is worked out ----------
+
+// [length, how many at most, shape of an element, all elements in one word or 0, elements...]. The length is a number
+// as code.blood describes it. An element is its bits, and those behind the length are 0. They stand in one word when
+// that leaves a bit, so that every shift by whole elements is below 64.
+const L_LENGTH: i64 = 0; const L_MOST: i64 = 8; const L_SHAPE: i64 = 16; const L_WORD: i64 = 24; const L_EACH: i64 = 32;
+fn length(r: i64) -> i64 { ld(r) }
+fn most_of(r: i64) -> i64 { ld(r + L_MOST) }
+fn element(r: i64) -> i64 { ld(r + L_SHAPE) }
+fn word_of(r: i64) -> i64 { ld(r + L_WORD) }
+fn each_width(r: i64) -> i64 { shape.bits(element(r)) }
+fn in_word(most: i64, s: i64) -> bool { most * shape.bits(s) <= 63 }
+fn new_row(len: i64, most: i64, s: i64, word: i64) -> i64 {
+    let r: i64 = words(L_EACH / 8 + most);
+    st(r, len); st(r + L_MOST, most); st(r + L_SHAPE, s); st(r + L_WORD, word);
+    r
+}
+fn bits_of(r: i64, i: i64) -> i64 {
+    if i >= most_of(r) { return int(0); }
+    if word_of(r) != 0 { bits_at(word_of(r), i * each_width(r), each_width(r)) } else { ld(r + L_EACH + i * 8) }
+}
+fn set_bits(r: i64, i: i64, o: i64) { st(r + L_EACH + i * 8, o); }
+// A row from the bits of its elements, which stand at ops.
+fn row_from(len: i64, most: i64, s: i64, ops: i64) -> i64 {
+    let r: i64 = new_row(len, most, s, 0);
+    let mut i: i64 = 0;
+    if !in_word(most, s) { while i < most { set_bits(r, i, ld(ops + i * 8)); i = i + 1; } return r; }
+    let mut w: i64 = int(0);
+    while i < most { w = two(tape.OR, w, two(tape.SHL, ld(ops + i * 8), int(i * shape.bits(s)))); i = i + 1; }
+    st(r + L_WORD, w);
+    r
+}
+// The element at a position that is worked out and inside the sequence.
+fn bits_where(r: i64, at: i64) -> i64 {
+    if tape.known(at) { return bits_of(r, tape.oc(at)); }
+    let w: i64 = each_width(r);
+    if word_of(r) != 0 { return two(tape.AND, two(tape.SHR, word_of(r), times(at, w)), int(tape.ones(w))); }
+    let mut i: i64 = most_of(r) - 1;
+    let mut x: i64 = bits_of(r, i);
+    while i > 0 { i = i - 1; x = tape.pick(two(tape.XOR, at, int(i)), x, bits_of(r, i)); }
+    x
+}
+
+// The function on 1..n that a value of a known length is, or 0. One without elements has no parts. For an operator
+// that takes a sequence [x \in {} |-> e] is <<>>.
+fn fixed(d: i64) -> i64 {
+    // <<>> becomes a function without parts when it is opened.
+    if ld(d) == FCN { return if c_of(d) == 0 || code.numbered(d) { d } else { 0 }; }
+    if !is_known(d) || !value.is_fcn(a_of(d)) { return 0; }
+    if a_of(d) == EMPTY_TUP || a_of(d) == value.EMPTY_FCN { return new(FCN, 0, EMPTY_SET, 0, 0); }
+    let p: i64 = code.worked_out(a_of(d));
+    if p == NONE || lazy(p) || kind_of(p) != value.TUP || code.hides_empty(a_of(d), p) { return 0; }
+    if p == EMPTY_TUP { new(FCN, 0, EMPTY_SET, 0, 0) } else { code.spread(p) }
+}
+fn fixed_from(n: i64) -> i64 { new(FCN, 0, code.numbers(n), n, n) }
+
+// What stands in a state, or was put together by finish_row, which leaves the row in a.
+fn row_in(d: i64) -> i64 {
+    if a_of(d) != 0 { return a_of(d); }
+    let s: i64 = b_of(d);
+    let most: i64 = shape.a(s);
+    let lb: i64 = shape.length_bits(s);
+    if shape.leaves(s) == 1 {
+        return new_row(number(bits_at(part(d, 0), 0, lb), 0, most), most, shape.b(s), bits_at(part(d, 0), lb, most * shape.bits(shape.b(s))));
+    }
+    let r: i64 = new_row(number(part(d, 0), 0, most), most, shape.b(s), 0);
+    let mut i: i64 = 0;
+    while i < most { set_bits(r, i, part(d, i + 1)); i = i + 1; }
+    r
+}
+
+// Any sequence that is not held as a row, whose elements have the shape wanted when they can. 0 after an ask.
+fn row_of(x: i64, wanted: i64) -> i64 {
+    let d: i64 = opened(x);
+    if d == 0 { return 0; }
+    if is_row(d) { return row_in(d); }
+    let f: i64 = fixed(d);
+    if f != 0 { return row_of_fixed(f, wanted); }
+    if ld(d) == ONE {
+        let list: i64 = b_of(d);
+        let s: i64 = rows_shape(list);
+        if s == 0 { return ask(Q_SET); }
+        let n: i64 = size(list);
+        let t: i64 = words(n);
+        let ops: i64 = words(shape.a(s));
+        let mut i: i64 = 0;
+        while i < n { st(t + i * 8, size(elem(list, i))); i = i + 1; }
+        let len: i64 = number(code.by_table(a_of(d), t, n), 0, shape.a(s));
+        let mut j: i64 = 0;
+        while j < shape.a(s) {
+            i = 0;
+            while i < n {
+                let v: i64 = elem(list, i);
+                let b: i64 = if j < size(v) { code_of(known(elem(v, j)), shape.b(s)) } else { int(0) };
+                if b == 0 { return 0; }
+                st(t + i * 8, tape.oc(b));
+                i = i + 1;
+            }
+            st(ops + j * 8, code.by_table(a_of(d), t, n));
+            j = j + 1;
+        }
+        return row_from(len, shape.a(s), shape.b(s), ops);
+    }
+    ask(if ld(d) == RAW { code.raw_reason(d) } else { Q_KINDS })
+}
+fn row_of_fixed(f: i64, wanted: i64) -> i64 {
+    let n: i64 = c_of(f);
+    if n > code.LONGEST { return ask(Q_LARGE); }
+    let ops: i64 = words(n + 1);
+    let len: i64 = known(value.int(n));
+    if n == 0 { return new_row(len, 0, if wanted != 0 { wanted } else { shape.number(0, 0) }, int(0)); }
+    let mut s: i64 = wanted;
+    let mut i: i64 = 0;
+    // An element that the wanted shape never has room for makes it wider.
+    while i < n {
+        let p: i64 = in_full(part(f, i));
+        if p == 0 { return 0; }
+        if s == 0 || !may_code(p, s) || never_fits(p, s) {
+            let own: i64 = shape_of(p);
+            s = if own == 0 { 0 } else if s == 0 { own } else { joined(s, own) };
+            if s == 0 { return ask(Q_LARGE); }
+        }
+        i = i + 1;
+    }
+    if wanted == 0 { i = 0; while i < n { let own: i64 = shape_of(in_full(part(f, i))); if own == 0 { return ask(Q_LARGE); } s = joined(s, own); if s == 0 { return ask(Q_LARGE); } i = i + 1; } }
+    i = 0;
+    while i < n {
+        let c: i64 = fitting(part(f, i), s);
+        if c == 0 { return 0; }
+        st(ops + i * 8, c);
+        i = i + 1;
+    }
+    row_from(len, n, s, ops)
+}
+fn never_fits(d: i64, s: i64) -> bool {
+    if !is_known(d) { return false; }
+    let c: i64 = code_of(d, s);
+    c == 0 || tape.known(@unsafe { UNFIT }) && tape.oc(@unsafe { UNFIT }) != 0
+}
+// The bits of an element that is there. The code asks when it does not fit.
+fn fitting(x: i64, s: i64) -> i64 {
+    let d: i64 = in_full(x);
+    if d == 0 { return 0; }
+    let c: i64 = code_of(d, s);
+    if c == 0 { return 0; }
+    ask_if(tape.NE, @unsafe { UNFIT }, int(0), Q_FIT);
+    if live() { c } else { 0 }
+}
+// The same sequence with elements of another shape.
+fn recoded(r: i64, s: i64) -> i64 {
+    if code.same_layout(element(r), s) { return r; }
+    let n: i64 = most_of(r);
+    let ops: i64 = words(n + 1);
+    let mut i: i64 = 0;
+    // What stands behind the length has to stay 0.
+    let zero: i64 = if n == 0 { 0 } else { code_of(coded(element(r), int(0)), s) };
+    let stays: bool = zero != 0 && tape.known(zero) && tape.oc(zero) == 0 && tape.known(@unsafe { UNFIT }) && tape.oc(@unsafe { UNFIT }) == 0;
+    if !live() { return 0; }
+    while i < n {
+        let c: i64 = code_of(coded(element(r), bits_of(r, i)), s);
+        if c == 0 { return 0; }
+        let unfit: i64 = @unsafe { UNFIT };
+        let there: i64 = tape.test(tape.GT, op_of(length(r)), int(i));
+        ask_if(tape.NE, tape.pick(there, unfit, int(0)), int(0), Q_FIT);
+        if !live() { return 0; }
+        st(ops + i * 8, if stays && tape.known(unfit) { c } else { tape.pick(there, c, int(0)) });
+        i = i + 1;
+    }
+    row_from(length(r), n, s, ops)
+}
+
+// The description of a row that was put together.
+fn finish_row(r: i64) -> i64 {
+    if !live() || r == 0 { return 0; }
+    let s: i64 = element(r);
+    let mut i: i64 = 0;
+    if is_known(length(r)) {
+        let n: i64 = value.load(a_of(length(r)));
+        if n == 0 { return known(EMPTY_TUP); }
+        let f: i64 = fixed_from(n);
+        while i < n { set_part(f, i, coded(s, bits_of(r, i))); i = i + 1; }
+        return code.settled(f);
+    }
+    let mut most: i64 = most_of(r);
+    let mut t: i64 = shape.sequence(most, s);
+    while t == 0 && most > 1 { most = most - 1; t = shape.sequence(most, s); }
+    if t == 0 { return ask(Q_LARGE); }
+    if most < most_of(r) { ask_if(tape.GT, op_of(length(r)), int(most), Q_LARGE); }
+    let n: i64 = shape.leaves(t);
+    let d: i64 = new(RAW, r, t, n, n);
+    leaves_from(r, t, d);
+    d
+}
+// Writes the leaves of a shape for a row that fits it.
+fn leaves_from(r: i64, t: i64, d: i64) {
+    let mut i: i64 = 0;
+    let w: i64 = each_width(r);
+    let lb: i64 = shape.length_bits(t);
+    if shape.leaves(t) > 1 {
+        set_part(d, 0, op_of(length(r)));
+        while i < shape.a(t) { set_part(d, i + 1, bits_of(r, i)); i = i + 1; }
+        return;
+    }
+    let mut o: i64 = op_of(length(r));
+    if word_of(r) != 0 { o = two(tape.OR, two(tape.SHL, word_of(r), int(lb)), o); }
+    else { while i < shape.a(t) { o = two(tape.OR, o, two(tape.SHL, bits_of(r, i), int(lb + i * w))); i = i + 1; } }
+    set_part(d, 0, o);
+}
+// A sequence in the bits of a shape, as a RAW description, or 0 after an ask.
+fn into_row(x: i64, t: i64) -> i64 {
+    let d: i64 = opened(x);
+    if d == 0 { return 0; }
+    if is_row(d) && code.same_layout(b_of(d), t) { return d; }
+    // It equals <<>> but is not written as such, because EXCEPT tells the two apart.
+    if is_known(d) && a_of(d) == value.EMPTY_FCN && !@unsafe { eval.ALIKE } { return ask(Q_EMPTY); }
+    if is_held(d) { return row_from_held(d, t); }
+    let mut r: i64 = row_of(d, shape.b(t));
+    if r == 0 { return 0; }
+    if most_of(r) > shape.a(t) { ask_if(tape.GT, op_of(length(r)), int(shape.a(t)), Q_FIT); }
+    if !live() { return 0; }
+    r = recoded(r, shape.b(t));
+    if r == 0 { return 0; }
+    let n: i64 = shape.leaves(t);
+    let q: i64 = new(RAW, 0, t, n, n);
+    leaves_from(r, t, q);
+    q
+}
+
+// ---------- operators on sequences ----------
+
+fn longer(d: i64, by: i64) -> i64 { number(code.plus(op_of(d), by), low_of(d) + by, high_of(d) + by) }
+fn not_empty(r: i64) { if low_of(length(r)) < 1 { if high_of(length(r)) == 0 { ask(Q_DOMAIN); } else { need(tape.NE, op_of(length(r)), 0, Q_DOMAIN); } } }
+
+fn head(d: i64) -> i64 {
+    if is_held(d) { return held_at(d, known(value.int(1))); }
+    let f: i64 = fixed(d);
+    if f != 0 { return if c_of(f) == 0 { ask(Q_DOMAIN) } else { part(f, 0) }; }
+    let r: i64 = row_of(d, 0);
+    if r == 0 { return 0; }
+    not_empty(r);
+    if live() { coded(element(r), bits_of(r, 0)) } else { 0 }
+}
+fn tail(d: i64) -> i64 {
+    if is_held(d) { return stored(remembered(H_TAIL, handle_of(d), int(0))); }
+    let f: i64 = fixed(d);
+    let mut i: i64 = 1;
+    if f != 0 {
+        if c_of(f) == 0 { return ask(Q_DOMAIN); }
+        return slice(f, 1, c_of(f));
+    }
+    let r: i64 = row_of(d, 0);
+    if r == 0 { return 0; }
+    not_empty(r);
+    if !live() { return 0; }
+    let n: i64 = most_of(r) - 1;
+    let len: i64 = number(code.plus(op_of(length(r)), -1), code.most(low_of(length(r)), 1) - 1, high_of(length(r)) - 1);
+    let w: i64 = each_width(r);
+    let q: i64 = new_row(len, n, element(r), if word_of(r) != 0 { bits_at(word_of(r), w, n * w) } else { 0 });
+    if word_of(r) == 0 { while i <= n { set_bits(q, i - 1, bits_of(r, i)); i = i + 1; } }
+    finish_row(q)
+}
+fn slice(f: i64, from: i64, to: i64) -> i64 {
+    if to <= from { return known(EMPTY_TUP); }
+    let g: i64 = fixed_from(to - from);
+    let mut i: i64 = from;
+    while i < to { set_part(g, i - from, part(f, i)); i = i + 1; }
+    code.settled(g)
+}
+// Two rows get elements of one shape. Returns the shape, or 0 after an ask.
+fn common(r: i64, q: i64) -> i64 {
+    let s: i64 = joined(element(r), element(q));
+    if s == 0 { ask(Q_TWO) } else { s }
+}
+fn append(d: i64, y: i64) -> i64 {
+    let mut i: i64 = 0;
+    if is_held(d) {
+        let h: i64 = handle_of(d);
+        let e: i64 = hold(y);
+        return if h == 0 || e == 0 { 0 } else { stored(remembered(H_APPEND, h, e)) };
+    }
+    let f: i64 = fixed(d);
+    if f != 0 {
+        let n: i64 = c_of(f);
+        if n >= code.LONGEST { return ask(Q_LARGE); }
+        let g: i64 = fixed_from(n + 1);
+        while i < n { set_part(g, i, part(f, i)); i = i + 1; }
+        set_part(g, n, y);
+        return code.settled(g);
+    }
+    let mut r: i64 = row_of(d, 0);
+    let x: i64 = in_full(y);
+    if r == 0 || x == 0 { return 0; }
+    if !may_code(x, element(r)) || never_fits(x, element(r)) {
+        let own: i64 = shape_of(x);
+        let s: i64 = if own == 0 { 0 } else { joined(element(r), own) };
+        if s == 0 { return ask(Q_TWO); }
+        r = recoded(r, s);
+        if r == 0 { return 0; }
+    }
+    let s: i64 = element(r);
+    let c: i64 = fitting(x, s);
+    if c == 0 { return 0; }
+    let n: i64 = most_of(r);
+    let len: i64 = op_of(length(r));
+    if in_word(n + 1, s) {
+        return finish_row(new_row(longer(length(r), 1), n + 1, s, two(tape.OR, row_word(r), two(tape.SHL, c, times(len, shape.bits(s))))));
+    }
+    let q: i64 = new_row(longer(length(r), 1), n + 1, s, 0);
+    while i <= n { set_bits(q, i, tape.pick(two(tape.XOR, len, int(i)), bits_of(r, i), c)); i = i + 1; }
+    finish_row(q)
+}
+// All elements in one word, for a row that has room there.
+fn row_word(r: i64) -> i64 {
+    if word_of(r) != 0 { return word_of(r); }
+    let mut w: i64 = int(0);
+    let mut i: i64 = 0;
+    while i < most_of(r) { w = two(tape.OR, w, two(tape.SHL, bits_of(r, i), int(i * each_width(r)))); i = i + 1; }
+    w
+}
+fn joined_rows(d: i64, y: i64) -> i64 {
+    let mut i: i64 = 0;
+    if is_held(d) || is_held(y) {
+        let h: i64 = hold(d);
+        let e: i64 = hold(y);
+        return if h == 0 || e == 0 { 0 } else { stored(remembered(H_CAT, h, e)) };
+    }
+    let f: i64 = fixed(d);
+    let g: i64 = fixed(y);
+    if f != 0 && g != 0 {
+        let n: i64 = c_of(f);
+        if n + c_of(g) > code.LONGEST { return ask(Q_LARGE); }
+        if n + c_of(g) == 0 { return known(EMPTY_TUP); }
+        let r: i64 = fixed_from(n + c_of(g));
+        while i < n + c_of(g) { set_part(r, i, if i < n { part(f, i) } else { part(g, i - n) }); i = i + 1; }
+        return code.settled(r);
+    }
+    if f != 0 && c_of(f) == 0 && is_row(y) { return y; }
+    if g != 0 && c_of(g) == 0 && is_row(d) { return d; }
+    let mut r: i64 = 0;
+    let mut q: i64 = 0;
+    if f != 0 { q = row_of(y, 0); r = if q == 0 { 0 } else { row_of(d, element(q)) }; }
+    else { r = row_of(d, 0); q = if r == 0 { 0 } else { row_of(y, element(r)) }; }
+    if r == 0 || q == 0 { return 0; }
+    let s: i64 = common(r, q);
+    if s == 0 { return 0; }
+    r = recoded(r, s);
+    q = recoded(q, s);
+    if r == 0 || q == 0 { return 0; }
+    let n: i64 = most_of(r);
+    let all: i64 = n + most_of(q);
+    let from: i64 = op_of(length(r));
+    let len: i64 = number(code.sum(from, op_of(length(q))), low_of(length(r)) + low_of(length(q)), high_of(length(r)) + high_of(length(q)));
+    if in_word(all, s) { return finish_row(new_row(len, all, s, two(tape.OR, row_word(r), two(tape.SHL, row_word(q), times(from, shape.bits(s)))))); }
+    if all > code.LONGEST { return ask(Q_LARGE); }
+    let t: i64 = new_row(len, all, s, 0);
+    while i < all {
+        let mut o: i64 = bits_of(r, i);
+        let mut j: i64 = 0;
+        while j < most_of(q) {
+            if i - j >= 0 && i - j <= n { o = two(tape.OR, o, tape.pick(tape.test(tape.EQ, from, int(i - j)), bits_of(q, j), int(0))); }
+            j = j + 1;
+        }
+        set_bits(t, i, o);
+        i = i + 1;
+    }
+    finish_row(t)
+}
+
+fn sub_sequence(d: i64, x: i64, y: i64) -> i64 {
+    let a: i64 = code.numeric(x);
+    if a == 0 { return 0; }
+    let b: i64 = code.numeric(y);
+    if b == 0 { return 0; }
+    if is_held(d) { let h: i64 = handle_of(d); return if h == 0 { 0 } else { stored(helped(H_SUBSEQ, h, code.masked(a_of(a), 4294967295), a_of(b))) }; }
+    let f: i64 = fixed(d);
+    let al: i64 = b_of(a); let ah: i64 = c_of(a); let bl: i64 = b_of(b); let bh: i64 = c_of(b);
+    if f != 0 && al == ah && bl == bh {
+        if al > bl { return known(EMPTY_TUP); }
+        return if al < 1 || bl > c_of(f) { ask(Q_DOMAIN) } else { slice(f, al - 1, bl) };
+    }
+    let r: i64 = row_of(d, 0);
+    if r == 0 { return 0; }
+    if al > bh { return known(EMPTY_TUP); }
+    // Outside the sequence, unless nothing is taken from it
+    let len: i64 = op_of(length(r));
+    let some: i64 = code.strict(code.below(a, b, tape.LE));
+    let before: i64 = if al >= 1 { int(0) } else { tape.test(tape.LT, a_of(a), int(1)) };
+    let behind: i64 = if a_of(b) == len || bh <= low_of(length(r)) { int(0) } else { tape.test(tape.GT, a_of(b), len) };
+    ask_if(tape.NE, two(tape.AND, two(tape.OR, before, behind), some), int(0), Q_DOMAIN);
+    if !live() { return 0; }
+    let most: i64 = code.least(most_of(r), bh - code.most(al, 1) + 1);
+    if most < 1 { return known(EMPTY_TUP); }
+    let taken: i64 = tape.pick(some, code.plus(two(tape.SUB, a_of(b), a_of(a)), 1), int(0));
+    let count: i64 = number(taken, code.most(0, bl - ah + 1), most);
+    let w: i64 = each_width(r);
+    let at: i64 = code.plus(a_of(a), -1);
+    if word_of(r) != 0 {
+        let moved: i64 = if tape.known(at) { if tape.oc(at) * w > 63 { int(0) } else { two(tape.SHR, word_of(r), int(tape.oc(at) * w)) } } else { two(tape.SHR, word_of(r), times(at, w)) };
+        let kept: i64 = if a_of(b) == len && al >= 1 && (ah - 1) * w <= 63 { moved }
+            else { two(tape.AND, moved, code.plus(two(tape.SHL, int(1), times(op_of(count), w)), -1)) };
+        return finish_row(new_row(count, most, element(r), kept));
+    }
+    let q: i64 = new_row(count, most, element(r), 0);
+    let mut i: i64 = 0;
+    while i < most {
+        let mut o: i64 = int(0);
+        let mut j: i64 = i;
+        while j < most_of(r) { o = tape.pick(tape.test(tape.EQ, at, int(j - i)), bits_of(r, j), o); j = j + 1; }
+        set_bits(q, i, tape.pick(tape.test(tape.GT, op_of(count), int(i)), o, int(0)));
+        i = i + 1;
+    }
+    finish_row(q)
+}
+
+fn at_index(d: i64, x: i64) -> i64 {
+    if is_held(d) { return held_at(d, x); }
+    if ld(d) == ONE && rows_shape(b_of(d)) == 0 { return by_values(0, d, x); }
+    let r: i64 = row_of(d, 0);
+    if r == 0 { return 0; }
+    let i: i64 = code.numeric(x);
+    if i == 0 { return 0; }
+    let len: i64 = op_of(length(r));
+    if b_of(i) == c_of(i) {
+        if b_of(i) < 1 || b_of(i) > most_of(r) { return ask(Q_DOMAIN); }
+        if b_of(i) == 1 { not_empty(r); } else if b_of(i) > low_of(length(r)) { need(tape.GE, len, b_of(i), Q_DOMAIN); }
+        return if live() { coded(element(r), bits_of(r, b_of(i) - 1)) } else { 0 };
+    }
+    let at: i64 = code.plus(a_of(i), -1);
+    if b_of(i) < 1 || c_of(i) > low_of(length(r)) { ask_if(tape.GEU, at, len, Q_DOMAIN); }
+    if live() { coded(element(r), bits_where(r, at)) } else { 0 }
+}
+
+// [d EXCEPT ![x] = ...]. An index outside the sequence changes nothing. The new element is worked out also when the
+// index is outside, from the first element, so all that can go wrong then is an ask that was not needed.
+fn changed_row(d: i64, u: i64, j: i64, e: i64) -> i64 {
+    let x: i64 = opened(code.path_argument(u, j, e));
+    if x == 0 { return 0; }
+    if is_held(d) { return changed_held(d, x, u, j, e); }
+    let mut r: i64 = row_in(d);
+    let i: i64 = code.numeric(x);
+    if i == 0 { return 0; }
+    if c_of(i) < 1 || b_of(i) > most_of(r) { return d; }
+    let at: i64 = code.plus(a_of(i), -1);
+    let inside: i64 = tape.test(tape.LTU, at, op_of(length(r)));
+    let place: i64 = tape.pick(inside, at, int(0));
+    let old: i64 = coded(element(r), bits_where(r, if tape.known(at) { at } else { place }));
+    let y: i64 = in_full(code.updated(old, u, j + 1, e));
+    if y == 0 { return 0; }
+    if !may_code(y, element(r)) || never_fits(y, element(r)) {
+        let own: i64 = shape_of(y);
+        let s: i64 = if own == 0 { 0 } else { joined(element(r), own) };
+        if s == 0 { return ask(Q_TWO); }
+        r = recoded(r, s);
+        if r == 0 { return 0; }
+    }
+    let c: i64 = code_of(y, element(r));
+    if c == 0 { return 0; }
+    ask_if(tape.NE, tape.pick(inside, @unsafe { UNFIT }, int(0)), int(0), Q_FIT);
+    if !live() { return 0; }
+    let w: i64 = each_width(r);
+    if word_of(r) != 0 {
+        let by: i64 = if tape.known(at) { int(tape.oc(at) * w) } else { times(place, w) };
+        let without: i64 = two(tape.ANDN, word_of(r), two(tape.SHL, int(tape.ones(w)), by));
+        return finish_row(new_row(length(r), most_of(r), element(r), tape.pick(inside, two(tape.OR, without, two(tape.SHL, c, by)), word_of(r))));
+    }
+    let q: i64 = new_row(length(r), most_of(r), element(r), 0);
+    let mut k: i64 = 0;
+    while k < most_of(r) {
+        set_bits(q, k, tape.pick(two(tape.AND, inside, tape.test(tape.EQ, at, int(k))), c, bits_of(r, k)));
+        k = k + 1;
+    }
+    finish_row(q)
+}
+
+// ---------- comparing and membership ----------
+
+fn equal(x: i64, y: i64) -> i64 {
+    if is_held(x) { return equal_held(x, y); }
+    if is_held(y) { return equal_held(y, x); }
+    if !is_row(x) { return equal(y, x); }
+    let r: i64 = row_in(x);
+    let len: i64 = length(r);
+    if is_known(y) && !value.is_fcn(a_of(y)) {
+        // A model value without a type differs from everything else.
+        return if kind_of(a_of(y)) == value.MODEL && value.typed(a_of(y)) == 0 { truth(false) } else { ask(Q_KINDS) };
+    }
+    if ld(y) == ONE && rows_shape(b_of(y)) == 0 {
+        let p: i64 = code.place_in(x, b_of(y));
+        return if p == 0 { 0 } else { code.difference(p, a_of(y)) };
+    }
+    let f: i64 = fixed(y);
+    if f == 0 && (ld(y) == FCN || is_known(y)) {
+        // Another domain: TLC looks at the arguments only when there are as many.
+        let g: i64 = opened(y);
+        if g == 0 || ld(g) != FCN { return ask(Q_KINDS); }
+        if c_of(g) < low_of(len) || c_of(g) > high_of(len) { return truth(false); }
+        ask_if(tape.EQ, op_of(len), int(c_of(g)), Q_KINDS);
+        return if live() { truth(false) } else { 0 };
+    }
+    if f == 0 && ld(y) != ONE && !is_row(y) { return ask(Q_KINDS); }
+    if f != 0 && c_of(f) == 0 { return if low_of(len) > 0 { truth(false) } else { boolean(op_of(len), 0, 0) }; }
+    if f != 0 && c_of(f) > high_of(len) { return truth(false); }
+    if f != 0 {
+        // Elements that TLC cannot compare are only looked at when there are as many.
+        let t: i64 = row_shape(y);
+        if t != 0 && joined(element(r), shape.b(t)) == 0 {
+            ask_if(tape.EQ, op_of(len), int(c_of(f)), Q_KINDS);
+            return if live() { truth(false) } else { 0 };
+        }
+    }
+    let q: i64 = row_of(y, element(r));
+    if q == 0 { return 0; }
+    if high_of(len) < low_of(length(q)) || high_of(length(q)) < low_of(len) { return truth(false); }
+    let s: i64 = joined(element(r), element(q));
+    if s == 0 {
+        ask_if(tape.EQ, op_of(len), op_of(length(q)), Q_KINDS);
+        return if live() { truth(false) } else { 0 };
+    }
+    // Where both have the place of a state, one comparison says it, and it can be made where the bits stand.
+    if code.same_layout(element(r), s) && word_of(r) != 0 && c_of(x) == 1 && most_of(q) <= most_of(r) {
+        let z: i64 = into_row(y, b_of(x));
+        return if z == 0 { 0 } else { boolean(two(tape.XOR, part(x, 0), part(z, 0)), 0, 0) };
+    }
+    let a: i64 = recoded(r, s);
+    let b: i64 = recoded(q, s);
+    if a == 0 || b == 0 { return 0; }
+    let mut o: i64 = two(tape.XOR, op_of(len), op_of(length(q)));
+    if word_of(a) != 0 && word_of(b) != 0 { return boolean(two(tape.OR, o, two(tape.XOR, word_of(a), word_of(b))), 0, 0); }
+    let mut i: i64 = 0;
+    while i < code.most(most_of(a), most_of(b)) { o = two(tape.OR, o, two(tape.XOR, bits_of(a, i), bits_of(b, i))); i = i + 1; }
+    boolean(o, 0, 0)
+}
+
+// Whether a sequence or a held value is in a known set. The sets that are made of others come apart in code.blood.
+fn inside(x: i64, s: i64) -> i64 {
+    let k: i64 = kind_of(s);
+    if is_held(x) {
+        if k != value.SET && k != value.SEQS && !value.is_set(s) { return ask(Q_KINDS); }
+        let h: i64 = handle_of(x);
+        return if h == 0 { 0 } else { boolean(remembered(H_MEMBER, h, int(set_number(s))), 1, 1) };
+    }
+    if k == value.SET && !lazy(s) {
+        if size(s) == 0 { return truth(false); }
+        let p: i64 = code.place_in(x, s);
+        return if p == 0 { 0 } else { code.test(tape.LTU, p, int(size(s))) };
+    }
+    let r: i64 = row_in(x);
+    let len: i64 = length(r);
+    if k == value.SEQS { return elements_in(r, known(elem(s, 0)), int(1)); }
+    if k == value.FSET {
+        let d: i64 = code.as_set(known(elem(s, 0)));
+        if d == 0 { return 0; }
+        let n: i64 = size(a_of(d));
+        if n < low_of(len) || n > high_of(len) { return truth(false); }
+        if n > 0 && a_of(d) != code.numbers(n) { ask_if(tape.EQ, op_of(len), int(n), Q_KINDS); return if live() { truth(false) } else { 0 }; }
+        return elements_in(r, known(elem(s, 1)), tape.test(tape.EQ, op_of(len), int(n)));
+    }
+    ask(Q_SET)
+}
+// Whether every element is in a set, for a sequence that may be right in other respects.
+fn elements_in(r: i64, s: i64, right: i64) -> i64 {
+    if tape.known(right) && tape.oc(right) == 0 { return truth(false); }
+    let n: i64 = most_of(r);
+    if n == 0 { return boolean(right, 1, 1); }
+    // The shape may say it of every element at once.
+    let m: i64 = code.mark();
+    let asked: i64 = @unsafe { code.QUESTIONS };
+    let out: i64 = tape.label();
+    code.go_member(coded(element(r), if each_width(r) == 0 { int(0) } else { tape.emit(tape.BASE, tape.B_CTX, 0, 0) }), s, false, out);
+    flush();
+    let sure: bool = live() && !tape.led(out) && @unsafe { code.QUESTIONS } == asked;
+    code.undo(m);
+    if sure { return boolean(right, 1, 1); }
+    let cell: i64 = tape.emit(tape.CELL, int(0), 0, 0);
+    @unsafe { code.EFFECTS = code.EFFECTS + 1; }
+    let no: i64 = tape.label();
+    let yes: i64 = tape.label();
+    code.go_if(tape.EQ, right, int(0), no);
+    let mut i: i64 = 0;
+    while i < n && live() {
+        if i >= low_of(length(r)) { code.go_if(tape.LE, op_of(length(r)), int(i), yes); }
+        code.go_member(coded(element(r), bits_of(r, i)), s, false, no);
+        i = i + 1;
+    }
+    code.put(yes);
+    if live() { tape.emit(tape.SET, cell, int(1), 0); }
+    code.put(no);
+    if live() { boolean(cell, 1, 1) } else { 0 }
+}
+
+// A description that covers both, without operations, or 0.
+fn either(x: i64, y: i64) -> i64 {
+    if is_held(x) || is_held(y) {
+        if ld(x) == RANGE || ld(y) == RANGE { return 0; }
+        return new(RAW, 0, b_of(if is_held(x) { x } else { y }), 1, 1);
+    }
+    let s: i64 = row_shape(x);
+    let t: i64 = row_shape(y);
+    if s == 0 || t == 0 { return 0; }
+    let e: i64 = if shape.a(s) == 0 { shape.b(t) } else if shape.a(t) == 0 { shape.b(s) } else { joined(shape.b(s), shape.b(t)) };
+    if e == 0 { return 0; }
+    let r: i64 = shape.sequence(code.most(shape.a(s), shape.a(t)), e);
+    if r == 0 { 0 } else { new(RAW, 0, r, shape.leaves(r), shape.leaves(r)) }
+}
+fn row_shape(d: i64) -> i64 {
+    if is_row(d) { return b_of(d); }
+    if ld(d) == ONE { return rows_shape(b_of(d)); }
+    let f: i64 = fixed(d);
+    if f == 0 { return 0; }
+    if c_of(f) == 0 { return shape.sequence(0, shape.number(0, 0)); }
+    let mut e: i64 = 0;
+    let mut i: i64 = 0;
+    while i < c_of(f) {
+        let own: i64 = shape_of(in_full(part(f, i)));
+        if own == 0 { return 0; }
+        e = if e == 0 { own } else { joined(e, own) };
+        if e == 0 { return 0; }
+        i = i + 1;
+    }
+    shape.sequence(c_of(f), e)
+}
+
+// A sequence or held value as a function on a known domain. The code asks when it has another one.
+fn spread_out(d: i64, dom: i64) -> i64 {
+    let n: i64 = size(dom);
+    let f: i64 = new(FCN, 0, dom, n, n);
+    let mut i: i64 = 0;
+    let tuple: bool = n > 0 && dom == code.numbers(n);
+    if is_held(d) {
+        if n == 0 || n > 64 { return ask(Q_HELD); }
+        need_kind(d, if tuple { value.TUP } else { value.FCN });
+        if !live() { return 0; }
+        let p: i64 = row_at(d);
+        ask_if(tape.NE, fixed_word(p, 0), int(if tuple { n } else { 2 * n }), Q_FIT);
+        flush();
+        while i < n && !tuple { ask_if(tape.NE, fixed_word(p, 2 + i), int(elem(dom, i)), Q_FIT); flush(); i = i + 1; }
+        i = 0;
+        while i < n { set_part(f, i, from_word(fixed_word(p, 2 + i + (if tuple { 0 } else { n })))); i = i + 1; }
+        return if live() { f } else { 0 };
+    }
+    let r: i64 = row_in(d);
+    if !tuple || n > most_of(r) { return ask(Q_FIT); }
+    if low_of(length(r)) != n || high_of(length(r)) != n { ask_if(tape.NE, op_of(length(r)), int(n), Q_FIT); }
+    if !live() { return 0; }
+    while i < n { set_part(f, i, coded(element(r), bits_of(r, i))); i = i + 1; }
+    f
+}
+
+// ---------- by a table of all results ----------
+
+// An operator on two values that have few, such as \o of two strings. What TLC refuses and what makes a new string asks.
+fn by_values(p: i64, x: i64, y: i64) -> i64 {
+    let d: i64 = opened(x);
+    let g: i64 = opened(y);
+    if d == 0 || g == 0 { return 0; }
+    let n: i64 = code.how_many(d);
+    let m: i64 = code.how_many(g);
+    if n == 0 || m == 0 || n * m > 512 { return ask(Q_OPERATOR); }
+    let results: i64 = words(n * m);
+    let fails: i64 = words(n * m);
+    let mut all: i64 = EMPTY_SET;
+    let mut bad: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n * m {
+        let a: i64 = code.value_at(d, i / m);
+        let b: i64 = code.value_at(g, i % m);
+        let mut v: i64 = if p == 0 { code.worked_application(a, b) } else { code.worked(p, a, b) };
+        if v != NONE && lazy(v) { let w: i64 = code.worked_out(v); v = if w == NONE || lazy(w) || code.hides_empty(v, w) { NONE } else { w }; }
+        st(results + i * 8, v); st(fails + i * 8, if v == NONE { 1 } else { 0 });
+        if v == NONE { bad = bad + 1; }
+        else {
+            all = if size(all) > 0 && !code.fits_in(v, all) { 0 } else { shape.joined(all, make1(value.SET, v), code.LONGEST) };
+            if all == 0 { return ask(Q_TWO); }
+        }
+        i = i + 1;
+    }
+    if size(all) == 0 { return ask(Q_KINDS); }
+    let a: i64 = code.count_values(d);
+    let b: i64 = code.count_values(g);
+    let at: i64 = two(tape.ADD, two(tape.MUL, a, int(m)), b);
+    if bad > 0 { ask_if(tape.NE, code.by_table(at, fails, n * m), int(0), Q_KINDS); }
+    if !live() { return 0; }
+    i = 0;
+    while i < n * m { let v: i64 = ld(results + i * 8); st(results + i * 8, if v == NONE { 0 } else { code.index_in(all, v) }); i = i + 1; }
+    one_of(code.by_table(at, results, n * m), all)
+}
+fn is_text(d: i64) -> bool { is_known(d) && kind_of(a_of(d)) == value.STR || ld(d) == ONE && kind_of(elem(b_of(d), 0)) == value.STR }
+
+// ---------- held values ----------
+
+// In a description a held value is the 32 bits of a state, or, with 1 in a, a word of the value store. What comes out
+// of a row is a word.
+pub fn held_shape() -> i64 { @unsafe { if HELD_SHAPE == 0 { HELD_SHAPE = shape.held(); } HELD_SHAPE } }
+static mut HELD_SHAPE: i64 = 0;
+pub fn from_word(o: i64) -> i64 { let d: i64 = new(RAW, 1, held_shape(), 1, 1); set_part(d, 0, o); d }
+pub fn stored(h: i64) -> i64 {
+    if h == 0 { return 0; }
+    let d: i64 = new(RAW, 0, held_shape(), 1, 1);
+    set_part(d, 0, h);
+    d
+}
+fn is_word(d: i64) -> bool { a_of(d) == 1 }
+// The kinds of both forms are the same up to 6. In a state 7 is a number that has a row.
+pub fn kind_in(d: i64) -> i64 { code.masked(part(d, 0), 7) }
+pub fn need_kind(d: i64, k: i64) {
+    let o: i64 = kind_in(d);
+    if code.shown(tape.EQ, o, k) { return; }
+    ask_if(tape.NE, o, int(k), Q_KINDS);
+    code.note(tape.EQ, o, int(k));
+}
+pub fn handle_of(d: i64) -> i64 {
+    if !live() { return 0; }
+    let o: i64 = part(d, 0);
+    if !is_word(d) { return o; }
+    // Moved up by 2^28, a number or a place that a state has room for has 29 bits.
+    let t: i64 = two(tape.SHR, code.plus(o, 17179869184), int(6));
+    ask_if(tape.GEU, t, int(536870912), Q_FIT);
+    if !live() { return 0; }
+    two(tape.OR, two(tape.SHL, two(tape.XOR, t, int(268435456)), int(3)), kind_in(d))
+}
+
+// A word of the value store that is known to be there: nothing may be read before the tests in front of it, and the
+// rows may have moved since the last call of a Blood function.
+fn rows() -> i64 { flush(); tape.fixed(tape.load(tape.B_CTX, ctx.ROWS), 0) }
+pub fn row_at(d: i64) -> i64 {
+    let base: i64 = rows();
+    let o: i64 = part(d, 0);
+    two(tape.ADD, base, code.masked(if is_word(d) { two(tape.SHR, o, int(3)) } else { o }, -8))
+}
+pub fn fixed_word(p: i64, i: i64) -> i64 { tape.fixed(p, i * 8) }
+
+fn number_in(d: i64) -> i64 {
+    need_kind(d, value.INT);
+    if !live() { return 0; }
+    let o: i64 = part(d, 0);
+    if is_word(d) { return new(NUM, code.plus(two(tape.SHR, code.plus(o, 137438953472), int(6)), code.LOWEST), code.LOWEST, code.HIGHEST, 0); }
+    new(NUM, code.plus(two(tape.XOR, two(tape.SHR, o, int(3)), int(268435456)), -268435456), -268435456, 268435455, 0)
+}
+fn truth_in(d: i64) -> i64 {
+    need_kind(d, value.BOOL);
+    if live() { boolean(two(tape.SHR, part(d, 0), int(if is_word(d) { 6 } else { 3 })), 1, 1) } else { 0 }
+}
+fn length_in(d: i64) -> i64 {
+    need_kind(d, value.TUP);
+    if live() { number(fixed_word(row_at(d), 0), 0, 536870911) } else { 0 }
+}
+
+// The value for an argument: an index of a sequence or a field of a record from the row, others from a function.
+const FIELDS: i64 = 4;      // how many names of a record the code looks at
+fn held_at(d: i64, y: i64) -> i64 {
+    let x: i64 = opened(y);
+    if x == 0 { return 0; }
+    let heads: bool = @unsafe { code.P } == resolve.P_HEAD;
+    if code.numbers_only(x) && (heads || code.shown(tape.EQ, kind_in(d), value.TUP)) {
+        need_kind(d, value.TUP);
+        return if live() { indexed(d, x) } else { 0 };
+    }
+    if code.numbers_only(x) {
+        // It may also be a function on numbers.
+        let cell: i64 = tape.emit(tape.CELL, int(0), 0, 0);
+        let other: i64 = tape.label();
+        let end: i64 = tape.label();
+        @unsafe { code.EFFECTS = code.EFFECTS + 1; }
+        code.go_if(tape.NE, kind_in(d), int(value.TUP), other);
+        set_word(cell, indexed(d, x));
+        code.go(end);
+        code.put(other);
+        set_word(cell, applied_held(d, x));
+        code.put(end);
+        return if live() { from_word(tape.emit(tape.ADD, cell, int(0), 0)) } else { 0 };
+    }
+    if is_known(x) && kind_of(a_of(x)) == value.STR { return field_in(d, a_of(x)); }
+    applied_held(d, x)
+}
+fn set_word(cell: i64, d: i64) { if d != 0 && live() { flush(); tape.emit(tape.SET, cell, part(d, 0), 0); } }
+// The element of what is known to be a sequence
+fn indexed(d: i64, x: i64) -> i64 {
+    let n: i64 = code.numeric(x);
+    if n == 0 { return 0; }
+    if b_of(n) == c_of(n) {
+        if b_of(n) < 1 { return ask(Q_DOMAIN); }
+        // Only <<>> has no first element, and all rows of it are one.
+        if b_of(n) == 1 { need(tape.NE, part(d, 0), EMPTY_TUP, Q_DOMAIN); } else { need(tape.GE, fixed_word(row_at(d), 0), b_of(n), Q_DOMAIN); }
+        return if live() { from_word(fixed_word(row_at(d), 1 + b_of(n))) } else { 0 };
+    }
+    let p: i64 = row_at(d);
+    let at: i64 = code.plus(a_of(n), -1);
+    ask_if(tape.GEU, at, fixed_word(p, 0), Q_DOMAIN);
+    flush();
+    if live() { from_word(tape.fixed(two(tape.ADD, p, two(tape.SHL, at, int(3))), 16)) } else { 0 }
+}
+fn field_in(d: i64, name: i64) -> i64 {
+    // A record has at least one field, so the first name is there.
+    need_kind(d, value.FCN);
+    if !live() { return 0; }
+    let p: i64 = row_at(d);
+    let count: i64 = fixed_word(p, 0);
+    let cell: i64 = tape.emit(tape.CELL, int(0), 0, 0);
+    let end: i64 = tape.label();
+    let others: i64 = tape.label();
+    @unsafe { code.EFFECTS = code.EFFECTS + 1; }
+    let mut i: i64 = 0;
+    while i < FIELDS {
+        if i > 0 { code.go_if(tape.LE, count, int(2 * i), others); }
+        let next: i64 = tape.label();
+        code.go_if(tape.NE, fixed_word(p, 2 + i), int(name), next);
+        tape.emit(tape.SET, cell, tape.emit(tape.AT, two(tape.ADD, p, two(tape.SHL, count, int(2))), 0, 16 + i * 8), 0);
+        code.go(end);
+        code.put(next);
+        i = i + 1;
+    }
+    code.put(others);
+    tape.emit(tape.SET, cell, helped(H_FIELD, part_handle(d), int(0), int(name)), 0);
+    code.put(end);
+    from_word(tape.emit(tape.ADD, cell, int(0), 0))
+}
+fn part_handle(d: i64) -> i64 { let h: i64 = handle_of(d); if h == 0 { int(0) } else { h } }
+fn applied_held(d: i64, x: i64) -> i64 {
+    let h: i64 = handle_of(d);
+    let e: i64 = hold(x);
+    if h == 0 || e == 0 { return 0; }
+    let o: i64 = remembered(H_APPLY, h, e);
+    if o == 0 { 0 } else { from_word(o) }
+}
+fn changed_held(d: i64, x: i64, u: i64, j: i64, e: i64) -> i64 {
+    let h: i64 = handle_of(d);
+    let a: i64 = hold(x);
+    if h == 0 || a == 0 { return 0; }
+    // 0 for an argument outside the domain, which changes nothing
+    let at: i64 = remembered(H_PLACE, h, a);
+    let cell: i64 = tape.emit(tape.CELL, h, 0, 0);
+    let end: i64 = tape.label();
+    @unsafe { code.EFFECTS = code.EFFECTS + 1; }
+    code.go_if(tape.EQ, at, int(0), end);
+    let old: i64 = remembered(H_APPLY, h, a);
+    let y: i64 = if old == 0 { 0 } else { code.updated(from_word(old), u, j + 1, e) };
+    let v: i64 = if y == 0 { 0 } else { hold(y) };
+    if v != 0 { tape.emit(tape.SET, cell, helped(H_REPLACE, h, at, v), 0); }
+    code.put(end);
+    if live() { stored(tape.emit(tape.ADD, cell, int(0), 0)) } else { 0 }
+}
+
+fn equal_held(x: i64, y: i64) -> i64 {
+    if is_known(y) {
+        let v: i64 = code.worked_out(a_of(y));
+        if v == NONE || lazy(v) { return ask(Q_CLOSED); }
+        let k: i64 = kind_of(v);
+        if v == EMPTY_TUP { ask_if(tape.GTU, code.plus(kind_in(x), 0 - value.FCN), int(1), Q_KINDS); }
+        else if k <= value.STR { need_kind(x, k); }
+        else if k != value.MODEL || value.typed(v) != 0 {
+            let h: i64 = handle_of(x);
+            return if h == 0 { 0 } else { boolean(remembered(H_EQUAL, h, int(shape.handle(v))), 1, 1) };
+        }
+        return if live() { boolean(two(tape.XOR, part(x, 0), int(if is_word(x) { v } else { shape.handle(v) })), 0, 0) } else { 0 };
+    }
+    if code.numbers_only(y) { let n: i64 = number_in(x); return if n == 0 { 0 } else { code.equal_leaves(n, y) }; }
+    if ld(y) == BOOL { let b: i64 = truth_in(x); return if b == 0 { 0 } else { code.equal_leaves(b, y) }; }
+    let h: i64 = handle_of(x);
+    let e: i64 = hold(y);
+    if h == 0 || e == 0 { 0 } else { boolean(remembered(H_EQUAL, h, e), 1, 1) }
+}
+
+// The 32 bits of any value, which is stored when it is not there yet. 0 after an ask.
+pub fn hold(x: i64) -> i64 {
+    let d: i64 = opened(x);
+    if d == 0 || !live() { return 0; }
+    let k: i64 = ld(d);
+    if is_known(d) {
+        let v: i64 = code.worked_out(a_of(d));
+        if v == NONE || lazy(v) { return ask(Q_CLOSED); }
+        return if code.hides_empty(a_of(d), v) { ask(Q_EMPTY) } else { int(shape.handle(v)) };
+    }
+    if is_held(d) { return handle_of(d); }
+    if k == RANGE { let s: i64 = code.listed(d); return if s == 0 { 0 } else { hold(s) }; }
+    if k == code.POWERS { return ask(Q_SET); }
+    if k == code.FEW || code.is_small(d) { return tables.kept_value(d); }
+    if k == NUM {
+        if b_of(d) < -268435456 || c_of(d) > 268435455 { ask_if(tape.GEU, code.plus(a_of(d), 268435456), int(536870912), Q_FIT); }
+        return if live() { two(tape.SHL, code.masked(a_of(d), 536870911), int(3)) } else { 0 };
+    }
+    let n: i64 = code.how_many(d);
+    let mut i: i64 = 0;
+    if n > 0 && n <= code.LONGEST {
+        let t: i64 = words(n);
+        while i < n {
+            let v: i64 = code.value_at(d, i);
+            let p: i64 = code.worked_out(v);
+            if p == NONE || lazy(p) { return ask(Q_CLOSED); }
+            if code.hides_empty(v, p) { return ask(Q_EMPTY); }
+            st(t + i * 8, shape.handle(p));
+            i = i + 1;
+        }
+        return code.by_table(code.count_values(d), t, n);
+    }
+    tables.kept_value(d)
+}
+// A held value in the bits of a SEQ: its elements one by one.
+fn row_from_held(d: i64, t: i64) -> i64 {
+    let len: i64 = length_in(d);
+    if len == 0 { return 0; }
+    ask_if(tape.GT, op_of(len), int(shape.a(t)), Q_FIT);
+    flush();
+    if !live() { return 0; }
+    let n: i64 = shape.a(t);
+    let ops: i64 = words(n + 1);
+    let end: i64 = tape.label();
+    let mut i: i64 = 0;
+    @unsafe { code.EFFECTS = code.EFFECTS + 1; }
+    while i < n { st(ops + i * 8, tape.emit(tape.CELL, int(0), 0, 0)); i = i + 1; }
+    i = 0;
+    while i < n && live() {
+        code.go_if(tape.LE, op_of(len), int(i), end);
+        // Finding the place of the element before may have called what moves the rows.
+        let c: i64 = fitting(from_word(fixed_word(row_at(d), 2 + i)), shape.b(t));
+        if c != 0 { flush(); tape.emit(tape.SET, ld(ops + i * 8), c, 0); }
+        i = i + 1;
+    }
+    code.put(end);
+    if !live() { return 0; }
+    i = 0;
+    while i < n { st(ops + i * 8, tape.emit(tape.ADD, ld(ops + i * 8), int(0), 0)); i = i + 1; }
+    let q: i64 = new(RAW, 0, t, shape.leaves(t), shape.leaves(t));
+    leaves_from(row_from(number(op_of(len), 0, n), n, shape.b(t), ops), t, q);
+    q
+}
+
+// ---------- functions that generated code calls ----------
+
+// What they do. Their results hang on nothing but two or three numbers, see tables.blood.
+const H_TAIL: i64 = 0; const H_APPEND: i64 = 1; const H_CAT: i64 = 2; const H_EQUAL: i64 = 3; const H_APPLY: i64 = 4; const H_PLACE: i64 = 5; const H_MEMBER: i64 = 6;
+const H_SUBSEQ: i64 = 10; const H_REPLACE: i64 = 11; const H_FIELD: i64 = 12;
+
+fn helped(what: i64, a: i64, b: i64, c: i64) -> i64 { tables.operation(what, a, b, c) }
+fn remembered(what: i64, a: i64, b: i64) -> i64 { tables.operation(what, a, b, 0) }
+// What is worked out for them: [what, a, b, c]
+static mut ASKING: i64 = 0;
+pub fn from_table() -> i64 {
+    @unsafe {
+        let what: i64 = tables.asked_for();
+        st(ASKING, what); st(ASKING + 8, tables.first()); st(ASKING + 16, tables.second());
+        st(ASKING + 24, if what == H_SUBSEQ || what == H_REPLACE || what == H_FIELD { tables.third() } else { 0 });
+        work_out(ASKING)
+    }
+}
+
+// The sets that held values are looked for in, by number.
+static mut SETS: i64 = 0;
+pub fn set_number(s: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < mem.cnt(SETS) { if mem.at(SETS, i) == s { return i; } i = i + 1; }
+        mem.add(SETS, s);
+        i
+    }
+}
+
+pub fn numbered_set(i: i64) -> i64 { mem.at(@unsafe { SETS }, i) }
+
+fn leave() -> i64 { link.leave() }
+fn sequence_of(h: i64) -> i64 { let v: i64 = shape.from_handle(h); if kind_of(v) != value.TUP { leave(); } v }
+fn push_row(v: i64, from: i64, to: i64) { let mut i: i64 = from; while i < to { push_word(elem(v, i)); i = i + 1; } }
+
+fn work_out(p: i64) -> i64 {
+    let what: i64 = ld(p);
+    let a: i64 = ld(p + 8);
+    let b: i64 = ld(p + 16);
+    let c: i64 = ld(p + 24);
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    if what == H_TAIL {
+        let v: i64 = sequence_of(a);
+        if size(v) == 0 { leave(); }
+        push_row(v, 1, size(v));
+        return shape.handle(make(value.TUP, t));
+    }
+    if what == H_APPEND {
+        let v: i64 = sequence_of(a);
+        push_row(v, 0, size(v));
+        push_word(shape.from_handle(b));
+        return shape.handle(make(value.TUP, t));
+    }
+    if what == H_CAT {
+        let v: i64 = sequence_of(a);
+        let w: i64 = sequence_of(b);
+        push_row(v, 0, size(v));
+        push_row(w, 0, size(w));
+        return shape.handle(make(value.TUP, t));
+    }
+    if what == H_EQUAL { return if value.same(shape.from_handle(a), shape.from_handle(b)) { 1 } else { 0 }; }
+    if what == H_MEMBER { return if value.member(shape.from_handle(a), mem.at(@unsafe { SETS }, b)) { 1 } else { 0 }; }
+    if what == H_APPLY || what == H_PLACE || what == H_FIELD {
+        let f: i64 = shape.from_handle(a);
+        if !value.is_fcn(f) { leave(); }
+        let x: i64 = if what == H_FIELD { c } else { shape.from_handle(b) };
+        if kind_of(f) == value.TUP && kind_of(x) != value.INT { leave(); }
+        i = value.position(f, x);
+        if what == H_PLACE { return i + 1; }
+        if i < 0 { leave(); }
+        // As a word, because a number may have no room in a state.
+        return value.result(f, i);
+    }
+    if what == H_SUBSEQ {
+        let v: i64 = sequence_of(a);
+        // The first number came as 32 bits.
+        let from: i64 = if b > code.HIGHEST { b - 4294967296 } else { b };
+        if from > c { return shape.handle(EMPTY_TUP); }
+        if from < 1 || c > size(v) { leave(); }
+        push_row(v, from - 1, c);
+        return shape.handle(make(value.TUP, t));
+    }
+    if what == H_REPLACE {
+        let f: i64 = shape.from_handle(a);
+        let x: i64 = shape.from_handle(c);
+        let at: i64 = if kind_of(f) == value.FCN { size(f) / 2 + b - 1 } else { b - 1 };
+        while i < size(f) { push_word(if i == at { x } else { elem(f, i) }); i = i + 1; }
+        return shape.handle(make(kind_of(f), t));
+    }
+    leave()
+}
+
+// ---------- the hook ----------
+
+fn argument(i: i64) -> i64 { @unsafe { opened(code.eval_at(item(code.N, i), code.E)) } }
+
+fn sequences() -> i64 {
+    @unsafe {
+        let p: i64 = code.P;
+        if code.N == 0 { return about(p, code.X, code.Y); }
+        let list: i64 = code.N; let e: i64 = code.E;
+        if p == resolve.P_SEQ || p == resolve.P_SELECTSEQ { return code.refuse(); }
+        let x: i64 = opened(code.eval_at(item(list, 0), e));
+        if x == 0 { return 0; }
+        code.P = p;
+        if p == resolve.P_HEAD { return head(x); }
+        if p == resolve.P_TAIL { return if is_text(x) { by_values(p, x, known(value.int(0))) } else { tail(x) }; }
+        let y: i64 = code.eval_at(item(list, 1), e);
+        if y == 0 { return 0; }
+        if p == resolve.P_APPEND { return append(x, y); }
+        if p == resolve.P_CAT {
+            let z: i64 = opened(y);
+            if z == 0 { return 0; }
+            return if is_text(x) { by_values(p, x, z) } else { joined_rows(x, z) };
+        }
+        let z: i64 = code.eval_at(item(list, 2), e);
+        if z == 0 { return 0; }
+        if is_text(x) { return ask(Q_OPERATOR); }
+        sub_sequence(x, y, z)
+    }
+}
+fn about(p: i64, x: i64, y: i64) -> i64 {
+    if p == 0 { return at_index(x, y); }
+    if p == resolve.P_EQ { return equal(x, y); }
+    if p == resolve.P_IN { return inside(x, a_of(y)); }
+    if p == code.R_EITHER { return either(x, y); }
+    if p == code.R_INTO {
+        if shape.kind(b_of(y)) == shape.HELD { return stored(hold(x)); }
+        return into_row(x, b_of(y));
+    }
+    if p == code.R_SPREAD { return spread_out(x, a_of(y)); }
+    if p == code.R_EXCEPT { return changed_row(x, @unsafe { code.PATH }, @unsafe { code.STEP }, @unsafe { code.NAMES }); }
+    if p == code.R_NUMBER { return if is_held(x) { number_in(x) } else { ask(Q_KINDS) }; }
+    if p == code.R_TRUTH { return if is_held(x) { truth_in(x) } else { ask(code.Q_BOOLEAN) }; }
+    if p == resolve.P_CARD {
+        if !is_held(x) { return ask(Q_KINDS); }
+        need_kind(x, value.SET);
+        return if live() { number(fixed_word(row_at(x), 0), 0, 536870911) } else { 0 };
+    }
+    if p == resolve.P_LEN || p == resolve.P_DOMAIN {
+        if ld(x) == ONE && rows_shape(b_of(x)) == 0 { return by_values(p, x, known(value.int(0))); }
+        let mut n: i64 = 0;
+        if is_held(x) { n = length_in(x); }
+        else { let r: i64 = row_of(x, 0); if r != 0 { n = length(r); } }
+        if n == 0 { return 0; }
+        if p == resolve.P_LEN { return n; }
+        let one: i64 = new(NUM, int(1), 1, 1, 0);
+        return new(RANGE, one, new(NUM, op_of(n), low_of(n), high_of(n), 0), 0, 0);
+    }
+    code.refuse()
+}
+
+// After code.choose().
+pub fn choose() {
+    @unsafe {
+        code.SEQS = sequences;
+        if ASKING != 0 { return; }
+        SETS = mem.arr(0);
+        ASKING = grab(4);
+    }
+}
+
+// Has every sequence held, or every set, for a test that wants it so.
+pub fn hold_all(s: i64, sets: bool) -> i64 {
+    let k: i64 = shape.kind(s);
+    if !sets && k == shape.SEQ || sets && (k == shape.BITS || k == shape.SMALL) { return shape.held(); }
+    if k == shape.FCN { let mut i: i64 = 0; while i < shape.b(s) { shape.set_part(s, i, hold_all(shape.part(s, i), sets)); i = i + 1; } }
+    s
+}

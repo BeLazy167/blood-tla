@@ -1,0 +1,8 @@
+---- MODULE T ----
+EXTENDS Integers, Sequences, TLC, FiniteSets
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Prop == \A q \in {Len(1)} : x < 9
+====

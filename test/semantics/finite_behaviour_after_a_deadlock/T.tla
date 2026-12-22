@@ -1,0 +1,9 @@
+---- MODULE T ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == (x < 3 /\ x' = x + 1) \/ (x = 0 /\ x' = 9) \/ (x = 2 /\ x' = 0)
+vars == x
+Spec == Init /\ [][Next]_vars
+Prop == [](x = 1 => [](x = 1))
+====

@@ -1,0 +1,229 @@
+// Calls between Blood and generated code, and the way out of a Blood function that cannot go on.
+
+mod mem;
+mod ctx;
+mod lex;
+mod value;
+mod eval;
+mod tape;
+mod x64;
+use mem.{ld, st, grab};
+
+static mut UNWIND: i64 = 0;
+static mut ATTEMPT: i64 = 0;
+static mut RUNNING: i64 = 0;    // the context block of the innermost run
+
+// Runs generated code with the context block c and returns its exit reason. Runs may nest: a drain runs the
+// lookup while expand waits, and each has its own stack pointer to leave by.
+pub fn run(code: i64, c: i64) -> i64 {
+    @unsafe {
+        let outer: i64 = RUNNING;
+        let sp: i64 = ld(c + ctx.SP);
+        RUNNING = c;
+        // A function value is made in memory and read back. Taking the address of a variable that holds
+        // one would allocate.
+        st(c + ctx.CODE, code);
+        st(c + ctx.CODE + 8, c);
+        let f: fn() -> i64 = *((c + ctx.CODE) as usize as *mut fn() -> i64);
+        let r: i64 = f();
+        st(c + ctx.SP, sp);
+        RUNNING = outer;
+        r
+    }
+}
+
+// Ends the innermost run with ASK, from any depth of Blood calls below it. It does not return.
+pub fn leave() -> i64 { @unsafe { run(UNWIND, RUNNING) } }
+pub fn running() -> bool { @unsafe { RUNNING != 0 } }
+
+// Runs a Blood function with a way out of all of it, from any depth and through every other run. Nothing else changes:
+// inside, an error does not leave.
+static mut ALL: i64 = 0;
+pub fn run_all(code: i64) -> bool { @unsafe { if ALL == 0 { ALL = grab(ctx.BYTES / 8); } } run(code, @unsafe { ALL }) == ctx.DONE }
+pub fn begin_all() { @unsafe { RUNNING = 0; } }     // the first thing that function does
+pub fn leave_all() -> i64 { @unsafe { run(UNWIND, ALL) } }
+
+// Has every error leave. This is the only place that takes the address of leave, because Blood can write the
+// wrapper for it twice when there are more.
+pub fn leave_on_failure() { @unsafe { value.FAIL_START = leave; } }
+
+// What has to be put back after a leave, because the functions that were left did not do it: the evaluator's
+// stacks and flags, and the values that it kept for later. One of those may have been made with output that is
+// taken back, or with a string that is forgotten.
+pub const SAVED: i64 = 48 + eval.PLACE;      // bytes that save and restore need, one area for each level of nesting
+static mut NOTES: i64 = 0;
+pub fn save(p: i64) {
+    @unsafe {
+        if NOTES == 0 { NOTES = mem.arr(0); }
+        // Outside every run nothing can be left any more, so older notes are of no use.
+        if RUNNING == 0 { mem.cut(NOTES, 0); }
+        value.NOTES = NOTES;
+        st(p, value.top()); st(p + 8, mem.holds()); st(p + 16, mem.out_len()); st(p + 24, eval.depth()); st(p + 32, eval.area());
+        st(p + 40, mem.cnt(NOTES));
+    }
+    eval.save_place(p + 48);
+}
+pub fn restore(p: i64) {
+    value.undo(ld(p + 40));
+    mem.hold_again(ld(p + 8));
+    // Less may be there when a drain has written it out and all of the search is being left.
+    if mem.out_len() > ld(p + 16) { mem.out_cut(ld(p + 16)); }
+    eval.abandon(ld(p));
+    eval.depth_back(ld(p + 24));
+    eval.area_back(ld(p + 32));
+    // Working out a lazy value moves the row being filled into the memory that was just given back.
+    eval.back_to_place(p + 48);
+}
+
+// How many notes there are, for a caller that undoes a run that was not left.
+pub fn noted() -> i64 { @unsafe { if RUNNING == 0 { 0 } else { mem.cnt(NOTES) } } }
+
+// For a search that may start again. It has to do the same as the first time, and write the same output first. So
+// it begins with the kept values, flags and names that there were when mark was called.
+static mut MARK: i64 = 0;
+pub fn mark() {
+    @unsafe { MARK = grab(eval.PLACE / 8 + 1); st(MARK, lex.ranks()); eval.save_place(MARK + 8); }
+    value.note_lasting();
+}
+pub fn back_to_mark() {
+    value.undo_lasting();
+    @unsafe { lex.forget_ranks(ld(MARK)); eval.back_to_place(MARK + 8); }
+}
+
+static mut C: i64 = 0;
+static mut NODE: i64 = 0;
+static mut ENV: i64 = 0;
+static mut VALUE: i64 = 0;
+fn evaluate() -> i64 {
+    @unsafe {
+        VALUE = eval.eval(NODE, ENV);
+        // A set such as Nat or SUBSET S stays as it is. A rule would point into memory that is given back.
+        // Not its plain form, where an empty function looks like <<>>.
+        if value.loose(VALUE) { VALUE = value.shaped(VALUE); }
+    }
+    0
+}
+
+// Begins something that is worked out ahead of the run, and ends it. In between errors leave. Afterwards the run
+// goes on as if nothing had happened: no output, no string, no flag and no kept value of it stays. Only rows
+// stay in the value store, where nobody can tell an old one from a new one.
+static mut START: fn() -> i64 = nothing;
+fn begin(saved: i64) {
+    @unsafe {
+        START = value.FAIL_START;
+        save(saved);
+        st(saved + SAVED, lex.ranks());
+        eval.abandon(value.top());
+        // What it writes stays in the buffer, where it can be taken back.
+        mem.hold();
+        // It reads no state, so an empty function in it is what it seems.
+        eval.ALIKE = false;
+    }
+    leave_on_failure();
+}
+fn end(saved: i64, start: fn() -> i64) {
+    @unsafe {
+        value.FAIL_START = start;
+        restore(saved);
+        lex.forget_ranks(ld(saved + SAVED));
+        if RUNNING == 0 { value.NOTES = 0; }
+    }
+}
+
+const PATIENCE: i64 = 20000;    // names and stored words that a closed part may use
+pub static mut USED: i64 = 0;   // how many of them the last one did
+
+// The value of a closed part, or NONE when it fails, writes, meets a new string, changes from one time to
+// the next, or uses up more than most: then the compiler puts an ask in its place.
+// Only outside an evaluation: it makes the evaluator begin anew.
+pub fn closed(node: i64, env: i64) -> i64 { closed_within(node, env, PATIENCE) }
+pub fn closed_within(node: i64, env: i64, most: i64) -> i64 {
+    @unsafe {
+        let saved: i64 = C + ctx.BYTES;
+        begin(saved);
+        let start: fn() -> i64 = START;
+        let patience: i64 = if most < PATIENCE { most } else { PATIENCE };
+        let old: i64 = value.PATIENCE;
+        let stack: i64 = value.STACK_END;
+        value.PATIENCE = patience;
+        value.STACK_END = value.top() + (PATIENCE + 4096) * 8;
+        NODE = node; ENV = env;
+        let good: bool = run(ATTEMPT, C) == ctx.DONE && eval.closed() && !value.loose(VALUE);
+        USED = patience - value.PATIENCE;
+        value.PATIENCE = old;
+        value.STACK_END = stack;
+        end(saved, start);
+        if good { VALUE } else { value.NONE }
+    }
+}
+
+// Runs a function of another module, which may use closed(). Returns false when something in it failed.
+static mut OUTER: i64 = 0;
+fn nothing() -> i64 { 0 }
+static mut WORK: fn() -> i64 = nothing;
+static mut GUARDED: i64 = 0;
+fn work() -> i64 { @unsafe { let f: fn() -> i64 = WORK; f(); } 0 }
+pub fn attempt(f: fn() -> i64) -> bool { attempted(f, false) }
+// aloud: what it wrote before it failed stays.
+pub fn attempted(f: fn() -> i64, aloud: bool) -> bool {
+    @unsafe {
+        let saved: i64 = OUTER + ctx.BYTES;
+        begin(saved);
+        let start: fn() -> i64 = START;
+        WORK = f;
+        let good: bool = run(GUARDED, OUTER) == ctx.DONE;
+        if aloud { st(saved + 16, mem.out_len()); }
+        end(saved, start);
+        good
+    }
+}
+
+// The same, but it returns the class of the error, or -1 when nothing failed. What was written before an error of the class
+// E_SPEC stays. After anything else the caller does it again.
+pub fn class_of_error(f: fn() -> i64) -> i64 {
+    @unsafe {
+        let saved: i64 = OUTER + ctx.BYTES;
+        begin(saved);
+        let start: fn() -> i64 = START;
+        let hook: fn() -> i64 = value.FAIL_HOOK;
+        let leaving: fn() -> i64 = value.FAIL_START;
+        value.end_leaves(leaving);
+        WORK = f;
+        let good: bool = run(GUARDED, OUTER) == ctx.DONE;
+        let class: i64 = if good { -1 } else { value.FAIL_CLASS };
+        if class == value.E_SPEC { st(saved + 16, value.SAID_AT); }
+        value.FAIL_HOOK = hook;
+        end(saved, start);
+        class
+    }
+}
+
+pub fn caller(target: i64) -> i64 {
+    tape.start();
+    tape.call(target, 0, 0, 0, 0, 0);
+    tape.emit(tape.LEAVE, 0, 0, ctx.DONE);
+    x64.move_out(x64.assemble())
+}
+
+// Makes the code of this module, which stays when the main code is written again. Returns whether the
+// processor can run what x64 writes.
+pub fn setup() -> bool {
+    ready();
+    let test: i64 = x64.move_out(x64.assemble_processor_test());
+    @unsafe { run(test, C) == 1 }
+}
+// What attempt() needs, which every processor can run.
+pub fn ready() {
+    @unsafe {
+        if C != 0 { return; }
+        tape.setup(); x64.setup();
+        C = grab(ctx.BYTES / 8 + SAVED / 8 + 1);
+        UNWIND = x64.move_out(x64.assemble_unwind());
+        OUTER = grab(ctx.BYTES / 8 + SAVED / 8 + 1);
+        let f: i64 = grab(4);
+        *(f as usize as *mut fn() -> i64) = evaluate;
+        *((f + 16) as usize as *mut fn() -> i64) = work;
+        ATTEMPT = caller(ld(f));
+        GUARDED = caller(ld(f + 16));
+    }
+}

@@ -1,0 +1,67 @@
+// What generated code and Blood share: the words of the context block, why generated code returns, and
+// the low bits of an entry's last word. docs/engine.md explains them. Offsets are in bytes.
+
+// Bases, kept in registers while generated code runs and written here when it leaves or drains.
+pub const OUT: i64 = 0;         // where the next entry goes
+pub const STATE: i64 = 8;       // the state being expanded
+pub const SP: i64 = 16;         // stack pointer of the running function, for leaving from a helper
+pub const SCRATCH: i64 = 24;    // free scratch memory
+pub const ROWS: i64 = 32;       // handle of the array that holds the value rows
+
+// The states found and their table.
+pub const TABLE: i64 = 40;
+pub const SHIFT: i64 = 48;      // 64 - log2 of the number of slots
+pub const MASK: i64 = 56;       // number of slots - 1
+pub const MULTIPLIER: i64 = 64; // of the hash
+pub const STATES: i64 = 72;     // state words, in the order found
+pub const PARENTS: i64 = 80;    // 4 bytes for each state; -1 for an initial state
+pub const COUNT: i64 = 88;      // how many states
+
+// The buffer of entries.
+pub const BUFFER: i64 = 96;
+pub const LIMIT: i64 = 104;     // drain when OUT has reached it
+pub const END: i64 = 112;       // end of the entries to look up
+pub const ENDS: i64 = 120;      // by source: the end of its entries
+
+// The chunk. A source is a state being expanded; sources are numbered from 0 inside a chunk.
+pub const FIRST: i64 = 128;     // state number of source 0; -1 while initial states are made
+pub const SOURCES: i64 = 136;   // how many sources expand has to do
+pub const AT: i64 = 144;        // the source expand is at: where it starts, and where it asked
+
+// The cursor of the lookup. It goes on from here after every exit.
+pub const NEXT: i64 = 152;      // the next entry to look at
+pub const SOURCE: i64 = 160;    // the source that entry belongs to
+pub const CLOSED: i64 = 168;    // sources below this have all their entries in ENDS
+pub const FRESH: i64 = 176;     // new states among the successors of SOURCE so far
+pub const MADE: i64 = 184;      // bytes of entries of SOURCE looked up before this run; the lookup keeps it
+pub const DEGREES: i64 = 192;   // by number of new successors: how many sources had it
+pub const EDGES: i64 = 200;     // where the state number of the next edge goes, when edges are written
+pub const KEYS: i64 = 208;      // key words of the states, in the order found, when the key is not the state itself
+
+// The table that grow empties into TABLE.
+pub const OLD: i64 = 216;
+pub const OLD_END: i64 = 224;
+
+pub const CODE: i64 = 232;      // two words: the function value that link.run calls
+pub const EDGE_BASE: i64 = 248;     // the first edge of all, 4 bytes for each
+pub const EDGE_ENDS: i64 = 256;     // by state: how many edges there are up to its last one
+
+pub const KEYING: i64 = 264;    // the entry whose key is worked out, and where it asked
+pub const KEYED: i64 = 272;     // the end of the entries that get keys
+
+pub const BYTES: i64 = 280;
+
+// Why generated code returns.
+pub const DONE: i64 = 0;
+pub const ASK: i64 = 1;         // expand: the evaluator has to take over source AT; lookup: a helper failed, as CHECK
+pub const DEADLOCK: i64 = 2;    // lookup: SOURCE has no successors
+pub const CHECK: i64 = 3;       // lookup: the evaluator has to check the entry before NEXT, all of it
+pub const PROPERTY: i64 = 4;    // lookup: the same for a known state, only the step properties
+
+// Flags of an entry, in the low half of its last word.
+pub const OUTSIDE: i64 = 1;     // a constraint is false: not stored, but still checked
+pub const SAME: i64 = 2;        // equals its source, which the compiler knew: counted, not looked up
+pub const STEP: i64 = 4;        // a step property failed or could not be decided
+pub const FIRST_CHECK: i64 = 8; // this bit and the higher ones name groups of invariants
+pub const CHECKS: i64 = 29;     // how many groups there can be
+pub const ALL_CHECKS: i64 = 4294967288;

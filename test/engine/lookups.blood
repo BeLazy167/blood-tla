@@ -1,0 +1,317 @@
+// The generated lookup against a slow one written here: every exit, the cursor after it, what is stored,
+// and the counts. The entries are random. They arrive in pieces that end in the middle of a source.
+
+mod mem;
+mod ctx;
+mod tape;
+mod x64;
+mod link;
+mod visit;
+mod random;
+use mem.{ld, st, grab, pages, say, num, ch};
+use random.{below, chance};
+
+const MOST: i64 = 400000;       // entries of one run
+static mut C: i64 = 0;
+static mut W: i64 = 0;          // words of a state
+static mut L: i64 = 0;          // words that tell two states apart: those of the state, or those of its key
+static mut KEYED: bool = false; // the key has these words. The state has the first of them, and one that is another in each entry
+static mut CAN: i64 = 0;
+static mut TOP_BIT: i64 = 0;    // the highest bit that a state of one word uses
+static mut CROWDED: bool = false;       // every state belongs in the last slot of the table
+
+// The state with number id. Different numbers give different states, some of them alike in all words but one,
+// or in all bits but the highest. The states of one word begin with the largest.
+fn state_word(id: i64, i: i64) -> i64 {
+    @unsafe {
+        if CROWDED { return if i == L - 1 { id + 1 } else { 0 }; }
+        if L == 1 {
+            let below: i64 = (1 << TOP_BIT) - 1;
+            return (((id / 2) * 2862933555777941757) & below) ^ below | ((1 - (id & 1)) << TOP_BIT);
+        }
+        // Two states that only differ in the last word have the same lowest bits there, so their hashes collide in some runs.
+        if i == L - 1 { (id & 7) * 64 + ((id >> 3) & 63) } else if i == 0 { (id >> 3) * 1181783497276652981 } else { 5 }
+    }
+}
+
+// The checks: a state with a flag and a last digit of 3 fails. One with 5 makes a helper give up.
+fn digit(x: i64) -> i64 { (x & 1048575) % 11 }
+fn doubt(x: i64) -> i64 { if digit(x) == 5 { link.leave(); } if digit(x) == 3 { 1 } else { 0 } }
+static mut DOUBT: i64 = 0;
+fn checks(e: i64, last: i64, bad: i64) {
+    @unsafe {
+        let ok: i64 = tape.label();
+        tape.branch(tape.EQ, tape.two(tape.AND, last, tape.int(ctx.FIRST_CHECK)), tape.int(0), ok);
+        let x: i64 = tape.emit(tape.AT, e, 0, 0);
+        if (CAN & visit.HELPERS) != 0 { tape.branch(tape.NE, tape.call(DOUBT, x, 0, 0, 0, 0), tape.int(0), bad); }
+        else { tape.branch(tape.EQ, tape.two(tape.AND, x, tape.int(15)), tape.int(3), bad); }
+        tape.here(ok);
+    }
+}
+fn verdict(x: i64) -> i64 {
+    if @unsafe { (CAN & visit.HELPERS) != 0 } { return if digit(x) == 5 { ctx.ASK } else if digit(x) == 3 { ctx.CHECK } else { ctx.DONE }; }
+    if (x & 15) == 3 { ctx.CHECK } else { ctx.DONE }
+}
+
+// What the slow lookup knows.
+static mut IDS: i64 = 0;        // by state number: which state
+static mut MADE_BY: i64 = 0;    // and its parent
+static mut MARKS: i64 = 0;      // and the last word of the state that was found first, with keys
+static mut MARK: i64 = 0;       // that word for entry 0 of the present chunk
+static mut NUMBER: i64 = 0;     // by state: its number + 1
+static mut COUNT: i64 = 0; static mut SOURCE: i64 = 0; static mut FRESH: i64 = 0; static mut MADE: i64 = 0;
+static mut DEGREES: i64 = 0;
+static mut EDGES: i64 = 0; static mut EDGE_COUNT: i64 = 0; static mut EDGE_ENDS: i64 = 0;    // the states that edges lead to, and by state where they end
+// The entries of the present chunk.
+static mut ENTRY: i64 = 0; static mut FLAGS: i64 = 0; static mut ENDS: i64 = 0; static mut NEXT: i64 = 0;
+
+fn differs(what: &str, got: i64, want: i64) -> bool {
+    if got == want { return false; }
+    say(what); say(" is "); num(got); say(" and not "); num(want); ch(10);
+    true
+}
+
+// Goes on from the cursor to the next event and returns its exit reason.
+fn slowly(closed: i64, end: i64) -> i64 {
+    @unsafe {
+        loop {
+            let to: i64 = if SOURCE < closed { ld(ENDS + SOURCE * 8) } else { end };
+            while NEXT < to {
+                let id: i64 = ld(ENTRY + NEXT * 8);
+                let flags: i64 = ld(FLAGS + NEXT * 8);
+                NEXT = NEXT + 1;
+                MADE = MADE + 1;
+                let mut new: bool = false;
+                if (flags & ctx.OUTSIDE) == 0 {
+                    if (flags & ctx.SAME) != 0 { continue; }
+                    if ld(NUMBER + id * 8) == 0 {
+                        new = true;
+                        st(IDS + COUNT * 8, id); st(MADE_BY + COUNT * 8, ld(C + ctx.FIRST) + SOURCE); st(MARKS + COUNT * 8, MARK + NEXT - 1);
+                        COUNT = COUNT + 1; FRESH = FRESH + 1;
+                        st(NUMBER + id * 8, COUNT);
+                    }
+                    st(EDGES + EDGE_COUNT * 8, ld(NUMBER + id * 8) - 1); EDGE_COUNT = EDGE_COUNT + 1;
+                } else { new = true; }
+                if new && (flags & ctx.FIRST_CHECK) != 0 { let v: i64 = verdict(state_word(id, 0)); if v != ctx.DONE { return v; } }
+                if (flags & ctx.STEP) != 0 { return if new { ctx.CHECK } else { ctx.PROPERTY }; }
+            }
+            if SOURCE >= closed { return ctx.DONE; }
+            if MADE == 0 && (CAN & visit.DEADLOCK) != 0 { return ctx.DEADLOCK; }
+            let d: i64 = DEGREES + (if FRESH > 31 { 31 } else { FRESH }) * 8;
+            st(d, ld(d) + 1);
+            st(EDGE_ENDS + (ld(C + ctx.FIRST) + SOURCE) * 8, EDGE_COUNT);
+            FRESH = 0; MADE = 0; SOURCE = SOURCE + 1;
+        }
+    }
+    0
+}
+
+static mut GROW: i64 = 0;
+static mut EXITS: i64 = 0;       // by exit reason: how often
+
+// Looks up the entries that follow in the chunk with both, event by event. Returns 0, 1 at a deadlock, or -1.
+fn both(look: i64, closed: i64, from: i64, end: i64) -> i64 {
+    @unsafe {
+        let size: i64 = visit.entry_bytes(W);
+        let buffer: i64 = ld(C + ctx.BUFFER);
+        st(C + ctx.CLOSED, closed); st(C + ctx.NEXT, buffer); st(C + ctx.END, buffer + (end - from) * size);
+        let mut s: i64 = 0;
+        while s < closed { st(ld(C + ctx.ENDS) + s * 8, buffer + (ld(ENDS + s * 8) - from) * size); s = s + 1; }
+        visit.room(C, end - from, GROW);
+        loop {
+            let want: i64 = slowly(closed, end);
+            let got: i64 = link.run(look, C);
+            st(EXITS + want * 8, ld(EXITS + want * 8) + 1);
+            if differs("the exit", got, want) || differs("NEXT", (ld(C + ctx.NEXT) - buffer) / size + from, NEXT) || differs("COUNT", ld(C + ctx.COUNT), COUNT)
+                || differs("SOURCE", ld(C + ctx.SOURCE), SOURCE) || differs("FRESH", ld(C + ctx.FRESH), FRESH) || differs("MADE", ld(C + ctx.MADE), MADE * size)
+                || (CAN & visit.EDGES) != 0 && differs("the number of edges", (ld(C + ctx.EDGES) - ld(C + ctx.EDGE_BASE)) / 4, EDGE_COUNT) { return -1; }
+            if want == ctx.DONE { return 0; }
+            if want == ctx.DEADLOCK { return 1; }
+        }
+    }
+    0
+}
+
+// One run: entries for states below range, looked up with code for these abilities. w: the words that tell them apart.
+pub fn agree(seed: i64, w: i64, layout: i64, can: i64, chunks: i64, range: i64) -> bool { @unsafe { KEYED = false; } one_run(seed, w, w, layout, can, chunks, range) }
+pub fn agree_with_keys(seed: i64, w: i64, can: i64, chunks: i64, range: i64) -> bool { @unsafe { KEYED = true; } one_run(seed, 2, w, visit.NUMBERS, can, chunks, range) }
+fn one_run(seed: i64, w: i64, l: i64, layout: i64, can: i64, chunks: i64, range: i64) -> bool {
+    @unsafe {
+        W = w; L = l; CAN = can; MARK = 0;
+        visit.layout(w, 64, if KEYED { l } else { 0 }, false);
+        TOP_BIT = if layout == visit.STATES { 62 } else { 63 };
+        if C == 0 {
+            C = grab(ctx.BYTES / 8);
+            st(C + ctx.BUFFER, pages(1048576)); st(C + ctx.ENDS, pages(4096)); st(C + ctx.DEGREES, grab(32));
+            st(C + ctx.STATES, pages(MOST * 32)); st(C + ctx.PARENTS, pages(MOST * 4)); st(C + ctx.KEYS, pages(MOST * 32)); MARKS = pages(MOST * 8);
+            IDS = pages(MOST * 8); MADE_BY = pages(MOST * 8); NUMBER = pages(MOST * 8); DEGREES = grab(32);
+            EDGES = pages(MOST * 8); EDGE_ENDS = pages(MOST * 8);
+            st(C + ctx.EDGE_BASE, pages(MOST * 4)); st(C + ctx.EDGE_ENDS, pages(MOST * 8));
+            ENTRY = pages(65536); FLAGS = pages(65536); ENDS = pages(4096); WORDS = grab(8);
+            EXITS = grab(5);
+            let h: i64 = grab(2);
+            *(h as usize as *mut fn(i64) -> i64) = doubt;
+            DOUBT = ld(h);
+        }
+        let mut i: i64 = 0;
+        while i < 32 { st(DEGREES + i * 8, 0); st(ld(C + ctx.DEGREES) + i * 8, 0); i = i + 1; }
+        i = 0;
+        while i < range { st(NUMBER + i * 8, 0); i = i + 1; }
+        COUNT = 0; st(C + ctx.COUNT, 0);
+        visit.clear(C);
+        // With this multiplier there are 64 different hashes, so most states collide with others.
+        if seed % 3 == 0 && range < 1000 { st(C + ctx.MULTIPLIER, 288230376151711744); }
+        // This one gives small numbers a hash that begins with 32 ones.
+        if CROWDED { st(C + ctx.MULTIPLIER, -1); }
+
+        x64.unseal(); x64.rewind();
+        let look: i64 = visit.lookup(w, layout, can, checks);
+        GROW = visit.grower(layout);
+        let finish: i64 = visit.finisher(w);
+        // Entries come from generated code too, which reads the words and the flags at STATE.
+        tape.start();
+        i = 0;
+        while i < w { st(WORDS + i * 8, tape.load(tape.B_STATE, i * 8)); i = i + 1; }
+        visit.push_entry(WORDS, w, tape.load(tape.B_STATE, w * 8));
+        tape.emit(tape.LEAVE, 0, 0, ctx.DONE);
+        let push: i64 = x64.assemble();
+        x64.seal();
+
+        random.begin(seed);
+        let words: i64 = grab(8);
+        let mut chunk: i64 = 0;
+        while chunk < chunks {
+            // The chunk: sources, their entries, and flags that this code can meet.
+            // The first chunk is that of the initial states: one source that is never closed.
+            let sources: i64 = if chunk == 0 { 1 } else { 1 + below(64) };
+            let mut n: i64 = 0;
+            let mut s: i64 = 0;
+            while s < sources {
+                let mut k: i64 = if chance(400) { 40 } else { 1 + below(8) };
+                if chance(if (can & visit.DEADLOCK) != 0 { 2000 } else { 9 }) { k = 0; }
+                if chunk == 0 { k = 300; }
+                while k > 0 {
+                    let mut f: i64 = 0;
+                    if (can & visit.OUTSIDE) != 0 && chance(6) { f = f | ctx.OUTSIDE; }
+                    if (can & visit.SAME) != 0 && chance(6) { f = f | ctx.SAME; }
+                    if (can & visit.STEP) != 0 && chance(20) { f = f | ctx.STEP; }
+                    if chance(5) { f = f | ctx.FIRST_CHECK; }
+                    st(ENTRY + n * 8, below(range)); st(FLAGS + n * 8, f);
+                    n = n + 1;
+                    k = k - 1;
+                }
+                st(ENDS + s * 8, n);
+                s = s + 1;
+            }
+            st(C + ctx.FIRST, if chunk == 0 { -1 } else { chunk * 64 - 64 }); st(C + ctx.SOURCE, 0); st(C + ctx.FRESH, 0); st(C + ctx.MADE, 0);
+            SOURCE = 0; FRESH = 0; MADE = 0; NEXT = 0;
+            // What leads to an initial state is no edge.
+            if chunk < 2 { EDGE_COUNT = 0; st(C + ctx.EDGES, ld(C + ctx.EDGE_BASE)); }
+            LAST = chunk;
+            let mut from: i64 = 0;
+            let mut last: bool = false;
+            while !last {
+                // One piece of it, up to an entry in the middle of some source.
+                let mut end: i64 = from + below(200);
+                if end >= n { end = n; last = true; }
+                let mut closed: i64 = 0;
+                while chunk > 0 && closed < sources && ld(ENDS + closed * 8) <= end && (last || ld(ENDS + closed * 8) < end) { closed = closed + 1; }
+                st(C + ctx.OUT, ld(C + ctx.BUFFER));
+                i = from;
+                while i < end {
+                    let mut j: i64 = 0;
+                    while j < w { st(words + j * 8, state_word(ld(ENTRY + i * 8), j)); j = j + 1; }
+                    if KEYED { st(words + 8, MARK + i); }
+                    st(words + w * 8, ld(FLAGS + i * 8));
+                    let e: i64 = ld(C + ctx.OUT);
+                    if chance(4) || KEYED {
+                        j = 0;
+                        while j <= w { st(e + j * 8, ld(words + j * 8)); j = j + 1; }
+                        j = 0;
+                        while KEYED && j < l { st(e + (w + 1 + j) * 8, state_word(ld(ENTRY + i * 8), j)); j = j + 1; }
+                        st(C + ctx.NEXT, e);
+                        link.run(finish, C);
+                        st(C + ctx.OUT, e + visit.entry_bytes(w));
+                    } else { st(C + ctx.STATE, words); link.run(push, C); }
+                    i = i + 1;
+                }
+                let r: i64 = both(look, closed, from, end);
+                if r != 0 { return r == 1 && stored_right(); }
+                from = end;
+            }
+            chunk = chunk + 1;
+            MARK = MARK + n;
+        }
+        stored_right()
+    }
+}
+static mut WORDS: i64 = 0;
+
+// Which layout is chosen, and tables that fill and grow around their last slot. Returns the number of runs, or 0.
+pub fn corners() -> i64 {
+    let mut good: bool = visit.layout(1, 63, 0, false) == visit.STATES && visit.layout(1, 0, 0, false) == visit.STATES;
+    good = good && visit.layout(1, 64, 0, false) == visit.NUMBERS && visit.layout(2, 63, 0, false) == visit.NUMBERS;
+    good = good && visit.layout(1, 63, 1, false) == visit.NUMBERS && visit.layout(1, 63, 0, true) == visit.NUMBERS;
+    if !good { say("the layout is not the right one\n"); return 0; }
+    @unsafe { CROWDED = true; }
+    good = agree(1, 1, visit.STATES, 0, 60, 6000) && agree(2, 1, visit.NUMBERS, 0, 60, 6000) && agree(3, 3, visit.NUMBERS, 0, 60, 6000);
+    @unsafe { CROWDED = false; }
+    if good && ld(@unsafe { C } + ctx.MASK) < 32767 { say("the crowded table did not grow\n"); return 0; }
+    if good { 3 } else { 0 }
+}
+
+// The sizes that a table grows through end at 2^32 slots. That one cannot grow when it is half full, so this
+// ends the program with "out of memory".
+pub fn full() {
+    let mut bits: i64 = visit.FIRST_BITS;
+    while visit.next_bits(bits) != 0 { bits = visit.next_bits(bits); }
+    say("the largest table has 2^"); num(bits); say(" slots\n");
+    let b: i64 = grab(ctx.BYTES / 8);
+    st(b + ctx.SHIFT, 32); st(b + ctx.MASK, 4294967295);
+    st(b + ctx.COUNT, 2147483647);
+    visit.room(b, 0, 0);
+    say("room for the last state\n");
+    visit.room(b, 1, 0);
+}
+
+pub fn say_exits() {
+    @unsafe {
+        num(ld(EXITS + ctx.DONE * 8)); say(" times DONE, "); num(ld(EXITS + ctx.ASK * 8)); say(" ASK, "); num(ld(EXITS + ctx.DEADLOCK * 8)); say(" DEADLOCK, ");
+        num(ld(EXITS + ctx.CHECK * 8)); say(" CHECK, "); num(ld(EXITS + ctx.PROPERTY * 8)); say(" PROPERTY");
+    }
+}
+
+static mut LAST: i64 = 0;
+fn edges_right() -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < EDGE_COUNT {
+            let two: i64 = ld(ld(C + ctx.EDGE_BASE) + i / 2 * 8);
+            if differs("an edge", (if i % 2 == 0 { two } else { two >> 32 }) & 4294967295, ld(EDGES + i * 8)) { return false; }
+            i = i + 1;
+        }
+        // The sources of the last chunk. Edges of those before would be wrong too if an end were.
+        i = 0;
+        while i < SOURCE { let s: i64 = (LAST * 64 - 64 + i) * 8; if differs("the end of the edges", ld(ld(C + ctx.EDGE_ENDS) + s), ld(EDGE_ENDS + s)) { return false; } i = i + 1; }
+    }
+    true
+}
+
+fn stored_right() -> bool {
+    @unsafe {
+        if (CAN & visit.EDGES) != 0 && LAST > 0 && !edges_right() { return false; }
+        let mut i: i64 = 0;
+        while i < 32 { if differs("a count of outdegrees", ld(ld(C + ctx.DEGREES) + i * 8), ld(DEGREES + i * 8)) { return false; } i = i + 1; }
+        i = 0;
+        while i < COUNT {
+            let mut j: i64 = 0;
+            while j < W { if differs("a stored word", ld(ld(C + ctx.STATES) + (i * W + j) * 8), if KEYED && j == 1 { ld(MARKS + i * 8) } else { state_word(ld(IDS + i * 8), j) }) { return false; } j = j + 1; }
+            j = 0;
+            while KEYED && j < L { if differs("a stored word of a key", ld(ld(C + ctx.KEYS) + (i * L + j) * 8), state_word(ld(IDS + i * 8), j)) { return false; } j = j + 1; }
+            let two: i64 = ld(ld(C + ctx.PARENTS) + i / 2 * 8);
+            if differs("a parent", (if i % 2 == 0 { two } else { two >> 32 }) & 4294967295, ld(MADE_BY + i * 8) & 4294967295) { return false; }
+            i = i + 1;
+        }
+    }
+    true
+}

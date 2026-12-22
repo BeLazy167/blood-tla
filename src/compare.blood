@@ -1,0 +1,659 @@
+// Tests of the engine inside the program.
+//
+//   -engine=WAYS     searches with the engine in the ways that the letters name. Without the option they are ic, and
+//                    -engine=off leaves the search to the evaluator, see main.blood
+//   -compare=WAYS    the same, and does each step again as search.blood does it. The first difference
+//                    ends the run with status 99. A number at the end stops after that many states.
+//
+//   f  the successors go through generated code and the buffer. The evaluator makes them for it, and the
+//      code asks where a compiled action would: after the entries before an error, output or a new string.
+//      The initial states too. A successor that equals its source is marked so in every other state.
+//   1  chunks of one source             t  a buffer of 3 entries, so it drains inside sources
+//   p  with f, one state in eight asks after up to ten of its entries, and so do the initial states
+//   h  the invariants are tested by a helper, which gives up as the code of f does
+//   s  with f, one successor in four has the flag for a step property that nobody decided. With such a property all have it
+//   n  state numbers in the slots of the table, also for small states
+//   r  shapes that only fit the first initial state, so the search starts again
+//   i  the shapes that infer.blood finds. Without i and r every variable is held
+//   m  sets as rows of their members, where the shapes have a bit for each possible one
+//   q  with i, every sequence is a held value
+//   u  with i, every set that depends on the state is a held value
+//   k  a helper works out every key, as search.blood does
+//   c  compiled actions and invariants, by code.blood. With p some states ask though nothing is wrong
+
+mod mem;
+mod ctx;
+mod lex;
+mod value;
+mod eval;
+mod search;
+mod shape;
+mod infer;
+mod tape;
+mod x64;
+mod link;
+mod visit;
+mod drive;
+mod code;
+mod live;
+mod sets;
+mod seqs;
+mod recall;
+mod calls;
+mod keys;
+use mem.{ld, st, ldb, grab, arr, cnt, cut, at, add, say, num, ch};
+use drive.{c, unpack};
+
+static mut CHECKED: bool = false;
+static mut FED: bool = false;
+static mut PLANTED: bool = false;
+static mut HELPED: bool = false;
+static mut NARROW: bool = false;
+static mut INFERRED: bool = false;
+static mut STEPS: bool = false;
+static mut COMPILED: bool = false;
+static mut ROWS: bool = false;
+static mut HOLDING: bool = false;
+static mut STORING: bool = false;
+static mut STOP_AT: i64 = 0;
+
+// Reads the letters after "=". Returns whether all of them are known.
+pub fn choose(ways: i64, checked: bool) -> bool {
+    @unsafe {
+        CHECKED = checked;
+        let mut p: i64 = if ldb(ways) == 61 { ways + 1 } else { ways };
+        while ldb(p) != 0 {
+            let x: i64 = ldb(p);
+            if x == 102 { FED = true; } else if x == 49 { drive.CHUNK = 1; } else if x == 116 { drive.FEW = 3; }
+            else if x == 112 { PLANTED = true; } else if x == 104 { HELPED = true; } else if x == 110 { drive.NUMBERS = true; }
+            else if x == 114 { NARROW = true; } else if x == 115 { STEPS = true; } else if x == 105 { INFERRED = true; }
+            else if x == 103 { live.GENERAL = true; }
+            else if x == 99 { COMPILED = true; } else if x == 109 { ROWS = true; } else if x == 113 { HOLDING = true; } else if x == 117 { STORING = true; }
+            else if x == 107 { keys.BY_HELPER = true; }
+            else if x == 44 {
+                // A comma stands before the number.
+                p = p + 1;
+                while ldb(p) >= 48 && ldb(p) <= 57 { STOP_AT = STOP_AT * 10 + ldb(p) - 48; p = p + 1; }
+                p = p - 1;
+            }
+            else { return false; }
+            p = p + 1;
+        }
+        drive.SHAPES = begin;
+        if CHECKED { drive.BEFORE_LOOK = do_again; drive.AFTER_LOOK = agree; drive.ON_CHECK = was_checked; drive.LABELLED = same_facts; mem.at_quit(say_compared); }
+    }
+    true
+}
+
+fn address_of_attempt() -> i64 { let f: i64 = grab(2); @unsafe { *(f as usize as *mut fn() -> i64) = work; } ld(f) }
+fn address_of_prepare() -> i64 { let f: i64 = grab(2); @unsafe { *(f as usize as *mut fn(i64) -> i64) = prepare; } ld(f) }
+fn address_of_test() -> i64 { let f: i64 = grab(2); @unsafe { *(f as usize as *mut fn(i64) -> i64) = test_state; } ld(f) }
+
+// The driver calls this once, for the first shapes.
+fn begin() -> i64 {
+    @unsafe {
+        let vars: i64 = search.VARS;
+        ROW = grab(vars + 1); NEXT = grab(vars + 1); PLAIN = grab(vars + 1); SHAPED = grab(vars + 1); PLACE = grab(eval.PLACE / 8); FILLING = grab(vars + 1);
+        TESTED = grab(vars + 1);
+        if live.ON { NEXT_ROWS = arr(0); TARGETS = arr(0); TARGETS_END = arr(0); LABEL = grab(live.WORDS); }
+        EXPECTED = arr(512); WANTED = arr(512); MADE = arr(512); NAMES = arr(512);
+        BLOCK = grab(3);
+        x64.unseal(); x64.rewind();
+        tape.start();
+        tape.call(address_of_attempt(), 0, 0, 0, 0, 0);
+        tape.emit(tape.LEAVE, 0, 0, ctx.DONE);
+        ATTEMPT = x64.move_out(x64.assemble());
+        if FED { PREPARE = address_of_prepare(); drive.INITIAL = feed; drive.SUCCESSORS = feed; drive.CAN = visit.SAME; }
+        if FED && STEPS { drive.CAN = drive.CAN | visit.STEP; }
+        if HELPED { TEST = address_of_test(); drive.CHECKS = call_test; drive.CAN = drive.CAN | visit.HELPERS; }
+        let from: i64 = mem.now();
+        drive.ROOTS = if INFERRED { infer.infer(search.INITS, search.ACTION, search.INVARIANTS, search.CONSTRAINTS) } else { shape.all_held(vars) };
+        code.SHAPING = mem.now() - from;
+        if ROWS { let mut i: i64 = 0; while i < vars { st(drive.ROOTS + i * 8, with_rows(ld(drive.ROOTS + i * 8))); i = i + 1; } }
+        if NARROW { first_shapes(); }
+        if HOLDING { let mut i: i64 = 0; while i < vars { st(drive.ROOTS + i * 8, seqs.hold_all(ld(drive.ROOTS + i * 8), false)); i = i + 1; } }
+        if STORING { let mut i: i64 = 0; while i < vars { st(drive.ROOTS + i * 8, seqs.hold_all(ld(drive.ROOTS + i * 8), true)); i = i + 1; } }
+        if COMPILED { code.STRICT = CHECKED; code.PLANT = PLANTED; code.choose(); seqs.choose(); sets.choose_hooks(); recall.choose(); calls.choose(); }
+    }
+    0
+}
+
+// A shape with SMALL in the place of BITS, for as many members as there is room for. The members are numbers of a range, sets
+// with a bit for each of their own members, or positions in the list.
+fn with_rows(s: i64) -> i64 {
+    let mut i: i64 = 0;
+    if shape.kind(s) == shape.FCN { while i < shape.b(s) { shape.set_part(s, i, with_rows(shape.part(s, i))); i = i + 1; } return s; }
+    if shape.kind(s) != shape.BITS || shape.b(s) < 2 { return s; }
+    let list: i64 = shape.a(s);
+    let n: i64 = value.size(list);
+    let mut numbers: bool = true;
+    let mut all: i64 = value.EMPTY_SET;
+    while i < n {
+        let v: i64 = value.elem(list, i);
+        if value.kind_of(v) != value.INT { numbers = false; }
+        all = if all != 0 && value.kind_of(v) == value.SET && !value.lazy(v) { shape.joined(all, v, 64) } else { 0 };
+        i = i + 1;
+    }
+    let member: i64 = if numbers { shape.number(value.load(value.elem(list, 0)), value.load(value.elem(list, n - 1))) }
+        else if all != 0 && value.size(all) > 0 { shape.subset(all) } else { shape.one(list) };
+    i = n;
+    while i > 1 { let r: i64 = shape.small(i, member); if r != 0 { return r; } i = i - 1; }
+    s
+}
+
+// ---------- successors of the evaluator through generated code ----------
+
+static mut PREPARE: i64 = 0;
+static mut MADE: i64 = 0;       // the entries of a source without their hash: words and flags
+static mut BLOCK: i64 = 0;      // [where they are, how many, where to ask or -1]
+static mut SOURCE: i64 = 0;     // the address of the source, 0 for the initial states
+static mut RANKS: i64 = 0; static mut WRITTEN: i64 = 0;     // when the present work began
+
+fn begin_effects() { @unsafe { RANKS = lex.ranks(); WRITTEN = mem.out_len(); } }
+fn effects() -> bool { @unsafe { lex.ranks() != RANKS || mem.out_len() != WRITTEN } }
+
+fn equals_source(e: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < drive.W && ld(e + i * 8) == ld(SOURCE + i * 8) { i = i + 1; }
+        i == drive.W
+    }
+}
+
+fn record() -> i64 {
+    @unsafe {
+        if search.unfinished() { link.leave(); }
+        let area: i64 = eval.area();
+        let initial: i64 = eval.initial();
+        let number: i64 = eval.state();
+        let inside: bool = search.accepted();
+        begin_facts(inside, SOURCE == 0);
+        // The words cannot tell an empty function from <<>>, but the evaluator does.
+        if effects() || !eval.ALIKE && search.is_shaped() { link.leave(); }
+        let w: i64 = drive.W;
+        mem.room(MADE, w + 1);
+        let e: i64 = ld(MADE) + cnt(MADE) * 8;
+        if drive.pack(search.PLAIN, e) >= 0 { link.leave(); }
+        let step: i64 = drive.steps_or_starts(SOURCE == 0) | (if STEPS && cnt(MADE) / (w + 1) % 4 == 1 { ctx.STEP } else { 0 });
+        let odd: bool = (c(ctx.FIRST) + c(ctx.AT)) % 2 == 1;
+        let same: i64 = if step == 0 && SOURCE != 0 && odd && equals_source(e) { ctx.SAME } else { 0 };
+        st(e + w * 8, ctx.ALL_CHECKS | step | same | (if inside { 0 } else { ctx.OUTSIDE }));
+        cut(MADE, cnt(MADE) + w + 1);
+        search.evaluator_back(area, initial, number);
+    }
+    0
+}
+
+// Makes the successors of the state in search.ROW, or the initial states. Each one goes to EMIT.
+fn make_all(initial: bool) {
+    @unsafe {
+        search.clear(search.NEXT);
+        if initial {
+            if cnt(search.INITS) == 0 { return; }
+            search.clear(search.ROW);
+            eval.look_at(search.ROW, search.UNSET, 1);
+            eval.run_all(search.INITS);
+        } else {
+            eval.look_at(search.ROW, search.NEXT, 0);
+            eval.run(search.ACTION, 0);
+        }
+    }
+}
+
+// Has the evaluator make the entries of the state at an address, which is that of the state expand is at. The
+// code asks behind those that a compiled action could write.
+fn prepare(state: i64) -> i64 {
+    @unsafe {
+        drive.HELPER_CALLS = drive.HELPER_CALLS + 1;
+        let s: i64 = c(ctx.FIRST) + c(ctx.AT);
+        let area: i64 = eval.area();
+        cut(MADE, 0);
+        SOURCE = if s < 0 { 0 } else { state };
+        WORK = FEED;
+        let whole: bool = drive.run(ATTEMPT, drive.TRYING) == ctx.DONE;
+        eval.area_back(area);
+        let n: i64 = cnt(MADE) / (drive.W + 1);
+        let mut to: i64 = if whole { -1 } else { n };
+        if PLANTED && (s < 0 || s % 8 == 3) {
+            let some: i64 = if s < 0 { 7 } else { (s / 8 * 5 + 7) % 11 };
+            to = if some > n { n } else { some };
+        }
+        st(BLOCK, ld(MADE)); st(BLOCK + 8, n); st(BLOCK + 16, to);
+    }
+    0
+}
+
+fn feed() -> i64 {
+    @unsafe {
+        let w: i64 = drive.W;
+        tape.call(PREPARE, tape.emit(tape.BASE, tape.B_STATE, 0, 0), 0, 0, 0, 0);
+        let block: i64 = tape.int(BLOCK);
+        let e: i64 = tape.emit(tape.CELL, tape.emit(tape.AT, block, 0, 0), 0, 0);
+        let i: i64 = tape.emit(tape.CELL, tape.int(0), 0, 0);
+        let next: i64 = tape.label(); let end: i64 = tape.label();
+        tape.loop_here(next);
+        tape.branch(tape.EQ, i, tape.emit(tape.AT, block, 0, 16), drive.ASK_LABEL);
+        tape.branch(tape.GE, i, tape.emit(tape.AT, block, 0, 8), end);
+        let words: i64 = grab(w);
+        let mut j: i64 = 0;
+        while j < w { st(words + j * 8, tape.emit(tape.AT, e, 0, j * 8)); j = j + 1; }
+        visit.push_entry(words, w, tape.emit(tape.AT, e, 0, w * 8));
+        drive.drain_when_full();
+        tape.emit(tape.SET, e, tape.two(tape.ADD, e, tape.int(w * 8 + 8)), 0);
+        tape.emit(tape.SET, i, tape.two(tape.ADD, i, tape.int(1)), 0);
+        tape.jump(next);
+        tape.here(end);
+    }
+    0
+}
+
+// ---------- invariants in a helper ----------
+
+static mut TEST: i64 = 0;
+static mut TESTED: i64 = 0;
+
+fn all_hold(row: i64) -> bool {
+    @unsafe {
+        eval.look_at(row, search.UNSET, 0);
+        let area: i64 = eval.area();
+        let mut good: bool = true;
+        let mut i: i64 = 1;
+        while i < cnt(search.INVARIANTS) && good { good = eval.eval(at(search.INVARIANTS, i), 0) == value.TRUE; i = i + 2; }
+        eval.area_back(area);
+        good
+    }
+}
+// The same for the properties of a step, or those of the start on an initial state.
+fn all_kept(list: i64, row: i64, next: i64) -> bool {
+    @unsafe {
+        eval.look_at(row, next, 0);
+        let area: i64 = eval.area();
+        let mut good: bool = true;
+        let mut i: i64 = 1;
+        while i < live.many(list) && good { good = eval.eval(at(list, i), 0) == value.TRUE; i = i + 2; }
+        eval.area_back(area);
+        good
+    }
+}
+
+fn test_state(e: i64) -> i64 {
+    @unsafe {
+        drive.HELPER_CALLS = drive.HELPER_CALLS + 1;
+        begin_effects();
+        unpack(e, TESTED);
+        let good: bool = all_hold(TESTED);
+        if effects() { link.leave(); }
+        if good { 0 } else { 1 }
+    }
+}
+
+fn call_test() -> i64 {
+    @unsafe {
+        if cnt(search.INVARIANTS) > 0 { tape.branch(tape.NE, tape.call(TEST, drive.ENTRY, 0, 0, 0, 0), tape.int(0), drive.BAD_LABEL); }
+    }
+    0
+}
+
+// ---------- shapes that are too small ----------
+
+fn first_shapes() {
+    @unsafe {
+        let ranks: i64 = lex.ranks();
+        expect(-1);
+        lex.forget_ranks(ranks);
+        if cnt(EXPECTED) == 0 { return; }
+        let mut i: i64 = 0;
+        while i < search.VARS { st(drive.ROOTS + i * 8, narrow(at(EXPECTED, i))); i = i + 1; }
+    }
+}
+
+fn narrow(v: i64) -> i64 {
+    let k: i64 = value.kind_of(v);
+    let mut s: i64 = 0;
+    if k == value.INT { s = shape.number(value.load(v), value.load(v)); }
+    else if k == value.SET { s = shape.subset(v); }
+    else if k == value.TUP { if value.size(v) > 0 { s = shape.sequence(value.size(v), narrow(value.elem(v, 0))); } }
+    else if k == value.FCN {
+        s = shape.function(value.arguments(v), shape.held());
+        let mut i: i64 = 0;
+        while i < value.length(v) { shape.set_part(s, i, narrow(value.result(v, i))); i = i + 1; }
+    }
+    else { s = shape.one(value.make1(value.SET, v)); }
+    if s == 0 { shape.held() } else { s }
+}
+
+// ---------- the same step as search.blood does it ----------
+//
+// All successors of a state are made at once, but each is stored and checked before the next one is made, as in
+// search.blood. So strings are met in the order of the search. The driver has not come that far, so the ranks are
+// forgotten again, and the names are met once more when their successor is compared.
+
+static mut ATTEMPT: i64 = 0;    // code that calls work, which may be left
+static mut WORK: i64 = 0;       // the state whose successors work makes and checks, -1 for the initial states, or
+const FEED: i64 = -2;           // the entries of the state at SOURCE
+
+static mut ROW: i64 = 0; static mut NEXT: i64 = 0; static mut PLAIN: i64 = 0; static mut SHAPED: i64 = 0;      // in place of those in search
+static mut PLACE: i64 = 0;      // where the evaluator was
+static mut FILLING: i64 = 0;    // in place of the one in eval, which may be in the middle of an initial state
+static mut WORDS: i64 = 0;      // a state of the present search in bits
+static mut OTHER: i64 = 0;      // an entry with the key that it has to have
+static mut EXPECTED: i64 = 0;   // by successor of one state: the values, and then
+const INSIDE: i64 = 0;          // 1 when the constraints hold
+const STORED: i64 = 1;          // how many states there are after it
+const EFFECT: i64 = 2;          // 1 when its invariants write something or meet a string
+const ENDS: i64 = 3;            // 1 when one of them fails or is false, which ends the run
+const KEY: i64 = 4;             // its key, as search.blood has it
+const FACTS: i64 = 5;
+static mut EXPECTED_OF: i64 = -3;
+static mut SEARCH: i64 = -1;    // the restarts before the search that EXPECTED and the states in search belong to
+static mut ASK_AT: i64 = 0;     // the successor before which generated code has to ask, or -1
+static mut NAMES: i64 = 0;      // pairs of a successor and a name that was first met then
+static mut MET: i64 = 0;        // how many of the pairs have been used
+static mut WANTED: i64 = 0;     // entries with an EFFECT
+static mut SEEN: i64 = 0;       // how many of them the evaluator has checked
+static mut ENDS_HERE: bool = false;     // the engine has to end the run in this lookup
+static mut REACHED: i64 = 0;    // how many states there are after the entries of this lookup
+static mut SUCCESSORS: i64 = 0; static mut SOURCES: i64 = 0;
+
+fn different(what: &str, x: i64) {
+    say("DIFFERENT: "); say(what); ch(32); num(x);
+    say(", state "); num(c(ctx.FIRST) + c(ctx.SOURCE)); say(" is being expanded\n");
+    mem.quit(99);
+}
+
+fn width() -> i64 { @unsafe { search.VARS + FACTS } }
+fn expected() -> i64 { cnt(@unsafe { EXPECTED }) / width() }
+fn fact(m: i64, which: i64) -> i64 { @unsafe { at(EXPECTED, m * width() + search.VARS + which) } }
+fn set_fact(m: i64, which: i64, x: i64) { @unsafe { mem.put(EXPECTED, m * width() + search.VARS + which, x); } }
+
+// Notes the names that were met since the last time, for successor m.
+fn note_names(m: i64) {
+    @unsafe {
+        let mut r: i64 = RANKS + 1;
+        while r <= lex.ranks() { add(NAMES, m); add(NAMES, lex.name_met(r)); r = r + 1; }
+        begin_effects();
+    }
+}
+
+// The step itself, or a constraint, wrote or met something before successor m.
+fn note_ask(m: i64) { @unsafe { if effects() { if ASK_AT < 0 { ASK_AT = m; } note_names(m); } } }
+
+fn note() -> i64 {
+    @unsafe {
+        if search.unfinished() { link.leave(); }
+        let area: i64 = eval.area();
+        let initial: i64 = eval.initial();
+        let number: i64 = eval.state();
+        let m: i64 = expected();
+        let inside: bool = search.accepted();
+        begin_facts(inside, WORK < 0);
+        note_ask(m);
+        let mut i: i64 = 0;
+        while i < search.VARS { add(EXPECTED, ld(search.PLAIN + i * 8)); i = i + 1; }
+        let key: i64 = if inside && search.KEYED { search.key(search.PLAIN, search.SHAPED) } else { 0 };
+        note_ask(m);
+        let fresh: bool = inside && search.insert(key);
+        add(EXPECTED, if inside { 1 } else { 0 }); add(EXPECTED, search.COUNT); add(EXPECTED, 0); add(EXPECTED, 0); add(EXPECTED, key);
+        if live.ON && inside && WORK >= 0 { add(TARGETS, search.PLACE); }
+        // It stays so when one of them fails, which leaves this function.
+        set_fact(m, ENDS, 1);
+        if fresh || !inside {
+            if !all_hold(search.SHAPED) { link.leave(); }
+            if WORK < 0 && !all_kept(live.STARTS, search.SHAPED, search.UNSET) { link.leave(); }
+        }
+        if WORK >= 0 && !all_kept(live.STEPS, search.ROW, search.SHAPED) { link.leave(); }
+        set_fact(m, ENDS, 0);
+        if effects() { set_fact(m, EFFECT, 1); note_names(m); }
+        search.evaluator_back(area, initial, number);
+    }
+    0
+}
+
+fn work() -> i64 {
+    @unsafe {
+        begin_effects();
+        if WORK == FEED {
+            eval.EMIT = record;
+            if SOURCE != 0 { unpack(SOURCE, search.ROW); }
+            make_all(SOURCE == 0);
+            if SOURCE != 0 { end_facts(cnt(MADE) > 0); }
+            if effects() { link.leave(); }
+        } else {
+            eval.EMIT = note;
+            if WORK >= 0 { drive.load(WORK, search.ROW); }
+            make_all(WORK < 0);
+            if WORK >= 0 { end_facts(expected() > 0); }
+            note_ask(expected());
+        }
+    }
+    0
+}
+
+// Works out the successors of state s, unless they are there. The evaluator may be in the middle of the same
+// state for the driver, so all it uses is put back.
+fn expect(s: i64) {
+    @unsafe {
+        if EXPECTED_OF == s { return; }
+        cut(EXPECTED, 0); cut(NAMES, 0);
+        EXPECTED_OF = s; MET = 0; ASK_AT = -1;
+        SOURCES = SOURCES + 1;
+        let row: i64 = search.ROW; let next: i64 = search.NEXT; let plain: i64 = search.PLAIN; let doing: i64 = search.WORK;
+        let shaped: i64 = search.SHAPED; let area: i64 = eval.area();
+        eval.save_place(PLACE);
+        let filling: i64 = eval.FILLING;
+        eval.FILLING = FILLING;
+        let emit: fn() -> i64 = eval.EMIT;
+        let depth: i64 = search.DEPTH;
+        // The driver may be in the middle of the successors of the same state.
+        let rows: i64 = live.KEPT;
+        if live.ON { live.KEPT = NEXT_ROWS; live.begin_source(); if s >= 0 { begin_targets(s); } }
+        search.ROW = ROW; search.NEXT = NEXT; search.PLAIN = PLAIN; search.SHAPED = SHAPED; search.HEAD = s;
+        let out: i64 = mem.hold();
+        WORK = s;
+        let notes: i64 = link.noted();
+        let done: bool = drive.run(ATTEMPT, drive.TRYING) == ctx.DONE;
+        if !done && ASK_AT < 0 { ASK_AT = expected(); }
+        // The engine has still to do the same, with its output and its strings. When there were none, what the evaluator has kept
+        // is right for both, and a large constant set need not be listed again for each state.
+        if !done || ASK_AT >= 0 || cnt(NAMES) > 0 || mem.out_len() != out { value.undo(notes); }
+        mem.out_cut(out);
+        mem.release();
+        search.DEPTH = depth;
+        live.KEPT = rows;
+        eval.EMIT = emit;
+        eval.FILLING = filling;
+        eval.back_to_place(PLACE); eval.area_back(area);
+        search.ROW = row; search.NEXT = next; search.PLAIN = plain; search.SHAPED = shaped; search.WORK = doing;
+    }
+}
+
+// Meets the names that belong to the successors up to m.
+fn meet_names(m: i64) {
+    @unsafe { while MET < cnt(NAMES) && at(NAMES, MET) <= m { lex.meet(at(NAMES, MET + 1)); MET = MET + 2; } }
+}
+
+// Compares entry e with successor m of state s.
+fn do_entry(e: i64, s: i64, m: i64) {
+    @unsafe {
+        let vars: i64 = search.VARS;
+        if s != drive.ASKED && ASK_AT >= 0 && m >= ASK_AT { different("no ask at an error, at output or at a new string, before successor", ASK_AT); }
+        if m >= expected() { different("a successor too many, number", m); }
+        SUCCESSORS = SUCCESSORS + 1;
+        meet_names(m);
+        let from: i64 = m * width();
+        if drive.pack(ld(EXPECTED) + from * 8, WORDS) >= 0 { different("a value outside its shape, in successor", m); }
+        let mut i: i64 = 0;
+        while i < drive.W { if ld(e + i * 8) != ld(WORDS + i * 8) { different("the words of successor", m); } i = i + 1; }
+        i = 0;
+        while i < vars { if shape.decode(ld(drive.ROOTS + i * 8), e) != at(EXPECTED, from + i) { different("a value of successor", m); } i = i + 1; }
+        let flags: i64 = ld(e + drive.W * 8);
+        if ((flags & ctx.OUTSIDE) == 0) != (fact(m, INSIDE) == 1) { different("the constraints for successor", m); }
+        if (flags & ctx.SAME) != 0 {
+            SOURCE = if s < 0 { 0 } else { drive.state(s) };
+            if s < 0 || !equals_source(e) { different("not the same as its source, successor", m); }
+        }
+        if keys.K > 0 && (flags & (ctx.OUTSIDE | ctx.SAME)) == 0 {
+            let good: bool = keys.put(fact(m, KEY), ld(EXPECTED) + from * 8, OTHER);
+            i = 0;
+            while i < keys.K { if !good || ld(e + drive.W * 8 + 8 + i * 8) != ld(OTHER + drive.W * 8 + 8 + i * 8) { different("the key of successor", m); } i = i + 1; }
+        }
+        if fact(m, EFFECT) == 1 { add(WANTED, e); }
+        ENDS_HERE = fact(m, ENDS) == 1;
+        REACHED = fact(m, STORED);
+    }
+}
+
+fn do_again() -> i64 {
+    @unsafe {
+        let first: i64 = c(ctx.FIRST);
+        let mut e: i64 = c(ctx.NEXT);
+        let mut s: i64 = c(ctx.SOURCE);
+        let mut m: i64 = c(ctx.MADE) / drive.SIZE;
+        cut(WANTED, 0); SEEN = 0; ENDS_HERE = false;
+        if mem.holds() != 0 { different("output is held back, times", mem.holds()); }
+        if SEARCH != drive.RESTARTS { 
+            SEARCH = drive.RESTARTS;
+            search.no_states();
+            EXPECTED_OF = -3; AGREED = 0; REACHED = 0; EDGES_AGREED = 0;
+            WORDS = grab(drive.W); OTHER = grab(drive.SIZE / 8);
+        }
+        let ranks: i64 = lex.ranks();
+        while s < c(ctx.CLOSED) && !ENDS_HERE {
+            expect(first + s);
+            let end: i64 = ld(c(ctx.ENDS) + s * 8);
+            while e < end && !ENDS_HERE { do_entry(e, first + s, m); m = m + 1; e = e + drive.SIZE; }
+            if ENDS_HERE { break; }
+            if first + s != drive.ASKED && ASK_AT >= 0 { different("no ask at an error, at output or at a new string, after successor", ASK_AT); }
+            if m != expected() { different("a successor is missing, after", m); }
+            meet_names(m);
+            if m == 0 && search.DEADLOCK == 1 { ENDS_HERE = true; }
+            s = s + 1;
+            m = 0;
+        }
+        while e < c(ctx.END) && !ENDS_HERE { expect(first + s); do_entry(e, first + s, m); m = m + 1; e = e + drive.SIZE; }
+        lex.forget_ranks(ranks);
+    }
+    0
+}
+
+fn was_checked() -> i64 {
+    @unsafe { if SEEN < cnt(WANTED) && at(WANTED, SEEN) == drive.CHECKING { SEEN = SEEN + 1; } }
+    0
+}
+
+static mut AGREED: i64 = 0;     // states of the present search that have been compared
+
+fn agree() -> i64 {
+    @unsafe {
+        if ENDS_HERE { different("the engine goes on after an error, a violation or a deadlock", 0); }
+        if SEEN != cnt(WANTED) { different("an invariant that writes or meets a string was skipped, after", SEEN); }
+        if c(ctx.COUNT) != REACHED { different("the number of states", c(ctx.COUNT)); }
+        while AGREED < REACHED {
+            unpack(drive.state(AGREED), TESTED);
+            let mut i: i64 = 0;
+            while i < search.VARS { if ld(TESTED + i * 8) != ld(search.stored(AGREED) + i * 8) { different("the values of state", AGREED); } i = i + 1; }
+            let kept: i64 = drive.kept(AGREED);
+            let shape: i64 = at(search.SHAPES, AGREED);
+            if !eval.ALIKE && (kept == 0) != (shape == 0) { different("the empty functions of state", AGREED); }
+            i = 0;
+            while i < search.VARS && kept != 0 { if ld(kept + i * 8) != ld(shape + i * 8) { different("the empty functions of state", AGREED); } i = i + 1; }
+            if drive.parent(AGREED) != at(search.PARENT, AGREED) { different("the parent of state", AGREED); }
+            AGREED = AGREED + 1;
+        }
+        same_edges();
+        if STOP_AT > 0 && c(ctx.FIRST) + c(ctx.SOURCE) >= STOP_AT { mem.quit(0); }
+    }
+    0
+}
+
+// ---------- properties of whole behaviours ----------
+
+static mut NEXT_ROWS: i64 = 0;      // in place of those in live.blood
+static mut TARGETS: i64 = 0;        // the states that the edges lead to, as search.blood numbers them, and by state where they end
+static mut TARGETS_END: i64 = 0;
+static mut EDGES_AGREED: i64 = 0;   // states whose edges have been compared
+static mut LABEL: i64 = 0;
+
+// What live.blood works out for a new state. In an initial state an error stops here.
+fn begin_facts(inside: bool, initial: bool) { @unsafe { if live.ON && inside { if initial { live.first(search.SHAPED); } else { live.successor(search.SHAPED); } } } }
+fn end_facts(alive: bool) { @unsafe { if live.ON && (alive || search.DEADLOCK == 0) { live.close(search.ROW, LABEL); } } }
+
+fn begin_targets(s: i64) {
+    @unsafe {
+        while cnt(TARGETS_END) < s { add(TARGETS_END, cnt(TARGETS)); }
+        cut(TARGETS_END, s);
+        cut(TARGETS, if s == 0 { 0 } else { at(TARGETS_END, s - 1) });
+    }
+}
+fn targets_end(s: i64) -> i64 { @unsafe { if s < cnt(TARGETS_END) { at(TARGETS_END, s) } else { cnt(TARGETS) } } }
+
+// The edges of the states that are complete. One that leads back to its state may be left out.
+fn same_edges() {
+    @unsafe {
+        while live.ON && EDGES_AGREED < c(ctx.FIRST) + c(ctx.SOURCE) && c(ctx.FIRST) >= 0 {
+            let s: i64 = EDGES_AGREED;
+            let mut e: i64 = live.from(s);
+            let mut t: i64 = if s == 0 { 0 } else { targets_end(s - 1) };
+            loop {
+                while e < live.to(s) && live.edge(e) == s { e = e + 1; }
+                while t < targets_end(s) && at(TARGETS, t) == s { t = t + 1; }
+                if e == live.to(s) && t == targets_end(s) { break; }
+                if e == live.to(s) || t == targets_end(s) || live.edge(e) != at(TARGETS, t) { different("the edges of state", s); }
+                e = e + 1; t = t + 1;
+            }
+            EDGES_AGREED = s + 1;
+        }
+    }
+}
+
+fn bit_in(label: i64, i: i64) -> bool { (ld(label + i / live.IN_A_WORD * 8) >> (i % live.IN_A_WORD)) & 1 == 1 }
+fn asked(hook: fn() -> i64, s: i64, t: i64, k: i64) -> bool { @unsafe { live.A = s; live.B = t; live.K = k; } hook() == 1 }
+
+// The labels, and the facts that are only worked out where the check needs them, against the evaluator.
+fn same_facts() -> i64 {
+    @unsafe {
+        let mut s: i64 = 0;
+        while s < c(ctx.COUNT) {
+            drive.load(s, TESTED);
+            live.label(TESTED, LABEL);
+            let from: i64 = ld(live.LABELS) + s * live.WORDS * 8;
+            let mut i: i64 = 0;
+            while i < live.predicates() {
+                let on: bool = bit_in(LABEL, i);
+                // What TLC does not work out in this state may be anything in the label.
+                if live.is_late(i) { @unsafe { live.A = s; live.K = i; } if asked(live.IS_DISABLED, s, 0, i) != (live.work_out_disabled() == 1) { different("what is enabled in state", s); } }
+                else if live.has_met(i) && bit_in(from, i) != on { different("the label of state", s); }
+                i = i + 1;
+            }
+            let mut k: i64 = 0;
+            while k < live.actions() {
+                let guard: i64 = live.guard_of(k);
+                let mut e: i64 = live.from(s);
+                @unsafe { live.A = s; live.K = guard; }
+                if guard >= 0 && live.work_out_disabled() == 1 { e = live.to(s); }
+                while e < live.to(s) {
+                    let t: i64 = live.edge(e);
+                    @unsafe { live.A = s; live.B = t; live.K = k; }
+                    let on: bool = live.work_out_taken() == 1;
+                    if (if live.is_whole(k) { t != s } else { asked(live.IS_TAKEN, s, t, k) }) != on { different("the kind of a step of state", s); }
+                    e = e + 1;
+                }
+                k = k + 1;
+            }
+            s = s + 1;
+        }
+    }
+    0
+}
+
+fn say_compared() -> i64 {
+    @unsafe {
+        drive.say_stats();
+        if live.DOUBTFUL == 1 { say("DIFFERENT: the behaviour that is shown breaks no property or is not fair\n"); }
+        say("Compared: "); num(SUCCESSORS); say(" successors of "); num(SOURCES); say(" states; ");
+        num(drive.ASKS_INSIDE); say(" asks and "); num(drive.DRAINS_INSIDE); say(" drains inside a source, ");
+        num(drive.HELPERS_LEFT); say(" tests given up, "); num(drive.KNOWN_CHECKED); say(" known states checked, ");
+        num(drive.RESTARTS_WRITTEN); say(" restarts after output\n");
+    }
+    0
+}

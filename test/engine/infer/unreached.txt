@@ -1,0 +1,4 @@
+x: ONE of 1
+n: NUM 0..3
+1 word, 2 bits
+0 times too small

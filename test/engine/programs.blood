@@ -1,0 +1,394 @@
+// Random programs in a small language of their own. One reading of a program carries it out in Blood, the
+// other turns it into operations, which run as machine code. Memory must be the same after both.
+
+mod mem;
+mod ctx;
+mod tape;
+mod x64;
+mod link;
+mod random;
+use mem.{ld, st, arr, at, add, cnt, cut, grab, say, num, ch};
+use random.{below, chance};
+
+// A line is [kind, a, b, c, d]. The number of a line names the value or cell it makes.
+const L_CONST: i64 = 1; const L_FIXED: i64 = 2; const L_STATE: i64 = 3; const L_READ: i64 = 4; const L_READ4: i64 = 5;
+const L_TWO: i64 = 6; const L_ONE: i64 = 7; const L_TEST: i64 = 8; const L_PICK: i64 = 9; const L_AT: i64 = 10; const L_CELL: i64 = 11;
+const L_CALL: i64 = 12;     // the last kind that makes something
+const L_SET: i64 = 20; const L_WRITE: i64 = 21; const L_PUT: i64 = 22; const L_PUT4: i64 = 23; const L_OUT: i64 = 24; const L_SLOW: i64 = 25;
+const L_FETCH: i64 = 26;
+const L_IF: i64 = 30; const L_ELSE: i64 = 31; const L_LOOP: i64 = 32; const L_END: i64 = 33;
+const LINE: i64 = 5;
+
+// The memory a program works on, in words after the context block. Only helpers write the fixed words.
+const FIXED: i64 = 4;
+const M_FIXED: i64 = 32; const M_FREE: i64 = 48; const M_STATE: i64 = 64; const M_OUT: i64 = 72; const M_RESULT: i64 = 512; const M_WORDS: i64 = 1024;
+
+static mut LINES: i64 = 0;
+static mut SEEN: i64 = 0;       // the values and cells that can be used here
+static mut HELPERS: i64 = 0;
+pub static mut CALLS: i64 = 0; pub static mut LOOPS: i64 = 0;
+
+fn kind(i: i64) -> i64 { @unsafe { at(LINES, i * LINE) } }
+fn arg(i: i64, k: i64) -> i64 { @unsafe { at(LINES, i * LINE + k) } }
+fn lines() -> i64 { @unsafe { cnt(LINES) / LINE } }
+fn line(kind: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    @unsafe { add(LINES, kind); add(LINES, a); add(LINES, b); add(LINES, c); add(LINES, d); }
+    if kind <= L_CALL { @unsafe { add(SEEN, lines() - 1); } }
+    lines() - 1
+}
+
+// ---------- helpers, which both readings call ----------
+
+static mut MEMORY: i64 = 0;
+fn stir(x: i64) -> i64 {
+    @unsafe {
+        // Every fixed word changes, so one that is read too early shows.
+        let mut i: i64 = 0;
+        while i < FIXED { let p: i64 = MEMORY + (M_FIXED + i) * 8; st(p, ld(p) * 3 + x + i); i = i + 1; }
+        ld(MEMORY + (M_FIXED + (x & 3)) * 8)
+    }
+}
+fn h1(a: i64) -> i64 { stir(a) }
+fn h2(a: i64, b: i64) -> i64 { stir(a) - b }
+fn h3(a: i64, b: i64, c: i64) -> i64 { stir(a ^ c) * 5 + b }
+fn h4(a: i64, b: i64, c: i64, d: i64) -> i64 { stir(b) + a * 3 - c * 7 + d }
+fn h5(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 { stir(e) + a + b * 2 + c * 4 + d * 8 + e * 16 }
+fn slow() -> i64 { stir(5); stir(11) }
+
+// ---------- making a program ----------
+
+fn some() -> i64 { @unsafe { at(SEEN, below(cnt(SEEN))) } }
+fn condition() -> i64 { random.condition(below(10)) }
+
+fn small_shift() -> i64 { if chance(2) { line(L_CONST, below(64), 0, 0, 0) } else { let m: i64 = line(L_CONST, 63, 0, 0, 0); line(L_TWO, tape.AND, some(), m, 0) } }
+
+fn make_block(size: i64, depth: i64) {
+    let mut left: i64 = size;
+    while left > 0 {
+        left = left - 1;
+        let k: i64 = below(40);
+        if k < 3 { line(L_CONST, random.number(), 0, 0, 0); }
+        else if k < 6 { line(L_FIXED, below(FIXED), 0, 0, 0); }
+        else if k == 6 { line(L_STATE, below(8), 0, 0, 0); }
+        else if k == 7 { line(L_READ, below(16), 0, 0, 0); }
+        else if k == 8 { line(L_READ4, below(16), 0, 0, 0); }
+        else if k < 18 {
+            let o: i64 = tape.ADD + below(tape.SHR - tape.ADD + 1);
+            let b: i64 = if o >= tape.SHL { small_shift() } else { some() };
+            line(L_TWO, o, some(), b, 0);
+        }
+        else if k < 20 { line(L_ONE, tape.LOW + below(3), some(), 0, 0); }
+        else if k == 20 { line(L_TEST, condition(), some(), some(), 0); }
+        else if k == 21 { line(L_PICK, some(), some(), some(), 0); }
+        else if k == 22 { line(L_AT, some(), below(2), 0, 0); }
+        else if k == 23 { line(L_CELL, some(), 0, 0, 0); }
+        else if k < 27 {
+            // Every loop and some blocks have a cell to work on.
+            let c: i64 = some();
+            if kind(c) == L_CELL { line(L_SET, c, some(), 0, 0); }
+        }
+        else if k == 27 { line(L_WRITE, below(16), some(), 0, 0); }
+        else if k == 28 { line(L_PUT, some(), some(), below(2), 0); }
+        else if k == 29 { line(L_PUT4, some(), some(), below(2), 0); }
+        else if k == 30 { line(L_OUT, some(), 0, 0, 0); }
+        else if k == 31 { line(L_FETCH, some(), 0, 0, 0); }
+        else if k == 32 { if chance(2) { line(L_SLOW, 0, 0, 0, 0); } }
+        else if k == 33 { make_call(); }
+        else if k >= 34 && depth < 3 && left > 4 {
+            let inner: i64 = 2 + below(left / 2);
+            left = left - inner;
+            let seen: i64 = @unsafe { cnt(SEEN) };
+            if k < 37 {
+                line(L_IF, condition(), some(), some(), 0);
+                make_block(inner / 2, depth + 1);
+                @unsafe { cut(SEEN, seen); }
+                line(L_ELSE, 0, 0, 0, 0);
+                make_block(inner - inner / 2, depth + 1);
+            } else {
+                line(L_LOOP, 1 + below(3), 0, 0, 0);
+                make_block(inner, depth + 1);
+            }
+            // What was made inside may not have been made at all.
+            @unsafe { cut(SEEN, seen); }
+            line(L_END, 0, 0, 0, 0);
+        }
+    }
+}
+fn make_call() {
+    let n: i64 = 1 + below(5);
+    // The arguments stand in lines of their own.
+    let first: i64 = lines();
+    let mut i: i64 = 0;
+    while i < n { let v: i64 = some(); @unsafe { add(LINES, 0); add(LINES, v); add(LINES, 0); add(LINES, 0); add(LINES, 0); } i = i + 1; }
+    line(L_CALL, n, first, 0, 0);
+}
+
+// ---------- the first reading ----------
+
+static mut V: i64 = 0;
+static mut OUT: i64 = 0;
+fn value(i: i64) -> i64 { @unsafe { ld(V + i * 8) } }
+fn place(x: i64, off: i64) -> i64 { @unsafe { MEMORY } + (M_FREE + off + (value(x) & 7)) * 8 }
+fn unsigned(x: i64) -> i64 { x ^ (-9223372036854775807 - 1) }
+
+// The meaning of an operation, written without a look at tape.fold.
+pub fn meaning(o: i64, x: i64, y: i64) -> i64 {
+    if o == tape.ADD { return x + y; }
+    if o == tape.SUB { return x - y; }
+    if o == tape.MUL { return x * y; }
+    if o == tape.AND { return x & y; }
+    if o == tape.OR { return x | y; }
+    if o == tape.XOR { return x ^ y; }
+    if o == tape.ANDN { return x - (x & y); }
+    let mut r: i64 = x;
+    let mut i: i64 = 0;
+    if o == tape.SHL { while i < y { r = r + r; i = i + 1; } return r; }
+    if o == tape.SHR { while i < y { r = (r >> 1) & 9223372036854775807; i = i + 1; } return r; }
+    let mut ones: i64 = 0;
+    let mut lowest: i64 = 64;
+    while i < 64 { if ((x >> i) & 1) != 0 { ones = ones + 1; if lowest == 64 { lowest = i; } } i = i + 1; }
+    if o == tape.LOW { return lowest; }
+    if o == tape.COUNT { return ones; }
+    if lowest == 64 { 0 } else { x - (1 << lowest) }
+}
+pub fn true_when(c: i64, x: i64, y: i64) -> bool {
+    if c == tape.EQ { return x == y; }
+    if c == tape.NE { return !(x == y); }
+    if c == tape.LT { return x < y; }
+    if c == tape.GE { return !(x < y); }
+    if c == tape.LE { return !(x > y); }
+    if c == tape.GT { return x > y; }
+    let less: bool = unsigned(x) < unsigned(y);
+    if c == tape.LTU { return less; }
+    if c == tape.GEU { return !less; }
+    if c == tape.LEU { less || x == y } else { !less && x != y }
+}
+
+// Carries out the lines from i on and returns the line after the block.
+fn carry_out(from: i64, run: bool) -> i64 {
+    let mut i: i64 = from;
+    while i < lines() {
+        let k: i64 = kind(i);
+        if k == L_ELSE || k == L_END { return i; }
+        if k == L_IF {
+            let yes: bool = run && true_when(arg(i, 1), value(arg(i, 2)), value(arg(i, 3)));
+            let other: i64 = carry_out(i + 1, yes);
+            i = carry_out(other + 1, run && !yes) + 1;
+            continue;
+        }
+        if k == L_LOOP {
+            let mut n: i64 = 0;
+            let mut end: i64 = 0;
+            loop {
+                end = carry_out(i + 1, run);
+                n = n + 1;
+                if !run || n >= arg(i, 1) { break; }
+            }
+            i = end + 1;
+            continue;
+        }
+        if run { carry_out_line(i, k); }
+        i = i + 1;
+    }
+    i
+}
+
+fn carry_out_line(i: i64, k: i64) {
+    @unsafe {
+        let a: i64 = arg(i, 1); let b: i64 = arg(i, 2); let c: i64 = arg(i, 3);
+        let mut r: i64 = 0;
+        if k == L_CONST { r = a; }
+        else if k == L_FIXED { r = ld(MEMORY + (M_FIXED + a) * 8); }
+        else if k == L_STATE { r = ld(MEMORY + (M_STATE + a) * 8); }
+        else if k == L_READ { r = ld(MEMORY + (M_FREE + a) * 8); }
+        else if k == L_READ4 { r = ld(MEMORY + (M_FREE + a) * 8) & 4294967295; }
+        else if k == L_TWO { r = meaning(a, value(b), value(c)); }
+        else if k == L_ONE { r = meaning(a, value(b), 0); }
+        else if k == L_TEST { r = if true_when(a, value(b), value(c)) { 1 } else { 0 }; }
+        else if k == L_PICK { r = if value(a) != 0 { value(b) } else { value(c) }; }
+        else if k == L_AT { r = ld(place(a, b)); if b == 1 { r = r + ld(MEMORY + (M_FREE + 1) * 8 + (value(a) & 7)); } }
+        else if k == L_CELL { r = value(a); }
+        else if k == L_CALL {
+            let x: i64 = value(arg(b, 1));
+            if a == 1 { r = h1(x); } else {
+                let y: i64 = value(arg(b + 1, 1));
+                if a == 2 { r = h2(x, y); } else {
+                    let z: i64 = value(arg(b + 2, 1));
+                    if a == 3 { r = h3(x, y, z); }
+                    else if a == 4 { r = h4(x, y, z, value(arg(b + 3, 1))); }
+                    else { r = h5(x, y, z, value(arg(b + 3, 1)), value(arg(b + 4, 1))); }
+                }
+            }
+        }
+        else if k == L_SET { st(V + a * 8, value(b)); return; }
+        else if k == L_WRITE { st(MEMORY + (M_FREE + a) * 8, value(b)); return; }
+        else if k == L_PUT { st(place(a, c), value(b)); return; }
+        else if k == L_PUT4 { let p: i64 = place(a, c); st(p, (ld(p) & (-4294967296)) | (value(b) & 4294967295)); return; }
+        else if k == L_OUT { if OUT < M_RESULT { st(MEMORY + OUT * 8, value(a)); } OUT = OUT + 1; return; }
+        else if k == L_SLOW { slow(); return; }
+        else { return; }
+        st(V + i * 8, r);
+    }
+}
+
+// ---------- the second reading ----------
+
+static mut O: i64 = 0;      // by line: the operation that makes its value
+fn made(i: i64) -> i64 { @unsafe { ld(O + i * 8) } }
+fn address(x: i64, off: i64) -> i64 {
+    let index: i64 = tape.two(tape.SHL, tape.two(tape.AND, made(x), tape.int(7)), tape.int(3));
+    tape.two(tape.ADD, tape.two(tape.ADD, tape.emit(tape.BASE, tape.B_CTX, 0, 0), tape.int((M_FREE + off) * 8)), index)
+}
+fn has_call(from: i64) -> bool {
+    let mut depth: i64 = 1;
+    let mut i: i64 = from;
+    while depth > 0 {
+        let k: i64 = kind(i);
+        if k == L_CALL || k == L_SLOW { return true; }
+        if k == L_IF || k == L_LOOP { depth = depth + 1; }
+        if k == L_END { depth = depth - 1; }
+        i = i + 1;
+    }
+    false
+}
+fn helper(n: i64) -> i64 { @unsafe { ld(HELPERS + n * 16) } }
+
+fn translate(from: i64) -> i64 {
+    let mut i: i64 = from;
+    while i < lines() {
+        let k: i64 = kind(i);
+        if k == L_ELSE || k == L_END { return i; }
+        if k == L_IF {
+            let no: i64 = tape.label(); let end: i64 = tape.label();
+            // The opposite of a condition has the next number, or the one before.
+            tape.branch(arg(i, 1) ^ 1, made(arg(i, 2)), made(arg(i, 3)), no);
+            let other: i64 = translate(i + 1);
+            tape.jump(end);
+            tape.here(no);
+            i = translate(other + 1) + 1;
+            tape.here(end);
+            continue;
+        }
+        if k == L_LOOP {
+            let n: i64 = tape.emit(tape.CELL, tape.int(0), 0, 0);
+            let top: i64 = tape.label(); let end: i64 = tape.label();
+            if has_call(i + 1) { tape.loop_here(top); } else { tape.here(top); }
+            tape.branch(tape.GE, n, tape.int(arg(i, 1)), end);
+            i = translate(i + 1) + 1;
+            tape.emit(tape.SET, n, tape.two(tape.ADD, n, tape.int(1)), 0);
+            tape.jump(top);
+            tape.here(end);
+            @unsafe { LOOPS = LOOPS + 1; }
+            continue;
+        }
+        translate_line(i, k);
+        i = i + 1;
+    }
+    i
+}
+
+fn translate_line(i: i64, k: i64) {
+    @unsafe {
+        let a: i64 = arg(i, 1); let b: i64 = arg(i, 2); let c: i64 = arg(i, 3);
+        let mut r: i64 = 0;
+        if k == L_CONST { r = tape.int(a); }
+        else if k == L_FIXED { r = tape.load(tape.B_CTX, (M_FIXED + a) * 8); }
+        else if k == L_STATE { r = tape.load(tape.B_STATE, a * 8); }
+        else if k == L_READ { r = tape.emit(tape.LD, tape.B_CTX, 0, (M_FREE + a) * 8); }
+        else if k == L_READ4 { r = tape.emit(tape.LD4, tape.B_CTX, 0, (M_FREE + a) * 8); }
+        else if k == L_TWO { r = tape.two(a, made(b), made(c)); }
+        else if k == L_ONE { r = tape.one(a, made(b)); }
+        else if k == L_TEST { r = tape.test(a, made(b), made(c)); }
+        else if k == L_PICK { r = tape.pick(made(a), made(b), made(c)); }
+        else if k == L_AT && b == 1 {
+            // The address is made with a cell that changes before it is used.
+            let t: i64 = tape.emit(tape.CELL, tape.two(tape.AND, made(a), tape.int(7)), 0, 0);
+            let base: i64 = tape.two(tape.ADD, tape.emit(tape.BASE, tape.B_CTX, 0, 0), tape.int((M_FREE + 1) * 8));
+            let p: i64 = tape.two(tape.ADD, base, tape.two(tape.SHL, t, tape.int(3)));
+            let q: i64 = tape.two(tape.ADD, base, t);
+            tape.emit(tape.SET, t, tape.int(0), 0);
+            r = tape.two(tape.ADD, tape.emit(tape.AT, p, 0, 0), tape.emit(tape.AT, q, 0, 0));
+        }
+        else if k == L_AT { r = tape.emit(tape.AT, address(a, b), 0, 0); }
+        else if k == L_CELL { r = tape.emit(tape.CELL, made(a), 0, 0); }
+        else if k == L_CALL {
+            let x: i64 = arg(b, 1);
+            r = tape.call(helper(a), made(x), if a > 1 { made(arg(b + 1, 1)) } else { 0 }, if a > 2 { made(arg(b + 2, 1)) } else { 0 },
+                if a > 3 { made(arg(b + 3, 1)) } else { 0 }, if a > 4 { made(arg(b + 4, 1)) } else { 0 });
+            CALLS = CALLS + 1;
+        }
+        else if k == L_SET { tape.emit(tape.SET, made(a), made(b), 0); }
+        else if k == L_WRITE { tape.emit(tape.ST, tape.B_CTX, made(b), (M_FREE + a) * 8); }
+        else if k == L_PUT { tape.emit(tape.PUT, address(a, c), made(b), 0); }
+        else if k == L_PUT4 { tape.emit(tape.PUT4, address(a, c), made(b), 0); }
+        else if k == L_OUT { tape.emit(tape.ST, tape.B_OUT, made(a), 0); tape.emit(tape.BUMP, tape.B_OUT, 0, 8); }
+        else if k == L_SLOW { tape.emit(tape.SLOW, 0, 0, helper(0)); }
+        else if k == L_FETCH { tape.emit(tape.FETCH, address(a, 0), 0, 0); }
+        st(O + i * 8, r);
+    }
+}
+
+// ---------- both ----------
+
+fn fill(m: i64, seed: i64) {
+    random.begin(seed);
+    let mut i: i64 = M_FIXED;
+    while i < M_WORDS { st(m + i * 8, if i < M_OUT { random.number() } else { 0 }); i = i + 1; }
+}
+
+// Returns whether both readings of the program with this number agree.
+pub fn agree(seed: i64) -> bool {
+    @unsafe {
+        if LINES == 0 {
+            LINES = arr(4096); SEEN = arr(4096); V = mem.pages(65536); O = mem.pages(65536);
+            HELPERS = grab(12);
+            *(HELPERS as usize as *mut fn() -> i64) = slow;
+            *((HELPERS + 16) as usize as *mut fn(i64) -> i64) = h1;
+            *((HELPERS + 32) as usize as *mut fn(i64, i64) -> i64) = h2;
+            *((HELPERS + 48) as usize as *mut fn(i64, i64, i64) -> i64) = h3;
+            *((HELPERS + 64) as usize as *mut fn(i64, i64, i64, i64) -> i64) = h4;
+            *((HELPERS + 80) as usize as *mut fn(i64, i64, i64, i64, i64) -> i64) = h5;
+            FIRST = grab(M_WORDS); SECOND = grab(M_WORDS);
+        }
+        random.begin(seed);
+        cut(LINES, 0); cut(SEEN, 0);
+        line(L_CONST, random.number(), 0, 0, 0);
+        line(L_CELL, 0, 0, 0, 0);
+        make_block(5 + below(120), 0);
+        // Everything that is known at the end is compared, so nothing is left out as unused.
+        let results: i64 = if cnt(SEEN) > 400 { 400 } else { cnt(SEEN) };
+
+        tape.start();
+        translate(0);
+        let mut i: i64 = 0;
+        while i < results { tape.emit(tape.ST, tape.B_CTX, made(at(SEEN, i)), (M_RESULT + i) * 8); i = i + 1; }
+        tape.emit(tape.LEAVE, 0, 0, seed % 5);
+        x64.unseal(); x64.rewind();
+        let code: i64 = x64.assemble();
+        x64.seal();
+
+        let mut round: i64 = 0;
+        while round < 3 {
+            fill(FIRST, seed * 3 + round);
+            MEMORY = FIRST; OUT = M_OUT;
+            carry_out(0, true);
+            // A program that writes too much has no room for it in this memory.
+            if OUT >= M_RESULT { return true; }
+            i = 0;
+            while i < results { st(FIRST + (M_RESULT + i) * 8, value(at(SEEN, i))); i = i + 1; }
+            fill(SECOND, seed * 3 + round);
+            MEMORY = SECOND;
+            st(SECOND + ctx.OUT, SECOND + M_OUT * 8); st(SECOND + ctx.STATE, SECOND + M_STATE * 8);
+            if link.run(code, SECOND) != seed % 5 || ld(SECOND + ctx.OUT) != SECOND + OUT * 8 { return false; }
+            i = M_FIXED;
+            while i < M_WORDS {
+                if ld(FIRST + i * 8) != ld(SECOND + i * 8) { say("word "); num(i); say(" is "); num(ld(SECOND + i * 8)); say(" and not "); num(ld(FIRST + i * 8)); ch(10); return false; }
+                i = i + 1;
+            }
+            round = round + 1;
+        }
+    }
+    true
+}
+static mut FIRST: i64 = 0;
+static mut SECOND: i64 = 0;

@@ -1,0 +1,17 @@
+# What FuzzTLA may generate for each stage of the checker. `ignore` lists FuzzTLA's expression categories
+# (docs/manual/configuration.md there). Whatever is not ignored, the checker must support in that stage:
+# a refusal, a crash or a timeout on it fails the check when TLC finishes.
+#
+# fold and variant are Apalache's modules. unbound and exotic are what TLC cannot evaluate.
+
+[base]          # stages 1 and 2: parser, evaluator, search
+ignore = ["unbound", "exotic", "fold", "variant", "temporal", "fairness", "label"]
+integer_literals = "small"
+
+[safety]        # stage 3: everything but temporal properties, with integers near 2^31
+ignore = ["unbound", "exotic", "fold", "variant", "temporal", "fairness"]
+integer_literals = "boundary"
+
+[full]          # stage 4 and later: temporal properties and fairness too
+ignore = ["unbound", "exotic", "fold", "variant"]
+integer_literals = "boundary"

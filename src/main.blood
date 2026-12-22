@@ -1,0 +1,139 @@
+// blood-tla: checks a TLA+ module against a TLC configuration file.
+
+mod mem;
+mod lex;
+mod parse;
+mod config;
+mod resolve;
+mod value;
+mod eval;
+mod search;
+mod show_shapes;
+mod drive;
+mod compare;
+use mem.{ld, st, ldb, say, num, ch, keep, quit};
+
+fn usage() {
+    say("usage: blood-tla [-config file.cfg] [-deadlock] [-workers 1] [-engine=off] [-engine[=WAYS]] [-compare[=WAYS]] [-stats] [-shapes print|find|check] [-DTLA-Library=folder[:folder]] module.tla\n");
+    quit(1);
+}
+
+fn same(a: &str, b: &str) -> bool {
+    let n: i64 = str_len(a);
+    if n != str_len(b) { return false; }
+    starts(a, b)
+}
+fn starts(a: &str, b: &str) -> bool {
+    let n: i64 = str_len(b);
+    if str_len(a) < n { return false; }
+    let p: i64 = keep(a);
+    let q: i64 = keep(b);
+    let mut i: i64 = 0;
+    while i < n {
+        if ldb(p + i) != ldb(q + i) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn add_folders(p: i64, n: i64) {
+    let mut from: i64 = 0;
+    let mut i: i64 = 0;
+    while i <= n {
+        if i == n || ldb(p + i) == 58 {
+            if i > from {
+                let q: i64 = mem.grab((i - from) / 8 + 1);
+                let mut j: i64 = 0;
+                while from + j < i { mem.stb(q + j, ldb(p + from + j)); j = j + 1; }
+                mem.stb(q + j, 47);
+                resolve.add_dir(q, j + 1);
+            }
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    let mut module_path: i64 = 0;
+    let mut module_len: i64 = 0;
+    let mut config_path: i64 = 0;
+    let mut config_len: i64 = 0;
+    let mut library: i64 = 0;
+    let mut library_len: i64 = 0;
+    let mut no_deadlock: bool = false;
+    let mut ways: i64 = 0;
+    let mut compared: bool = false;
+    let mut shapes: bool = false;
+    let count: i32 = args_count();
+    let mut i: i32 = 1;
+    while i < count {
+        let a: &str = args_get(i);
+        if same(a, "-deadlock") { no_deadlock = true; }
+        else if same(a, "-config") || same(a, "-workers") || same(a, "-shapes") {
+            i = i + 1;
+            if i >= count { usage(); }
+            let v: &str = args_get(i);
+            if same(a, "-config") { config_path = keep(v); config_len = str_len(v); }
+            else if same(a, "-shapes") { shapes = true; show_shapes.ask(if same(v, "print") { show_shapes.PRINT } else if same(v, "find") { show_shapes.FIND } else if same(v, "check") { show_shapes.CHECK } else if same(v, "names") { show_shapes.NAMES } else { usage(); 0 }); }
+            else if !same(v, "1") {
+                say("Error: unsupported: more than 1 worker.\n");
+                quit(75);
+            }
+        }
+        else if starts(a, "-engine") || starts(a, "-compare") {
+            // What follows the = is explained in compare.blood.
+            let checked: bool = starts(a, "-compare");
+            let from: i64 = if checked { 8 } else { 7 };
+            if str_len(a) > from && ldb(keep(a) + from) != 61 { usage(); }
+            ways = keep(a) + from;
+            compared = checked;
+        }
+        else if same(a, "-stats") { @unsafe { drive.STATS = true; } }
+        else if starts(a, "-DTLA-Library=") { library = keep(a) + 14; library_len = str_len(a) - 14; }
+        else if starts(a, "-") || module_path != 0 { usage(); }
+        else { module_path = keep(a); module_len = str_len(a); }
+        i = i + 1;
+    }
+    if module_path == 0 { usage(); }
+    mem.deep_stack();
+    lex.setup();
+    parse.setup();
+    resolve.setup();
+    value.setup();
+    eval.setup();
+    search.setup();
+    // Compiled code on inferred shapes does the search, unless the evaluator is asked for or shapes are only looked at.
+    if ways == 0 && !shapes { ways = keep("=ic"); }
+    else if ways != 0 && ldb(ways) == 61 && ldb(ways + 1) == 111 && ldb(ways + 2) == 102 && ldb(ways + 3) == 102 && ldb(ways + 4) == 0 && !compared { ways = 0; }
+    if ways != 0 {
+        drive.choose();
+        if !compare.choose(ways, compared) { usage(); }
+    }
+
+    // The module's folder comes first, then the library.
+    if module_len > 4 && ldb(module_path + module_len - 4) == 46 && ldb(module_path + module_len - 1) == 97 { module_len = module_len - 4; }
+    let mut slash: i64 = module_len;
+    while slash > 0 && ldb(module_path + slash - 1) != 47 { slash = slash - 1; }
+    resolve.add_dir(module_path, slash);
+    if library != 0 { add_folders(library, library_len); }
+    let name: i64 = lex.name_of(module_path + slash, module_len - slash);
+
+    let m: i64 = mem.hold();
+    let mut j: i64 = 0;
+    if config_path != 0 { while j < config_len { ch(ldb(config_path + j)); j = j + 1; } }
+    else { while j < module_len { ch(ldb(module_path + j)); j = j + 1; } say(".cfg"); }
+    let text: i64 = mem.load_file(m);
+    mem.out_cut(m);
+    mem.release();
+    if text == 0 {
+        say("Error: TLC encountered the following error when trying to read the configuration file:\nFile not found.\n");
+        quit(151);
+    }
+    config.read(ld(text), ld(text + 8));
+    resolve.run(name);
+    show_shapes.show_names();
+    search.run(@unsafe { if no_deadlock { 0 } else { config.DEADLOCK } });
+    quit(0);
+    0
+}

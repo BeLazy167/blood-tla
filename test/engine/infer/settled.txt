@@ -1,0 +1,5 @@
+a: NUM 0..2
+b: ONE of 2
+c: BITS 2
+1 word, 5 bits
+0 times too small

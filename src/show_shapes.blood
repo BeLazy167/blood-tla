@@ -1,0 +1,160 @@
+// The option -shapes, for whoever builds or reviews the engine.
+//   print   writes the shape of each variable and ends
+//   find    finds the shapes and goes on, so that a run with it can be compared with one without
+//   names   writes the variables in TLC's order, see names.blood, and ends
+//   check   also puts the values of the first 20,000 states into bits and takes them out again
+
+mod mem;
+mod lex;
+mod resolve;
+mod value;
+mod tape;
+mod x64;
+mod link;
+mod shape;
+mod infer;
+mod names;
+use mem.{ld, st, grab, cnt, at, say, num, ch, quit};
+
+pub const PRINT: i64 = 1; pub const FIND: i64 = 2; pub const CHECK: i64 = 3; pub const NAMES: i64 = 4;
+const ENOUGH: i64 = 20000;
+const WORDS: i64 = 4096;        // of a state
+
+static mut MODE: i64 = 0;
+static mut VARS: i64 = 0;
+static mut ROOTS: i64 = 0;
+static mut WIDTH: i64 = 0;      // words of a state
+static mut SEEN: i64 = 0;       // the variables of the states so far
+static mut PACKED: i64 = 0;     // their words
+static mut TABLE: i64 = 0;      // hash table of state numbers plus one, by the words
+static mut CHECKED: i64 = 0;
+static mut WIDER: i64 = 0;      // how often a shape was too small
+static mut SCRATCH: i64 = 0;
+
+pub fn ask(mode: i64) { @unsafe { MODE = mode; } }
+pub fn show_names() { @unsafe { if MODE == NAMES { names.show(); quit(0); } } }
+
+fn micros(ns: i64) { num(ns / 1000); ch(46); num(ns / 100 % 10); say(" us"); }
+
+pub fn start(inits: i64, action: i64, invariants: i64, constraints: i64) {
+    @unsafe {
+        if MODE == 0 || cnt(resolve.VARS) == 0 || cnt(inits) == 0 { return; }
+        let before: i64 = mem.now();
+        if !link.setup() { say("Error: this processor cannot run the engine.\n"); quit(75); }
+        let ready: i64 = mem.now();
+        VARS = cnt(resolve.VARS);
+        ROOTS = infer.infer(inits, action, invariants, constraints);
+        WIDTH = shape.place(ROOTS, VARS);
+        let found: i64 = mem.now();
+        if MODE == CHECK {
+            SEEN = mem.arr(65536); PACKED = mem.arr(65536);
+            TABLE = mem.pages(65536 * 8);
+            SCRATCH = grab(WORDS);
+        }
+        if MODE != PRINT { return; }
+        let mut i: i64 = 0;
+        while i < VARS { say_name(i); shape.show(ld(ROOTS + i * 8)); reasons(ld(ROOTS + i * 8)); ch(10); i = i + 1; }
+        num(WIDTH); say(if WIDTH == 1 { " word, " } else { " words, " }); num(shape.used()); say(" bits\n");
+        num(infer.ROUNDS); say(" rounds, "); num(infer.WALKS); say(" cases looked at, "); micros(found - ready); say(", and before it "); micros(ready - before); say(" for the calls, "); num(infer.WORK_DONE / 1000); say("k units of work\n");
+        quit(0);
+    }
+}
+fn say_name(i: i64) { lex.say_name(at(@unsafe { resolve.VARS }, i)); say(": "); }
+
+// Why something in a shape is held, the first reason only.
+fn reasons(s: i64) { let y: i64 = reason(s); if y != 0 { say("   ("); infer.say_why(y); ch(41); } }
+fn reason(s: i64) -> i64 {
+    if shape.kind(s) == shape.HELD { return shape.a(s); }
+    let mut i: i64 = 0;
+    while shape.kind(s) == shape.FCN && i < shape.b(s) { if reason(shape.part(s, i)) != 0 { return reason(shape.part(s, i)); } i = i + 1; }
+    0
+}
+
+fn wrong(what: &str, i: i64, v: i64) {
+    say("SHAPES: "); say(what); say(": "); say_name(i); value.show(v); ch(10);
+    quit(3);
+}
+
+// Writes the variables at p into SCRATCH and widens a shape that is too small. Returns whether one was.
+fn pack(p: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < WIDTH { st(SCRATCH + i * 8, 0); i = i + 1; }
+        i = 0;
+        while i < VARS {
+            let root: i64 = ld(ROOTS + i * 8);
+            let node: i64 = shape.encode(root, ld(p + i * 8), SCRATCH);
+            if node != 0 {
+                say("SHAPES: too small: "); say_name(i); shape.show(node); say(" for "); value.show(shape.refused_value()); ch(10);
+                let r: i64 = shape.widen(root, node, shape.refused_value());
+                if r == 0 { wrong("no wider shape", i, ld(p + i * 8)); }
+                st(ROOTS + i * 8, r);
+                WIDTH = shape.place(ROOTS, VARS);
+                if WIDTH > WORDS { wrong("a state is too wide", i, ld(p + i * 8)); }
+                WIDER = WIDER + 1;
+                return true;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < VARS {
+            if shape.decode(ld(ROOTS + i * 8), SCRATCH) != ld(p + i * 8) { wrong("another value came out", i, ld(p + i * 8)); }
+            i = i + 1;
+        }
+        false
+    }
+}
+
+// Two states with the same words would be one state.
+fn keep() {
+    @unsafe {
+        let h: i64 = value.hash_words(SCRATCH, WIDTH, 1);
+        let mut q: i64 = h & 65535;
+        while ld(TABLE + q * 8) != 0 {
+            let p: i64 = ld(PACKED) + (ld(TABLE + q * 8) - 1) * WIDTH * 8;
+            let mut i: i64 = 0;
+            while i < WIDTH && ld(p + i * 8) == ld(SCRATCH + i * 8) { i = i + 1; }
+            if i == WIDTH { wrong("two states have the same bits", 0, ld(ld(SEEN) + CHECKED * VARS * 8)); }
+            q = (q + 1) & 65535;
+        }
+        let mut i: i64 = 0;
+        while i < WIDTH { mem.add(PACKED, ld(SCRATCH + i * 8)); i = i + 1; }
+        CHECKED = CHECKED + 1;
+        st(TABLE + q * 8, CHECKED);
+    }
+}
+
+// A new state: its values, plain.
+pub fn state(p: i64) {
+    @unsafe {
+        if MODE != CHECK || CHECKED >= ENOUGH { return; }
+        let mut i: i64 = 0;
+        // With a VIEW a state may hold a set that has no end. The engine does not search then.
+        while i < VARS { if value.lazy(ld(p + i * 8)) { return; } i = i + 1; }
+        i = 0;
+        while i < VARS { mem.add(SEEN, ld(p + i * 8)); i = i + 1; }
+        while pack(p) {
+            // The states before it go into the wider shape too, as a restart would do it.
+            let n: i64 = CHECKED;
+            let mut again: bool = true;
+            while again {
+                again = false;
+                i = 0;
+                while i < 65536 { st(TABLE + i * 8, 0); i = i + 1; }
+                mem.cut(PACKED, 0);
+                CHECKED = 0;
+                while CHECKED < n && !again { if pack(ld(SEEN) + CHECKED * VARS * 8) { again = true; } else { keep(); } }
+            }
+        }
+        keep();
+        if CHECKED == ENOUGH { end(); quit(0); }
+    }
+}
+
+pub fn end() {
+    @unsafe {
+        if MODE != CHECK { return; }
+        say("SHAPES: "); num(CHECKED); say(" states in and out, "); num(WIDTH); say(" words, "); num(WIDER); say(" times too small\n");
+        MODE = 0;
+    }
+}

@@ -1,0 +1,350 @@
+// The table of visited states, and the generated code that looks entries up in it. docs/engine.md has the
+// format of an entry and what each exit means.
+
+mod mem;
+mod ctx;
+mod tape;
+mod x64;
+mod link;
+use mem.{ld, st, grab};
+use tape.{int, one, two, test, pick, load, emit, branch, here, label};
+
+// What a slot holds. 0 is an empty slot in both.
+pub const NUMBERS: i64 = 0;     // the top half of the hash, and the state number + 1 below it
+pub const STATES: i64 = 1;      // the state itself, with the top bit set
+
+// The one place that decides. A slot can hold a state of one word that leaves the top bit free, and then
+// nobody learns the number of a known state.
+pub static mut KEYS: i64 = 0;       // key words of a state, 0 when the state itself is the key
+pub fn layout(words: i64, bits: i64, keys: i64, edges: bool) -> i64 {
+    @unsafe { KEYS = keys; }
+    if words == 1 && bits <= 63 && keys == 0 && !edges { STATES } else { NUMBERS }
+}
+
+// What a lookup has to be able to do, added together.
+pub const DEADLOCK: i64 = 1;    // stop at a source without successors
+pub const OUTSIDE: i64 = 2;     // entries may have the flag OUTSIDE
+pub const SAME: i64 = 4;        // entries may have the flag SAME
+pub const STEP: i64 = 8;        // entries may have the flag STEP
+pub const HELPERS: i64 = 16;    // the checks call Blood functions
+pub const EDGES: i64 = 32;      // write the state number of each entry inside the constraints that does not have the flag SAME
+
+const TOP: i64 = -9223372036854775807 - 1;
+const LOWER: i64 = 4294967295;
+const MULTIPLIER: i64 = -7046029254386353131;   // 2^64 divided by the golden ratio
+pub const FIRST_BITS: i64 = 13;     // log2 of the slots of the first table
+
+fn c(at: i64) -> i64 { load(tape.B_CTX, at) }
+fn fetched(at: i64) -> i64 { emit(tape.LD, tape.B_CTX, 0, at) }
+fn write(at: i64, v: i64) { emit(tape.ST, tape.B_CTX, v, at); }
+fn top_half(h: i64) -> i64 { two(tape.SHL, two(tape.SHR, h, int(32)), int(32)) }
+
+// ---------- entries ----------
+
+// The hash of the key: of the state words, or of the key words. Its lower half is cleared. Its top bits choose the slot. This is the only
+// definition; Blood runs code made from it.
+pub fn hash(words: i64, w: i64) -> i64 {
+    let k: i64 = c(ctx.MULTIPLIER);
+    let mut h: i64 = ld(words);
+    let mut i: i64 = 1;
+    while i < w {
+        h = two(tape.MUL, h, k);
+        h = two(tape.XOR, two(tape.XOR, h, two(tape.SHR, h, int(32))), ld(words + i * 8));
+        i = i + 1;
+    }
+    top_half(two(tape.MUL, two(tape.XOR, h, two(tape.SHR, h, int(32))), k))
+}
+fn slot(h: i64) -> i64 { two(tape.SHR, h, c(ctx.SHIFT)) }
+pub fn slot_address(h: i64) -> i64 { two(tape.ADD, c(ctx.TABLE), two(tape.SHL, slot(h), int(3))) }
+
+// How many words of an entry are compared, and where they start.
+fn key_length(w: i64) -> i64 { @unsafe { if KEYS > 0 { KEYS } else { w } } }
+fn key_at(w: i64) -> i64 { @unsafe { if KEYS > 0 { w * 8 + 8 } else { 0 } } }
+// The same of the states that were found.
+fn compared() -> i64 { c(@unsafe { if KEYS > 0 { ctx.KEYS } else { ctx.STATES } }) }
+pub fn entry_bytes(w: i64) -> i64 { w * 8 + 8 + @unsafe { KEYS } * 8 }
+
+// Writes operations that put an entry at OUT and fetch its slot. words lists the values of the w state
+// words, flags is a value below 2^32.
+pub fn push_entry(words: i64, w: i64, flags: i64) {
+    let keyed: bool = @unsafe { KEYS } > 0;
+    let h: i64 = if keyed { 0 } else { hash(words, w) };
+    let mut i: i64 = 0;
+    while i < w { emit(tape.ST, tape.B_OUT, ld(words + i * 8), i * 8); i = i + 1; }
+    // The keyer of keys.blood does the rest.
+    if keyed { emit(tape.ST, tape.B_OUT, flags, w * 8); emit(tape.BUMP, tape.B_OUT, 0, entry_bytes(w)); return; }
+    emit(tape.ST, tape.B_OUT, two(tape.OR, h, flags), w * 8);
+    emit(tape.FETCH, slot_address(h), 0, 0);
+    emit(tape.BUMP, tape.B_OUT, 0, entry_bytes(w));
+}
+
+// Code that finishes the entry at NEXT. Blood has written its words and its key, and its flags as the last word.
+pub fn finisher(w: i64) -> i64 {
+    tape.start();
+    let e: i64 = c(ctx.NEXT);
+    let n: i64 = key_length(w);
+    let words: i64 = grab(n);
+    let mut i: i64 = 0;
+    while i < n { st(words + i * 8, emit(tape.AT, e, 0, key_at(w) + i * 8)); i = i + 1; }
+    emit(tape.PUT, e, two(tape.OR, hash(words, n), emit(tape.AT, e, 0, w * 8)), w * 8);
+    emit(tape.LEAVE, 0, 0, ctx.DONE);
+    x64.assemble()
+}
+
+// ---------- the lookup ----------
+
+// The first round over the entries: fetches the stored states that the second will compare.
+fn fetch_states(w: i64) {
+    let e: i64 = emit(tape.CELL, c(ctx.NEXT), 0, 0);
+    let end: i64 = c(ctx.END);
+    let states: i64 = compared();
+    c(ctx.TABLE); c(ctx.SHIFT);
+    let each: i64 = label(); let next: i64 = label(); let done: i64 = label();
+    here(each);
+    branch(tape.GEU, e, end, done);
+    let h: i64 = emit(tape.AT, e, 0, w * 8);
+    let s: i64 = emit(tape.AT, slot_address(h), 0, 0);
+    branch(tape.NE, two(tape.SHR, two(tape.XOR, s, h), int(32)), int(0), next);
+    emit(tape.FETCH, stored(states, s, key_length(w)), 0, 0);
+    here(next);
+    emit(tape.SET, e, two(tape.ADD, e, int(entry_bytes(w))), 0);
+    tape.jump(each);
+    here(done);
+}
+// The address of the state whose number is in slot s, or of its key.
+fn stored(states: i64, s: i64, w: i64) -> i64 {
+    two(tape.ADD, states, two(tape.MUL, two(tape.SUB, two(tape.AND, s, int(LOWER)), int(1)), int(w * 8)))
+}
+
+// Writes the cursor for a stop behind the present entry or before it. MADE is worked out from its value when
+// the source began, so writing the cursor twice does no harm.
+static mut COUNT: i64 = 0; static mut SOURCE: i64 = 0; static mut FRESH: i64 = 0; static mut FROM: i64 = 0; static mut BEFORE: i64 = 0; static mut EDGE: i64 = 0;
+fn write_cursor(next: i64) {
+    @unsafe {
+        if EDGE != 0 { write(ctx.EDGES, EDGE); }
+        write(ctx.COUNT, COUNT); write(ctx.SOURCE, SOURCE); write(ctx.FRESH, FRESH);
+        write(ctx.NEXT, next);
+        write(ctx.MADE, two(tape.ADD, BEFORE, two(tape.SUB, next, FROM)));
+    }
+}
+
+fn write_edge(state: i64) {
+    @unsafe {
+        emit(tape.PUT4, EDGE, state, 0);
+        emit(tape.SET, EDGE, two(tape.ADD, EDGE, int(4)), 0);
+    }
+}
+
+// Code that looks up the entries from NEXT to END for states of w words. can is a sum of the constants above.
+// checks(entry, last word of the entry, label) writes the tests of the state in an entry. A test that fails
+// or cannot be decided jumps to the label. They may call Blood when can has HELPERS.
+pub fn lookup(w: i64, layout: i64, can: i64, checks: fn(i64, i64, i64) -> ()) -> i64 {
+    let size: i64 = entry_bytes(w);
+    let helpers: bool = (can & HELPERS) != 0;
+    tape.start();
+    if layout == NUMBERS { fetch_states(w); }
+    let e: i64 = emit(tape.CELL, c(ctx.NEXT), 0, 0);
+    let table: i64 = c(ctx.TABLE);
+    let states: i64 = c(ctx.STATES);
+    let keys: i64 = compared();
+    let mask: i64 = c(ctx.MASK);
+    let shift: i64 = c(ctx.SHIFT);
+    let count: i64 = emit(tape.CELL, fetched(ctx.COUNT), 0, 0);
+    let source: i64 = emit(tape.CELL, fetched(ctx.SOURCE), 0, 0);
+    let fresh: i64 = emit(tape.CELL, fetched(ctx.FRESH), 0, 0);
+    let before: i64 = emit(tape.CELL, fetched(ctx.MADE), 0, 0);     // MADE when this run began with the source
+    let end: i64 = emit(tape.CELL, int(0), 0, 0);
+    let from: i64 = emit(tape.CELL, int(0), 0, 0);      // the first entry of the source in this run
+    let edges: bool = (can & EDGES) != 0;
+    let edge: i64 = if edges { emit(tape.CELL, fetched(ctx.EDGES), 0, 0) } else { 0 };
+    @unsafe { COUNT = count; SOURCE = source; FRESH = fresh; FROM = from; BEFORE = before; EDGE = edge; }
+    let next_source: i64 = label(); let open: i64 = label(); let entries: i64 = label(); let each: i64 = label();
+    let finished: i64 = label(); let done: i64 = label(); let bad: i64 = label(); let dead: i64 = label(); let property: i64 = label();
+
+    if helpers { tape.loop_here(next_source); } else { here(next_source); }
+    // Entries after those of the closed sources belong to a source that has more to come.
+    branch(tape.GE, source, c(ctx.CLOSED), open);
+    emit(tape.SET, end, emit(tape.AT, two(tape.ADD, c(ctx.ENDS), two(tape.SHL, source, int(3))), 0, 0), 0);
+    tape.jump(entries);
+    here(open);
+    emit(tape.SET, end, c(ctx.END), 0);
+    here(entries);
+    emit(tape.SET, from, e, 0);
+
+    if helpers { tape.loop_here(each); } else { here(each); }
+    branch(tape.GEU, e, end, finished);
+    let h: i64 = emit(tape.AT, e, 0, w * 8);
+    let look: i64 = label(); let probe: i64 = label(); let on: i64 = label(); let make: i64 = label();
+    let tests: i64 = label(); let known: i64 = label(); let next: i64 = label();
+    // A state outside the constraints is checked, also when it equals its source.
+    let odd: i64 = (if (can & OUTSIDE) != 0 { ctx.OUTSIDE } else { 0 }) | (if (can & SAME) != 0 { ctx.SAME } else { 0 });
+    if odd != 0 {
+        branch(tape.EQ, two(tape.AND, h, int(odd)), int(0), look);
+        if (can & OUTSIDE) != 0 { branch(tape.NE, two(tape.AND, h, int(ctx.OUTSIDE)), int(0), tests); }
+        if (can & SAME) != 0 { tape.jump(next); }
+        here(look);
+    }
+    let first: i64 = emit(tape.AT, e, 0, 0);
+    let q: i64 = emit(tape.CELL, two(tape.SHR, h, shift), 0, 0);
+    let marked: i64 = if layout == STATES { two(tape.OR, first, int(TOP)) } else { 0 };
+    here(probe);
+    let at: i64 = two(tape.ADD, table, two(tape.SHL, q, int(3)));
+    let s: i64 = emit(tape.AT, at, 0, 0);
+    branch(tape.EQ, s, int(0), make);
+    if layout == STATES { branch(tape.EQ, s, marked, known); }
+    else {
+        branch(tape.NE, two(tape.SHR, two(tape.XOR, s, h), int(32)), int(0), on);
+        let n: i64 = key_length(w);
+        let from_key: i64 = key_at(w);
+        let p: i64 = stored(keys, s, n);
+        let mut d: i64 = two(tape.XOR, if from_key == 0 { first } else { emit(tape.AT, e, 0, from_key) }, emit(tape.AT, p, 0, 0));
+        let mut i: i64 = 1;
+        while i < n { d = two(tape.OR, d, two(tape.XOR, emit(tape.AT, e, 0, from_key + i * 8), emit(tape.AT, p, 0, i * 8))); i = i + 1; }
+        if edges {
+            let other: i64 = label();
+            branch(tape.NE, d, int(0), other);
+            write_edge(two(tape.SUB, two(tape.AND, s, int(LOWER)), int(1)));
+            tape.jump(known);
+            here(other);
+        } else { branch(tape.EQ, d, int(0), known); }
+        here(on);
+    }
+    emit(tape.SET, q, two(tape.AND, two(tape.ADD, q, int(1)), mask), 0);
+    tape.jump(probe);
+
+    here(make);
+    if edges { write_edge(count); }
+    let to: i64 = two(tape.ADD, states, two(tape.MUL, count, int(w * 8)));
+    let mut i: i64 = 0;
+    while i < w { emit(tape.PUT, to, if i == 0 { first } else { emit(tape.AT, e, 0, i * 8) }, i * 8); i = i + 1; }
+    if key_at(w) > 0 {
+        let to_key: i64 = two(tape.ADD, keys, two(tape.MUL, count, int(key_length(w) * 8)));
+        i = 0;
+        while i < key_length(w) { emit(tape.PUT, to_key, emit(tape.AT, e, 0, key_at(w) + i * 8), i * 8); i = i + 1; }
+    }
+    emit(tape.PUT4, two(tape.ADD, c(ctx.PARENTS), two(tape.SHL, count, int(2))), two(tape.ADD, c(ctx.FIRST), source), 0);
+    emit(tape.SET, count, two(tape.ADD, count, int(1)), 0);
+    emit(tape.PUT, at, if layout == STATES { marked } else { two(tape.OR, top_half(h), count) }, 0);
+    emit(tape.SET, fresh, two(tape.ADD, fresh, int(1)), 0);
+
+    here(tests);
+    let behind: i64 = two(tape.ADD, e, int(size));
+    // A helper that fails leaves from where it is, so everything must be written before.
+    if helpers { write_cursor(behind); }
+    checks(e, h, bad);
+    if (can & STEP) != 0 {
+        branch(tape.NE, two(tape.AND, h, int(ctx.STEP)), int(0), bad);
+        tape.jump(next);
+        here(known);
+        branch(tape.NE, two(tape.AND, h, int(ctx.STEP)), int(0), property);
+    } else { here(known); }
+    here(next);
+    emit(tape.SET, e, two(tape.ADD, e, int(size)), 0);
+    tape.jump(each);
+
+    here(finished);
+    branch(tape.GE, source, c(ctx.CLOSED), done);
+    if (can & DEADLOCK) != 0 {
+        let alive: i64 = label();
+        branch(tape.NE, e, from, alive);
+        branch(tape.EQ, before, int(0), dead);
+        here(alive);
+    }
+    // TLC counts every outdegree above 31 as 31.
+    let degree: i64 = pick(test(tape.GT, fresh, int(31)), int(31), fresh);
+    let g: i64 = two(tape.ADD, c(ctx.DEGREES), two(tape.SHL, degree, int(3)));
+    emit(tape.PUT, g, two(tape.ADD, emit(tape.AT, g, 0, 0), int(1)), 0);
+    if edges {
+        let state: i64 = two(tape.ADD, c(ctx.FIRST), source);
+        let so_far: i64 = two(tape.SHR, two(tape.SUB, edge, c(ctx.EDGE_BASE)), int(2));
+        emit(tape.PUT, two(tape.ADD, c(ctx.EDGE_ENDS), two(tape.SHL, state, int(3))), so_far, 0);
+    }
+    emit(tape.SET, fresh, int(0), 0);
+    emit(tape.SET, before, int(0), 0);
+    emit(tape.SET, source, two(tape.ADD, source, int(1)), 0);
+    tape.jump(next_source);
+
+    exit(done, e, 0, ctx.DONE);
+    if (can & DEADLOCK) != 0 { exit(dead, e, 0, ctx.DEADLOCK); }
+    exit(bad, e, size, ctx.CHECK);
+    if (can & STEP) != 0 { exit(property, e, size, ctx.PROPERTY); }
+    x64.assemble()
+}
+
+fn exit(l: i64, e: i64, further: i64, reason: i64) {
+    here(l);
+    write_cursor(if further == 0 { e } else { two(tape.ADD, e, int(further)) });
+    emit(tape.LEAVE, 0, 0, reason);
+}
+
+// ---------- the table ----------
+
+// Code that puts every state of the table at OLD into the one at TABLE.
+pub fn grower(layout: i64) -> i64 {
+    tape.start();
+    let p: i64 = emit(tape.CELL, c(ctx.OLD), 0, 0);
+    let end: i64 = c(ctx.OLD_END);
+    let table: i64 = c(ctx.TABLE);
+    let mask: i64 = c(ctx.MASK);
+    c(ctx.SHIFT); c(ctx.MULTIPLIER);
+    let each: i64 = label(); let next: i64 = label(); let probe: i64 = label(); let make: i64 = label(); let done: i64 = label();
+    here(each);
+    branch(tape.GEU, p, end, done);
+    let s: i64 = emit(tape.AT, p, 0, 0);
+    branch(tape.EQ, s, int(0), next);
+    // The other layout keeps the part of the hash that chooses the slot.
+    let word: i64 = grab(1);
+    st(word, two(tape.AND, s, int(TOP ^ -1)));
+    let q: i64 = emit(tape.CELL, slot(if layout == STATES { hash(word, 1) } else { s }), 0, 0);
+    here(probe);
+    let at: i64 = two(tape.ADD, table, two(tape.SHL, q, int(3)));
+    branch(tape.EQ, emit(tape.AT, at, 0, 0), int(0), make);
+    emit(tape.SET, q, two(tape.AND, two(tape.ADD, q, int(1)), mask), 0);
+    tape.jump(probe);
+    here(make);
+    emit(tape.PUT, at, s, 0);
+    here(next);
+    emit(tape.SET, p, two(tape.ADD, p, int(8)), 0);
+    tape.jump(each);
+    here(done);
+    emit(tape.LEAVE, 0, 0, ctx.DONE);
+    x64.assemble()
+}
+
+fn new_table(b: i64, bits: i64) {
+    let bytes: i64 = 8 << bits;
+    let t: i64 = mem.pages(bytes);
+    if bytes >= 2097152 { mem.huge(t, bytes); }
+    st(b + ctx.TABLE, t); st(b + ctx.SHIFT, 64 - bits); st(b + ctx.MASK, (1 << bits) - 1);
+}
+fn drop_table(t: i64, slots: i64) { if t != 0 { mem.unmap(t, slots * 8); } }
+
+// An empty table, in place of the one that is there.
+pub fn clear(b: i64) {
+    drop_table(ld(b + ctx.TABLE), ld(b + ctx.MASK) + 1);
+    st(b + ctx.MULTIPLIER, MULTIPLIER);
+    new_table(b, FIRST_BITS);
+}
+
+// How large the next table is, in bits of the number of slots: four times as large, and at the end twice. A
+// slot is chosen by the upper 32 bits of the hash, so after 32 bits there is none, which is 0.
+pub fn next_bits(bits: i64) -> i64 { if bits >= 32 { 0 } else if bits + 2 > 32 { 32 } else { bits + 2 } }
+
+// Makes sure that n more states leave half of the slots empty. grow is the code from grower.
+pub fn room(b: i64, n: i64, grow: i64) {
+    if (ld(b + ctx.COUNT) + n) * 2 <= ld(b + ctx.MASK) { return; }
+    let mut bits: i64 = 64 - ld(b + ctx.SHIFT);
+    while (ld(b + ctx.COUNT) + n) * 2 > (1 << bits) - 1 {
+        bits = next_bits(bits);
+        if bits == 0 { mem.no_memory(); }
+    }
+    let old: i64 = ld(b + ctx.TABLE);
+    let slots: i64 = ld(b + ctx.MASK) + 1;
+    // The slots are in the order of the hashes, so both tables are walked from one end to the other.
+    new_table(b, bits);
+    if ld(b + ctx.COUNT) > 0 {
+        st(b + ctx.OLD, old); st(b + ctx.OLD_END, old + slots * 8);
+        link.run(grow, b);
+    }
+    drop_table(old, slots);
+}

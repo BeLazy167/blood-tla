@@ -1,0 +1,410 @@
+// SYMMETRY: the permutations of model values that the config names, and what they make of a value.
+// The rules are those of MVPerms, Tool.getSymmetryPerms and TLCStateMut.fingerPrint in TLC.
+
+mod mem;
+mod lex;
+mod value;
+use mem.{ld, st, grab, arr, cnt, at, add};
+use value.{kind_of, load, size, elem, lazy, top, push_word, drop_to, make, compare};
+
+pub static mut ON: bool = false;        // there is something to permute
+pub static mut EXACT: bool = false;     // every map has an inverse and keeps the types of model values, so they form a group
+
+// The points are the model values that some map moves or that one is moved to.
+static mut POINTS: i64 = 0;
+static mut PLACE: i64 = 0;      // by name: the number of its point plus one
+static mut NAMES: i64 = 0;      // how many names there were then
+static mut MAPS: i64 = 0;       // by map, the identity first: where each point goes, as a stored tuple
+static mut FIRST: i64 = 0;      // the maps up to here are those that the config gives
+static mut GENERATORS: i64 = 0; // numbers of maps that give all others
+
+pub fn count() -> i64 { cnt(@unsafe { MAPS }) }
+pub fn generators() -> i64 { @unsafe { GENERATORS } }
+fn point(v: i64) -> i64 {
+    @unsafe { if kind_of(v) != value.MODEL || load(v) >= NAMES { -1 } else { ld(PLACE + load(v) * 8) - 1 } }
+}
+fn new_point(v: i64) {
+    @unsafe { if point(v) < 0 { add(POINTS, v); st(PLACE + load(v) * 8, cnt(POINTS)); } }
+}
+pub fn moved_to(v: i64, m: i64) -> i64 { let i: i64 = point(v); if i < 0 { v } else { elem(at(@unsafe { MAPS }, m), i) } }
+
+// ---------- the maps ----------
+
+// A hash table of maps: their numbers plus one.
+static mut TABLE: i64 = 0;
+const SLOTS: i64 = 1048576;
+// The number of a map, or -1 minus the free slot for it.
+fn found(m: i64) -> i64 {
+    @unsafe {
+        let mut q: i64 = (load(m) * 1640531527 >> 7) & (SLOTS - 1);
+        while ld(TABLE + q * 8) != 0 {
+            if at(MAPS, ld(TABLE + q * 8) - 1) == m { return ld(TABLE + q * 8) - 1; }
+            q = (q + 1) & (SLOTS - 1);
+        }
+        -1 - q
+    }
+}
+fn take(m: i64) {
+    @unsafe {
+        let q: i64 = found(m);
+        if q >= 0 { return; }
+        if cnt(MAPS) * 2 > SLOTS { value.fail("unsupported: a symmetry with so many permutations.", value.E_UNSUPPORTED); }
+        add(MAPS, m);
+        st(TABLE + (-1 - q) * 8, cnt(MAPS));
+    }
+}
+// First x and then y, both tuples.
+fn after(x: i64, y: i64) -> i64 {
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    while i < size(x) { push_word(elem(y, point(elem(x, i)))); i = i + 1; }
+    make(value.TUP, t)
+}
+pub fn compose(a: i64, b: i64) -> i64 { @unsafe { found(after(at(MAPS, a), at(MAPS, b))) } }
+
+// Takes the functions in a stored set, which has the plain values of the config's definition. Returns false when one of them
+// is no function from model values to model values.
+pub fn take_all(s: i64) -> bool {
+    @unsafe {
+        POINTS = arr(0); MAPS = arr(0); GENERATORS = arr(0);
+        NAMES = 0;
+        let mut k: i64 = 0;
+        // The largest name decides how long the table is.
+        while k < 2 {
+            if k == 1 { PLACE = grab(NAMES + 1); }
+            let mut i: i64 = 0;
+            while i < size(s) {
+                let f: i64 = elem(s, i);
+                let mut j: i64 = 0;
+                while j < value.length(f) {
+                    let x: i64 = value.argument(f, j);
+                    let y: i64 = value.result(f, j);
+                    if kind_of(x) != value.MODEL || kind_of(y) != value.MODEL { return false; }
+                    if k == 0 { if load(x) >= NAMES { NAMES = load(x) + 1; } if load(y) >= NAMES { NAMES = load(y) + 1; } }
+                    else if x != y { new_point(x); new_point(y); }
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        TABLE = mem.pages(SLOTS * 8);
+        let n: i64 = cnt(POINTS);
+        let none: i64 = top();
+        let mut i: i64 = 0;
+        while i < n { push_word(at(POINTS, i)); i = i + 1; }
+        if n == 0 { return true; }
+        take(make(value.TUP, none));
+        i = 0;
+        while i < size(s) {
+            let f: i64 = elem(s, i);
+            let t: i64 = top();
+            let mut j: i64 = 0;
+            while j < n {
+                // Not by the order of the values, because two of them may have different types.
+                let mut p: i64 = value.length(f) - 1;
+                while p >= 0 && value.argument(f, p) != at(POINTS, j) { p = p - 1; }
+                push_word(if p < 0 { at(POINTS, j) } else { value.result(f, p) });
+                j = j + 1;
+            }
+            take(make(value.TUP, t));
+            i = i + 1;
+        }
+        FIRST = cnt(MAPS);
+        // Every product of the maps so far with one of the first, until there is no new one, in TLC's order.
+        let mut from: i64 = 1;
+        while from < cnt(MAPS) {
+            let to: i64 = cnt(MAPS);
+            i = 1;
+            while i < FIRST { let mut j: i64 = from; while j < to { take(after(at(MAPS, i), at(MAPS, j))); j = j + 1; } i = i + 1; }
+            from = to;
+        }
+        ON = true;
+        EXACT = has_inverses();
+        if EXACT { find_generators(); find_inverses(); }
+        true
+    }
+}
+
+static mut INV: i64 = 0;        // by map: its inverse map number, when EXACT
+fn find_inverses() {
+    @unsafe {
+        let all: i64 = cnt(MAPS);
+        INV = grab(all + 1);
+        let mut m: i64 = 0;
+        while m < all { st(INV + m * 8, -1); m = m + 1; }
+        st(INV, 0);
+        m = 1;
+        while m < all {
+            if ld(INV + m * 8) < 0 {
+                let mut x: i64 = m;
+                let mut prev: i64 = 0;
+                while x != 0 { prev = x; x = compose(x, m); }
+                st(INV + m * 8, prev);
+                st(INV + prev * 8, m);
+            }
+            m = m + 1;
+        }
+    }
+}
+
+fn has_inverses() -> bool {
+    @unsafe {
+        let n: i64 = cnt(POINTS);
+        let mut m: i64 = 1;
+        while m < FIRST {
+            let mut i: i64 = 0;
+            while i < n {
+                let v: i64 = moved_to(at(POINTS, i), m);
+                if value.typed(v) != value.typed(at(POINTS, i)) { return false; }
+                let mut j: i64 = 0;
+                while j < i { if moved_to(at(POINTS, j), m) == v { return false; } j = j + 1; }
+                i = i + 1;
+            }
+            m = m + 1;
+        }
+        true
+    }
+}
+
+// A few of the first maps that give the whole group. A map is needed when those before it do not give it.
+fn find_generators() {
+    @unsafe {
+        let all: i64 = cnt(MAPS);
+        let mark: i64 = grab(all);
+        let list: i64 = grab(all);      // the maps that the generators so far give
+        st(mark, 1);
+        let mut n: i64 = 1;
+        let mut m: i64 = 1;
+        while m < FIRST && n < all {
+            if ld(mark + m * 8) == 0 {
+                add(GENERATORS, m);
+                let mut i: i64 = 0;
+                while i < n {
+                    let mut g: i64 = 0;
+                    while g < cnt(GENERATORS) {
+                        let x: i64 = found(after(at(MAPS, ld(list + i * 8)), at(MAPS, at(GENERATORS, g))));
+                        if ld(mark + x * 8) == 0 { st(mark + x * 8, 1); st(list + n * 8, x); n = n + 1; }
+                        g = g + 1;
+                    }
+                    i = i + 1;
+                }
+            }
+            m = m + 1;
+        }
+    }
+}
+
+// Whether some map moves a model value to this one, which decides about TLC's warning.
+pub fn is_reached(v: i64) -> bool {
+    let i: i64 = point(v);
+    let mut m: i64 = 1;
+    while i >= 0 && m < count() {
+        let mut j: i64 = 0;
+        while j < cnt(@unsafe { POINTS }) { if j != i && elem(at(@unsafe { MAPS }, m), j) == v { return true; } j = j + 1; }
+        m = m + 1;
+    }
+    false
+}
+
+// ---------- what a map makes of a plain value ----------
+
+// The last results: [value, number of the map plus one, result]. Rows stay where they are, so nothing here has to be undone.
+static mut KNOWN: i64 = 0;
+const KNOWN_SLOTS: i64 = 262144;
+
+// Whether a value holds a point.
+pub fn touches(v: i64) -> bool {
+    if kind_of(v) == value.MODEL { return point(v) >= 0; }
+    if kind_of(v) < value.SET || v == value.EMPTY_FCN { return false; }
+    let mut i: i64 = 0;
+    while i < size(v) { if touches(elem(v, i)) { return true; } i = i + 1; }
+    false
+}
+
+// Direct-mapped cache for plain-value comparisons: [gen_and_sign, lo, hi].
+// Only caches non-failing comparisons of plain values; invalidated whenever lex.forget_ranks rolls back string ranks.
+static mut CMP_CACHE: i64 = 0;
+static mut CMP_FORGOT: i64 = 0;
+static mut CMP_GEN: i64 = 1;
+const CMP_SLOTS: i64 = 65536;
+pub fn fast_compare(a: i64, b: i64) -> i64 {
+    if a == b { return 0; }
+    if lazy(a) || lazy(b) { return compare(a, b); }
+    @unsafe {
+        if lex.FORGOT != CMP_FORGOT { CMP_FORGOT = lex.FORGOT; CMP_GEN = CMP_GEN + 1; }
+        if CMP_CACHE == 0 { CMP_CACHE = mem.pages(CMP_SLOTS * 24); }
+        let flip: bool = a > b;
+        let lo: i64 = if flip { b } else { a };
+        let hi: i64 = if flip { a } else { b };
+        let h: i64 = (((lo * 2654435761) >> 16) ^ ((hi * 2246822519) >> 16)) & (CMP_SLOTS - 1);
+        let slot: i64 = CMP_CACHE + h * 24;
+        let tag: i64 = ld(slot);
+        if (tag >> 2) == CMP_GEN && ld(slot + 8) == lo && ld(slot + 16) == hi {
+            let c: i64 = (tag & 3) - 1;
+            return if flip { 0 - c } else { c };
+        }
+        let c: i64 = compare(lo, hi);
+        let s: i64 = if c < 0 { 0 } else if c > 0 { 2 } else { 1 };
+        st(slot, (CMP_GEN << 2) | s); st(slot + 8, lo); st(slot + 16, hi);
+        if flip { 0 - c } else { c }
+    }
+}
+
+fn fast_merge_sort(base: i64, n: i64, tmp: i64) {
+    if n <= 16 {
+        let mut i: i64 = 1;
+        while i < n {
+            let x: i64 = ld(base + i * 8);
+            let mut j: i64 = i - 1;
+            while j >= 0 && fast_compare(ld(base + j * 8), x) > 0 {
+                st(base + (j + 1) * 8, ld(base + j * 8));
+                j = j - 1;
+            }
+            st(base + (j + 1) * 8, x);
+            i = i + 1;
+        }
+        return;
+    }
+    let mid: i64 = n / 2;
+    fast_merge_sort(base, mid, tmp);
+    fast_merge_sort(base + mid * 8, n - mid, tmp + mid * 8);
+    let mut i: i64 = 0; let mut j: i64 = mid; let mut k: i64 = 0;
+    while i < mid && j < n {
+        if fast_compare(ld(base + i * 8), ld(base + j * 8)) <= 0 { st(tmp + k * 8, ld(base + i * 8)); i = i + 1; }
+        else { st(tmp + k * 8, ld(base + j * 8)); j = j + 1; }
+        k = k + 1;
+    }
+    while i < mid { st(tmp + k * 8, ld(base + i * 8)); i = i + 1; k = k + 1; }
+    while j < n { st(tmp + k * 8, ld(base + j * 8)); j = j + 1; k = k + 1; }
+    i = 0;
+    while i < n { st(base + i * 8, ld(tmp + i * 8)); i = i + 1; }
+}
+
+// Adaptive sort for exact bijective set images: insertion sort handles already-sorted and nearly-sorted sets
+// in O(n) without temporary storage, falling back to merge sort when total shifts exceed 4*n.
+fn sorted_set(t: i64, n: i64) -> i64 {
+    if n > 1 {
+        let limit: i64 = n * 4;
+        let mut shifts: i64 = 0;
+        let mut fell_back: bool = false;
+        let mut i: i64 = 1;
+        while i < n {
+            let x: i64 = ld(t + i * 8);
+            if fast_compare(ld(t + (i - 1) * 8), x) > 0 {
+                let mut j: i64 = i - 1;
+                while j >= 0 && shifts < limit && fast_compare(ld(t + j * 8), x) > 0 {
+                    st(t + (j + 1) * 8, ld(t + j * 8));
+                    j = j - 1;
+                    shifts = shifts + 1;
+                }
+                st(t + (j + 1) * 8, x);
+                if shifts >= limit { fell_back = true; break; }
+            }
+            i = i + 1;
+        }
+        if fell_back {
+            let tmp: i64 = top();
+            let mut k: i64 = 0;
+            while k < n { push_word(0); k = k + 1; }
+            fast_merge_sort(t, n, tmp);
+            drop_to(tmp);
+        }
+    }
+    make(value.SET, t)
+}
+
+pub fn image(v: i64, m: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind_of(v);
+        if k == value.MODEL { return moved_to(v, m); }
+        if k < value.MODEL || m == 0 || v == value.EMPTY_FCN || v == value.EMPTY_SET || v == value.EMPTY_TUP { return v; }
+        if KNOWN == 0 { KNOWN = mem.pages(KNOWN_SLOTS * 24); }
+        let slot: i64 = KNOWN + (((v >> 6) * 40503 + m * 7919) & (KNOWN_SLOTS - 1)) * 24;
+        if ld(slot) == v && ld(slot + 8) == m + 1 { return ld(slot + 16); }
+        let r: i64 = made(v, k, m);
+        st(slot, v); st(slot + 8, m + 1); st(slot + 16, r);
+        if EXACT && r != v {
+            let im: i64 = ld(INV + m * 8);
+            let islot: i64 = KNOWN + (((r >> 6) * 40503 + im * 7919) & (KNOWN_SLOTS - 1)) * 24;
+            st(islot, r); st(islot + 8, im + 1); st(islot + 16, v);
+        }
+        r
+    }
+}
+fn made(v: i64, k: i64, m: i64) -> i64 {
+    let t: i64 = top();
+    let n: i64 = size(v);
+    let half: i64 = if k == value.FCN { n / 2 } else { 0 };
+    let mut changed: bool = false;
+    let mut arguments: bool = false;
+    let mut i: i64 = 0;
+    let fast_stack: bool = @unsafe { t + n * 8 <= value.STACK_END };
+    if fast_stack {
+        @unsafe { value.TOP = t + n * 8; }
+        while i < n {
+            let e: i64 = elem(v, i);
+            let x: i64 = image(e, m);
+            if x != e { changed = true; if i < half { arguments = true; } }
+            st(t + i * 8, x);
+            i = i + 1;
+        }
+    } else {
+        while i < n {
+            let e: i64 = elem(v, i);
+            let x: i64 = image(e, m);
+            if x != e { changed = true; if i < half { arguments = true; } }
+            push_word(x);
+            i = i + 1;
+        }
+    }
+    if !changed { drop_to(t); return v; }
+    if k == value.SET { return if @unsafe { EXACT } && !lazy(v) { sorted_set(t, n) } else { value.set(t) }; }
+    if !arguments { return make(k, t); }
+    let pairs: i64 = top();
+    i = 0;
+    while i < half {
+        let mut j: i64 = 0;
+        while j < i {
+            if ld(t + j * 8) == ld(t + i * 8) { value.fail_with("The value\n", ld(t + i * 8), "\noccurs multiple times in the function domain.", value.E_SPEC); }
+            j = j + 1;
+        }
+        push_word(ld(t + i * 8)); push_word(ld(t + (half + i) * 8));
+        i = i + 1;
+    }
+    let r: i64 = value.function(pairs);
+    drop_to(t);
+    r
+}
+
+// Puts the lowest image of a state's plain values into best, as TLC finds it: the first variable in order counts most. An
+// error comes up where TLC compares two images that cannot be compared. Returns whether it is another state.
+static mut TRIED: i64 = 0;
+pub fn smallest(row: i64, best: i64, order: i64) -> bool {
+    @unsafe {
+        let n: i64 = cnt(order);
+        if TRIED == 0 { TRIED = grab(n + 1); }
+        let mut other: bool = false;
+        let mut i: i64 = 0;
+        while i < n { st(best + i * 8, ld(row + i * 8)); i = i + 1; }
+        let mut m: i64 = 1;
+        while m < count() {
+            let mut c: i64 = 0;
+            i = 0;
+            while i < n && c == 0 {
+                let at_i: i64 = at(order, i) * 8;
+                st(TRIED + at_i, image(ld(row + at_i), m));
+                c = compare(ld(TRIED + at_i), ld(best + at_i));
+                i = i + 1;
+            }
+            if c < 0 {
+                other = true;
+                while i < n { st(TRIED + at(order, i) * 8, image(ld(row + at(order, i) * 8), m)); i = i + 1; }
+                i = 0;
+                while i < n { st(best + i * 8, ld(TRIED + i * 8)); i = i + 1; }
+            }
+            m = m + 1;
+        }
+        other
+    }
+}

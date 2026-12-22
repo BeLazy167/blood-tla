@@ -1,0 +1,12 @@
+---- MODULE T ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+StepX == x' = 1 - x /\ y' = y
+StepY == y' = (y + 1) % 3 /\ x' = x
+Next == StepX \/ StepY
+vars == <<x, y>>
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+A == INSTANCE Abs WITH a <- x, b <- y
+Prop == []<>(ENABLED A!Both)
+====

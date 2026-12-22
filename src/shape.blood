@@ -1,0 +1,569 @@
+// Shapes: how the value of each variable is written in the bits of a state. docs/engine.md has the rules.
+// Equal values have equal bits, whichever way they were made.
+
+mod mem;
+mod value;
+use mem.{ld, st, grab, say, num};
+use value.{size, elem, int, load, kind_of, lazy, top, push_word, make};
+
+// A shape is [kind, bits, a, b, word of the state, shift in it, times widened, parts...].
+pub const ONE: i64 = 1;     // position in a list of values: a the list, a stored set; b how many
+pub const NUM: i64 = 2;     // a number less the lowest: a lowest, b highest
+pub const BITS: i64 = 3;    // a set, one bit for each member of a list: a the list, b how many
+pub const FCN: i64 = 4;     // a the domain, a stored set; b how many; a part for each argument
+pub const SEQ: i64 = 5;     // a tuple, its length first: a the longest, b the shape of an element
+pub const HELD: i64 = 6;    // any value, by its place in the value store
+pub const SMALL: i64 = 7;   // a set, its size first, then its members in TLC's order: a the most, b the shape of a member
+const S_BITS: i64 = 8; const S_A: i64 = 16; const S_B: i64 = 24; const S_WORD: i64 = 32; const S_SHIFT: i64 = 40;
+const S_TIMES: i64 = 48; const S_PARTS: i64 = 56;
+
+pub const LONGEST_LIST: i64 = 256;
+const WORD: i64 = 64;       // bits, which a leaf cannot pass
+const WIDEST: i64 = 256;    // bits of a SEQ or SMALL. A wider one is held, which takes 32
+
+pub fn kind(s: i64) -> i64 { ld(s) }
+pub fn bits(s: i64) -> i64 { ld(s + S_BITS) }
+pub fn a(s: i64) -> i64 { ld(s + S_A) }
+pub fn b(s: i64) -> i64 { ld(s + S_B) }
+pub fn word(s: i64) -> i64 { ld(s + S_WORD) }
+pub fn shift(s: i64) -> i64 { ld(s + S_SHIFT) }
+pub fn part(s: i64, i: i64) -> i64 { ld(s + S_PARTS + i * 8) }
+pub fn set_part(s: i64, i: i64, x: i64) { st(s + S_PARTS + i * 8, x); }
+
+// Bits that tell n things apart.
+pub fn width(n: i64) -> i64 { let mut w: i64 = 0; while (1 << w) < n { w = w + 1; } w }
+pub fn length_bits(s: i64) -> i64 { width(a(s) + 1) }
+
+// The leaves of a shape that is no FCN. What fits in 64 bits is one leaf. Wider BITS have one for each 64
+// members. A wider SEQ or SMALL has its length as leaf 0, and then one for each element.
+fn counted(s: i64) -> bool { kind(s) == SEQ || kind(s) == SMALL }
+pub fn leaves(s: i64) -> i64 {
+    if bits(s) <= WORD { 1 } else if kind(s) == BITS { (bits(s) + WORD - 1) / WORD } else { 1 + a(s) }
+}
+pub fn leaf_bits(s: i64, i: i64) -> i64 {
+    if bits(s) <= WORD { return bits(s); }
+    if kind(s) == BITS { return if i < leaves(s) - 1 { WORD } else { bits(s) - i * WORD }; }
+    if i == 0 { length_bits(s) } else { bits(b(s)) }
+}
+// Where leaf i is, in bits from the start of the state.
+fn leaf_at(s: i64, i: i64) -> i64 {
+    let start: i64 = word(s) * WORD + shift(s);
+    if i == 0 { return start; }
+    if kind(s) == BITS { return start + i * WORD; }
+    let n: i64 = bits(b(s));
+    // As many as fit behind the length, and then words full of them.
+    let first: i64 = (WORD - shift(s) - length_bits(s)) / n;
+    if i <= first { return start + length_bits(s) + (i - 1) * n; }
+    let each: i64 = WORD / n;
+    (word(s) + 1 + (i - 1 - first) / each) * WORD + (i - 1 - first) % each * n
+}
+pub fn leaf_word(s: i64, i: i64) -> i64 { leaf_at(s, i) / WORD }
+pub fn leaf_shift(s: i64, i: i64) -> i64 { leaf_at(s, i) % WORD }
+
+// ---------- making shapes ----------
+
+fn new(kind: i64, bits: i64, a: i64, b: i64, parts: i64) -> i64 {
+    let s: i64 = grab(S_PARTS / 8 + parts);
+    st(s, kind); st(s + S_BITS, bits); st(s + S_A, a); st(s + S_B, b);
+    s
+}
+pub fn one(list: i64) -> i64 { new(ONE, width(size(list)), list, size(list), 0) }
+pub fn number(low: i64, high: i64) -> i64 { new(NUM, width(high - low + 1), low, high, 0) }
+pub fn held() -> i64 { held_because(0) }
+// a says why, for a reader.
+pub fn held_because(why: i64) -> i64 { new(HELD, 32, why, 0, 0) }
+// 0 when the list is too long.
+pub fn subset(list: i64) -> i64 { if size(list) > LONGEST_LIST { 0 } else { new(BITS, size(list), list, size(list), 0) } }
+// 0 when an element is no single leaf, or when all of them take too much room.
+pub fn sequence(longest: i64, element: i64) -> i64 { row_of(SEQ, longest, element) }
+pub fn small(most: i64, member: i64) -> i64 { row_of(SMALL, most, member) }
+fn row_of(k: i64, most: i64, element: i64) -> i64 {
+    let n: i64 = width(most + 1) + most * bits(element);
+    if kind(element) == FCN || kind(element) == HELD || bits(element) > WORD || n > WIDEST { 0 } else { new(k, n, most, element, 0) }
+}
+// A function whose values all have the same shape. Each argument gets a copy, because each has its own place.
+pub fn function(domain: i64, s: i64) -> i64 {
+    let n: i64 = size(domain);
+    let f: i64 = new(FCN, 0, domain, n, n);
+    let mut i: i64 = 0;
+    while i < n { set_part(f, i, copy(s)); i = i + 1; }
+    f
+}
+// A function with a shape of its own for each argument.
+pub fn record(domain: i64, parts: i64) -> i64 {
+    let n: i64 = size(domain);
+    let f: i64 = new(FCN, 0, domain, n, n);
+    let mut i: i64 = 0;
+    while i < n { set_part(f, i, ld(parts + i * 8)); i = i + 1; }
+    f
+}
+pub fn copy(s: i64) -> i64 {
+    let n: i64 = if kind(s) == FCN { b(s) } else { 0 };
+    let r: i64 = new(kind(s), bits(s), a(s), b(s), n);
+    st(r + S_TIMES, ld(s + S_TIMES));
+    let mut i: i64 = 0;
+    while i < n { set_part(r, i, copy(part(s, i))); i = i + 1; }
+    r
+}
+// r counted as widened as often as s and t.
+pub fn as_often(r: i64, s: i64, t: i64) -> i64 {
+    let n: i64 = ld(s + S_TIMES);
+    st(r + S_TIMES, if ld(t + S_TIMES) > n { ld(t + S_TIMES) } else { n });
+    r
+}
+// The shapes of n variables that may hold anything.
+pub fn all_held(n: i64) -> i64 {
+    let roots: i64 = grab(n + 1);
+    let mut i: i64 = 0;
+    while i < n { st(roots + i * 8, held()); i = i + 1; }
+    roots
+}
+
+// ---------- places ----------
+
+static mut USED: i64 = 0;
+
+// Gives every leaf of n shapes its word and shift, and returns the number of words of a state. It is at
+// least 1, also when nothing in a state can change. used() then has the number of bits up to the last leaf.
+pub fn place(roots: i64, n: i64) -> i64 {
+    @unsafe {
+        USED = 0;
+        let mut i: i64 = 0;
+        while i < n { settle(ld(roots + i * 8)); i = i + 1; }
+        if USED == 0 { 1 } else { (USED + WORD - 1) / WORD }
+    }
+}
+pub fn used() -> i64 { @unsafe { USED } }
+
+fn settle(s: i64) {
+    @unsafe {
+        if kind(s) == FCN {
+            let mut i: i64 = 0;
+            while i < b(s) { settle(part(s, i)); i = i + 1; }
+            return;
+        }
+        // A part without bits has no place. Behind a full word it would name one that the state does not have.
+        if bits(s) == 0 { st(s + S_WORD, 0); st(s + S_SHIFT, 0); return; }
+        // No leaf crosses a word.
+        if USED % WORD + leaf_bits(s, 0) > WORD { USED = (USED + WORD - 1) / WORD * WORD; }
+        st(s + S_WORD, USED / WORD); st(s + S_SHIFT, USED % WORD);
+        let last: i64 = leaves(s) - 1;
+        USED = leaf_at(s, last) + leaf_bits(s, last);
+    }
+}
+
+// ---------- values to bits ----------
+
+// The payload of a held value has 29 bits. Kinds INT to TUP of the value store fit in the three below it,
+// and kind 7 is a number outside 29 bits, held as the row of <<n>>.
+const PAYLOAD: i64 = 536870912;
+const LARGE: i64 = 7;
+pub fn handle(v: i64) -> i64 {
+    let x: i64 = load(v);
+    if kind_of(v) == value.INT && (x < 0 - PAYLOAD / 2 || x >= PAYLOAD / 2) { return handle(value.make1(value.TUP, v)) - value.TUP + LARGE; }
+    if x >= PAYLOAD { mem.no_memory(); }
+    (x & (PAYLOAD - 1)) * 8 + kind_of(v)
+}
+pub fn from_handle(h: i64) -> i64 {
+    let x: i64 = h / 8;
+    if h % 8 == LARGE { return elem(x * 64 + value.TUP, 0); }
+    if h % 8 == value.INT && x >= PAYLOAD / 2 { return int(x - PAYLOAD); }
+    x * 64 + h % 8
+}
+
+static mut REFUSED: i64 = 0;        // the shape that a value did not fit
+static mut REFUSED_VALUE: i64 = 0;  // that part of the value
+// The first one counts: what a sequence still tries after it changes nothing.
+fn refuse(s: i64, v: i64) -> i64 { @unsafe { if REFUSED == 0 { REFUSED = s; REFUSED_VALUE = v; } } 0 }
+pub fn refused_value() -> i64 { @unsafe { REFUSED_VALUE } }
+
+// Writes a plain value into the words of a state, which are zero there. Returns 0, or the shape inside s
+// that did not fit; refused_value() is what that shape was given. The words are then of no use.
+pub fn encode(s: i64, v: i64, words: i64) -> i64 {
+    @unsafe {
+        REFUSED = 0;
+        write(s, v, words);
+        REFUSED
+    }
+}
+
+fn write(s: i64, v: i64, words: i64) {
+    @unsafe {
+        if kind(s) == FCN {
+            // A function such as [x \in Nat |-> x] has no row.
+            if lazy(v) || !value.is_fcn(v) || value.length(v) != b(s) { refuse(s, v); return; }
+            let mut i: i64 = 0;
+            while i < b(s) && REFUSED == 0 {
+                if value.argument(v, i) != elem(a(s), i) { refuse(s, v); return; }
+                write(part(s, i), value.result(v, i), words);
+                i = i + 1;
+            }
+            return;
+        }
+        if bits(s) > WORD { write_wide(s, v, words); return; }
+        let x: i64 = code(s, v);
+        if bits(s) > 0 { put_bits(words, word(s) * WORD + shift(s), x); }
+    }
+}
+fn put_bits(words: i64, at: i64, x: i64) {
+    let p: i64 = words + at / WORD * 8;
+    st(p, ld(p) | (x << (at % WORD)));
+}
+
+fn write_wide(s: i64, v: i64, words: i64) {
+    @unsafe {
+        let mut i: i64 = 0;
+        if kind(s) == BITS {
+            if !is_plain_set(v) { refuse(s, v); return; }
+            let mut p: i64 = -1;
+            while i < size(v) {
+                p = next_position(a(s), elem(v, i), p + 1);
+                if p < 0 { refuse(s, v); return; }
+                put_bits(words, word(s) * WORD + p, 1);
+                i = i + 1;
+            }
+            return;
+        }
+        if !takes_row(s, v) { refuse(s, v); return; }
+        put_bits(words, leaf_at(s, 0), size(v));
+        while i < size(v) && REFUSED == 0 { put_bits(words, leaf_at(s, i + 1), code(b(s), elem(v, i))); i = i + 1; }
+    }
+}
+fn is_plain_set(v: i64) -> bool { kind_of(v) == value.SET }
+fn takes_row(s: i64, v: i64) -> bool { kind_of(v) == (if kind(s) == SEQ { value.TUP } else { value.SET }) && size(v) <= a(s) }
+
+fn position(list: i64, v: i64) -> i64 { next_position(list, v, 0) }
+// From a place on. The members of a set stand in the order of the list, so a set is found in one pass.
+fn next_position(list: i64, v: i64, from: i64) -> i64 {
+    let n: i64 = size(list);
+    let mut i: i64 = from;
+    while i < n { if elem(list, i) == v { return i; } i = i + 1; }
+    -1
+}
+
+// The bits of a value in a leaf.
+fn code(s: i64, v: i64) -> i64 {
+    let k: i64 = kind(s);
+    if k == HELD {
+        // A value such as Nat has no row of members.
+        return if lazy(v) { refuse(s, v) } else { handle(v) };
+    }
+    if k == NUM { return if kind_of(v) == value.INT && load(v) >= a(s) && load(v) <= b(s) { load(v) - a(s) } else { refuse(s, v) }; }
+    if k == ONE { let i: i64 = position(a(s), v); return if i < 0 { refuse(s, v) } else { i }; }
+    let mut r: i64 = 0;
+    let mut i: i64 = 0;
+    if k == BITS {
+        if !is_plain_set(v) { return refuse(s, v); }
+        let mut p: i64 = -1;
+        while i < size(v) {
+            p = next_position(a(s), elem(v, i), p + 1);
+            if p < 0 { return refuse(s, v); }
+            r = r | (1 << p);
+            i = i + 1;
+        }
+        return r;
+    }
+    if !takes_row(s, v) { return refuse(s, v); }
+    r = size(v);
+    while i < size(v) {
+        r = r | (code(b(s), elem(v, i)) << (length_bits(s) + i * bits(b(s))));
+        i = i + 1;
+    }
+    r
+}
+
+fn low(x: i64, n: i64) -> i64 { if n >= WORD { x } else { x & ((1 << n) - 1) } }
+
+pub fn decode(s: i64, words: i64) -> i64 {
+    if kind(s) == FCN {
+        if b(s) == 0 { return value.EMPTY_TUP; }
+        let t: i64 = top();
+        let mut i: i64 = 0;
+        while i < b(s) { let v: i64 = decode(part(s, i), words); push_word(elem(a(s), i)); push_word(v); i = i + 1; }
+        return value.function(t);
+    }
+    if bits(s) == 0 { return decoded(s, 0); }
+    if bits(s) <= WORD { return decoded(s, leaf(s, 0, words)); }
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    if kind(s) == BITS {
+        while i < b(s) { if ((ld(words + (word(s) + i / WORD) * 8) >> (i % WORD)) & 1) == 1 { push_word(elem(a(s), i)); } i = i + 1; }
+        return make(value.SET, t);
+    }
+    while i < leaf(s, 0, words) { let v: i64 = decoded(b(s), leaf(s, i + 1, words)); push_word(v); i = i + 1; }
+    make(row_kind(s), t)
+}
+fn leaf(s: i64, i: i64, words: i64) -> i64 { low(ld(words + leaf_word(s, i) * 8) >> leaf_shift(s, i), leaf_bits(s, i)) }
+fn row_kind(s: i64) -> i64 { if kind(s) == SEQ { value.TUP } else { value.SET } }
+
+// The value that a shape of one leaf has when all its bits are 0
+pub fn blank(s: i64) -> i64 { decoded(s, 0) }
+
+fn decoded(s: i64, x: i64) -> i64 {
+    let k: i64 = kind(s);
+    if k == HELD { return from_handle(x); }
+    if k == NUM { return int(x + a(s)); }
+    if k == ONE { return elem(a(s), x); }
+    let t: i64 = top();
+    let mut i: i64 = 0;
+    if k == BITS {
+        while i < b(s) { if ((x >> i) & 1) == 1 { push_word(elem(a(s), i)); } i = i + 1; }
+        return make(value.SET, t);
+    }
+    let n: i64 = bits(b(s));
+    while i < low(x, length_bits(s)) {
+        let v: i64 = decoded(b(s), low(x >> (length_bits(s) + i * n), n));
+        push_word(v);
+        i = i + 1;
+    }
+    make(row_kind(s), t)
+}
+
+// ---------- which values can stand in one list ----------
+
+// Whether TLC can compare two plain values, by their kinds alone. False may also mean that nobody looked closely,
+// as for a value without an end.
+pub fn comparable(x: i64, y: i64) -> bool {
+    if lazy(x) || lazy(y) { return false; }
+    let k: i64 = kind_of(x);
+    if k == value.MODEL || kind_of(y) == value.MODEL {
+        let s: i64 = value.typed(x);
+        let t: i64 = value.typed(y);
+        return s == t || (s == 0 && k == value.MODEL) || (t == 0 && kind_of(y) == value.MODEL);
+    }
+    if value.is_fcn(x) && value.is_fcn(y) {
+        let n: i64 = value.length(x);
+        let m: i64 = value.length(y);
+        let mut same: bool = n == m;
+        let mut i: i64 = 0;
+        while i < n {
+            let mut j: i64 = 0;
+            while j < m { if !comparable(value.argument(x, i), value.argument(y, j)) { return false; } j = j + 1; }
+            if same && value.argument(x, i) != value.argument(y, i) { same = false; }
+            i = i + 1;
+        }
+        i = 0;
+        // With other arguments the values are never looked at.
+        while same && i < n { if !comparable(value.result(x, i), value.result(y, i)) { return false; } i = i + 1; }
+        return true;
+    }
+    if k != kind_of(y) { return false; }
+    if k != value.SET { return true; }
+    let mut i: i64 = 0;
+    while i < size(x) {
+        let mut j: i64 = 0;
+        while j < size(y) { if !comparable(elem(x, i), elem(y, j)) { return false; } j = j + 1; }
+        i = i + 1;
+    }
+    true
+}
+
+pub static mut LOOKED: i64 = 0;     // how many members of values signature has looked at, for a budget
+// What comparable looks at, as a number: two values with one signature are comparable with the same values.
+fn signature(v: i64) -> i64 {
+    let k: i64 = kind_of(v);
+    if k < value.MODEL { return k; }
+    if k == value.MODEL { return 8 + value.typed(v); }
+    @unsafe { LOOKED = LOOKED + size(v); }
+    let mut h: i64 = k + size(v) * 1024;
+    if k == value.FCN { h = h + value.elem(v, 0) * 7; }
+    let mut i: i64 = 0;
+    while i < size(v) { h = (h * 1000003 + (if k == value.FCN && i < size(v) / 2 { elem(v, i) } else { signature(elem(v, i)) })) & 1152921504606846975; i = i + 1; }
+    h
+}
+
+static mut MARKS: i64 = 0;      // hash table [value, round], to find members of a list
+static mut MARKING: i64 = 0;
+const MARK_SLOTS: i64 = 2048;
+fn mark_slot(v: i64) -> i64 {
+    @unsafe {
+        let mut q: i64 = ((v ^ (v >> 7)) * 40503 >> 6) & (MARK_SLOTS - 1);
+        loop {
+            let p: i64 = MARKS + q * 16;
+            if ld(p + 8) != MARKING || ld(p) == v { return p; }
+            q = (q + 1) & (MARK_SLOTS - 1);
+        }
+    }
+    0
+}
+fn mark(v: i64) -> bool {
+    @unsafe {
+        let p: i64 = mark_slot(v);
+        if ld(p + 8) == MARKING { return false; }
+        st(p, v); st(p + 8, MARKING);
+        true
+    }
+}
+
+// Whether the values between t and the top of the stack can all be compared, when the first old ones can. Two
+// values with one signature are comparable with the same values. So each new signature is compared once with one
+// member of every other one. The new values are compared with each other too, because they may have been put
+// together from parts that were never compared.
+pub fn agree(t: i64, old: i64) -> bool {
+    let signs: i64 = top();
+    let n: i64 = (signs - t) / 8;
+    let mut good: bool = true;
+    let mut i: i64 = 0;
+    while i < n && good {
+        let v: i64 = ld(t + i * 8);
+        let s: i64 = signature(v);
+        let mut p: i64 = signs;
+        while p < top() && ld(p) != s { p = p + 16; }
+        if p == top() {
+            p = signs;
+            while i >= old && p < top() && good { good = comparable(ld(p + 8), v); p = p + 16; }
+            push_word(s); push_word(v);
+        }
+        i = i + 1;
+    }
+    value.drop_to(signs);
+    good
+}
+
+// The list with the members of a set as well, or 0 when TLC cannot compare them all or it gets too long.
+pub fn joined(list: i64, more: i64, longest: i64) -> i64 {
+    @unsafe {
+        if lazy(list) || lazy(more) { return 0; }
+        if list == more { return list; }
+        if size(list) > longest || size(more) > longest || longest > MARK_SLOTS / 4 { return 0; }
+        if MARKS == 0 { MARKS = mem.pages(MARK_SLOTS * 16); }
+        MARKING = MARKING + 1;
+        let t: i64 = top();
+        let old: i64 = size(list);
+        let mut i: i64 = 0;
+        while i < old { mark(elem(list, i)); push_word(elem(list, i)); i = i + 1; }
+        i = 0;
+        while i < size(more) { if mark(elem(more, i)) { push_word(elem(more, i)); } i = i + 1; }
+        let n: i64 = (top() - t) / 8;
+        if n == old || n > longest { value.drop_to(t); return if n == old { list } else { 0 }; }
+        if !agree(t, old) { value.drop_to(t); return 0; }
+        let signs: i64 = top();
+        // Both parts are in order already.
+        i = 0;
+        let mut j: i64 = old;
+        while i < old || j < n {
+            let first: bool = j == n || i < old && value.compare(ld(t + i * 8), ld(t + j * 8)) < 0;
+            push_word(ld(t + (if first { i } else { j }) * 8));
+            if first { i = i + 1; } else { j = j + 1; }
+        }
+        let r: i64 = make(value.SET, signs);
+        value.drop_to(t);
+        r
+    }
+}
+
+// ---------- a shape that is too small ----------
+
+// The shape of a variable after encode refused a value at one of its nodes. Every leaf of the same form
+// grows with it, so that one search does not learn the same thing for each argument. 0 when no shape helps,
+// because the value has no end.
+pub fn widen(root: i64, node: i64, v: i64) -> i64 {
+    if lazy(v) { return 0; }
+    let by: i64 = wider(node, v);
+    st(by + S_TIMES, ld(node + S_TIMES) + 1);
+    replaced(root, copy(node), by, 0, depth_of(root, node, 0))
+}
+
+fn depth_of(s: i64, node: i64, d: i64) -> i64 {
+    if s == node { return d; }
+    if counted(s) { return if b(s) == node { d + 1 } else { -1 }; }
+    if kind(s) != FCN { return -1; }
+    let mut i: i64 = 0;
+    while i < b(s) {
+        let r: i64 = depth_of(part(s, i), node, d + 1);
+        if r >= 0 { return r; }
+        i = i + 1;
+    }
+    -1
+}
+
+fn same_form(s: i64, t: i64) -> bool {
+    kind(s) == kind(t) && kind(s) == HELD || kind(s) == kind(t) && a(s) == a(t) && (if counted(s) { same_form(b(s), b(t)) } else { b(s) == b(t) })
+}
+
+// s with by in place of everything that has the form of node, functions only at the same depth.
+fn replaced(s: i64, node: i64, by: i64, d: i64, depth: i64) -> i64 {
+    if same_form(s, node) && (kind(s) != FCN || d == depth) { return copy(by); }
+    if counted(s) {
+        let x: i64 = replaced(b(s), node, by, d + 1, depth);
+        if x == b(s) { return s; }
+        let r: i64 = row_of(kind(s), a(s), x);
+        if r == 0 { return held(); }
+        st(r + S_TIMES, ld(s + S_TIMES));
+        return r;
+    }
+    if kind(s) == FCN {
+        let mut i: i64 = 0;
+        while i < b(s) { set_part(s, i, replaced(part(s, i), node, by, d + 1, depth)); i = i + 1; }
+    }
+    s
+}
+
+const LOWEST: i64 = -2147483648;
+const HIGHEST: i64 = 2147483647;
+
+fn wider(s: i64, v: i64) -> i64 {
+    let k: i64 = kind(s);
+    let first: bool = ld(s + S_TIMES) == 0;
+    if k == NUM && kind_of(v) == value.INT {
+        let x: i64 = load(v);
+        let low: i64 = if x < a(s) { x } else { a(s) };
+        let high: i64 = if x > b(s) { x } else { b(s) };
+        if first && low >= 0 && high <= 255 { return number(0, 255); }
+        if first && low >= -128 && high <= 127 { return number(-128, 127); }
+        return number(LOWEST, HIGHEST);
+    }
+    if first && k == ONE {
+        let r: i64 = joined(a(s), value.make1(value.SET, v), LONGEST_LIST);
+        if r != 0 { return one(r); }
+    }
+    if first && k == BITS && kind_of(v) == value.SET {
+        let r: i64 = joined(a(s), v, LONGEST_LIST);
+        if r != 0 { return subset(r); }
+    }
+    if first && counted(s) && kind_of(v) == row_kind(s) {
+        let r: i64 = row_of(k, if size(v) > a(s) * 2 { size(v) } else { a(s) * 2 }, b(s));
+        if r != 0 { return r; }
+    }
+    held()
+}
+
+// ---------- a shape in words ----------
+
+// Whether two parts are written alike, for the text.
+fn alike(s: i64, t: i64) -> bool {
+    if kind(s) == FCN {
+        if kind(t) != FCN || a(s) != a(t) { return false; }
+        let mut i: i64 = 0;
+        while i < b(s) { if !alike(part(s, i), part(t, i)) { return false; } i = i + 1; }
+        return true;
+    }
+    if kind(s) != kind(t) { return false; }
+    if kind(s) == NUM { return a(s) == a(t) && b(s) == b(t); }
+    if counted(s) { return a(s) == a(t) && alike(b(s), b(t)); }
+    kind(s) == HELD || b(s) == b(t)
+}
+
+pub fn show(s: i64) {
+    let k: i64 = kind(s);
+    if k == HELD { say("HELD"); return; }
+    if k == ONE { say("ONE of "); num(b(s)); return; }
+    if k == BITS { say("BITS "); num(b(s)); return; }
+    if k == NUM { say("NUM "); num(a(s)); say(".."); num(b(s)); return; }
+    if k == SEQ { say("SEQ of "); num(a(s)); say(" from "); show(b(s)); return; }
+    if k == SMALL { say("SMALL, at most "); num(a(s)); say(" of "); show(b(s)); return; }
+    let mut i: i64 = 0;
+    if b(s) == 0 { say("the empty function"); }
+    // Neighbours that are alike are counted.
+    while i < b(s) {
+        let mut n: i64 = 1;
+        while i + n < b(s) && alike(part(s, i), part(s, i + n)) { n = n + 1; }
+        if i > 0 { say(", "); }
+        num(n); say(" x ");
+        let inner: bool = kind(part(s, i)) == FCN;
+        if inner { say("("); }
+        show(part(s, i));
+        if inner { say(")"); }
+        i = i + n;
+    }
+}

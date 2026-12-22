@@ -1,0 +1,566 @@
+// Tests of the code generator. test/engine.py builds it, runs each check and says what they are for.
+//
+//     engine CHECK [FIRST COUNT]     prints one line, and exits with 0 when the check holds
+
+mod mem;
+mod lex;
+mod parse;
+mod resolve;
+mod value;
+mod eval;
+mod ctx;
+mod tape;
+mod x64;
+mod link;
+mod visit;
+mod random;
+mod programs;
+mod lookups;
+mod shapes;
+use mem.{ld, st, ldb, grab, say, num, ch, quit};
+use tape.{int, emit};
+
+static mut C: i64 = 0;
+
+fn failed(what: &str, x: i64) -> bool { say("FAILED: "); say(what); ch(32); num(x); ch(10); quit(1); false }
+
+// ---------- operations ----------
+
+const X: i64 = 1000; const Y: i64 = 1008; const R: i64 = 1016;     // words of the memory behind the context block
+
+// The function x (o) y, where o is an operation, or 100 + a condition for a test, or 200 + one for a branch.
+// form: 1 when x is known, 2 when y is.
+fn function_of(o: i64, form: i64, x: i64, y: i64) -> i64 {
+    tape.start();
+    let a: i64 = if (form & 1) != 0 { int(x) } else { emit(tape.LD, tape.B_CTX, 0, X) };
+    let b: i64 = if (form & 2) != 0 { int(y) } else { emit(tape.LD, tape.B_CTX, 0, Y) };
+    if o >= 200 {
+        let yes: i64 = tape.label();
+        emit(tape.ST, tape.B_CTX, int(1), R);
+        tape.branch(o - 200, a, b, yes);
+        emit(tape.ST, tape.B_CTX, int(0), R);
+        tape.here(yes);
+    } else {
+        let r: i64 = if o >= 100 { tape.test(o - 100, a, b) } else if o == tape.PICK { tape.pick(a, b, int(1311768467463790320)) }
+            else if o >= tape.LOW && o <= tape.COUNT { tape.one(o, a) } else { tape.two(o, a, b) };
+        emit(tape.ST, tape.B_CTX, r, R);
+    }
+    emit(tape.LEAVE, 0, 0, ctx.DONE);
+    x64.assemble()
+}
+fn expected(o: i64, x: i64, y: i64) -> i64 {
+    if o >= 100 { return if programs.true_when(o % 100, x, y) { 1 } else { 0 }; }
+    if o == tape.PICK { return if x != 0 { y } else { 1311768467463790320 }; }
+    programs.meaning(o, x, y)
+}
+
+// A field of a word, and the word with another value in it.
+fn fields() {
+    @unsafe {
+        random.begin(1);
+        let mut i: i64 = 0;
+        while i < 500 {
+            let width: i64 = 1 + random.below(64);
+            let shift: i64 = random.below(65 - width);
+            let x: i64 = random.number();
+            let y: i64 = random.number() & tape.ones(width);
+            x64.unseal(); x64.rewind();
+            tape.start();
+            let a: i64 = emit(tape.LD, tape.B_CTX, 0, X);
+            let b: i64 = tape.with_field(a, shift, width, emit(tape.LD, tape.B_CTX, 0, Y));
+            emit(tape.ST, tape.B_CTX, tape.field(a, shift, width), R);
+            emit(tape.ST, tape.B_CTX, b, R + 8);
+            emit(tape.LEAVE, 0, 0, ctx.DONE);
+            let code: i64 = x64.assemble();
+            x64.seal();
+            st(C + X, x); st(C + Y, y);
+            link.run(code, C);
+            let mut k: i64 = 0;
+            while k < 64 {
+                let inside: bool = k >= shift && k < shift + width;
+                let got: i64 = (ld(C + R + 8) >> k) & 1;
+                if got != (if inside { (y >> (k - shift)) & 1 } else { (x >> k) & 1 }) { failed("with_field", i); }
+                if ((ld(C + R) >> k) & 1) != (if k < width { (x >> (k + shift)) & 1 } else { 0 }) { failed("field", i); }
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn operations() {
+    @unsafe {
+        let mut done: i64 = 0;
+        let mut k: i64 = 0;
+        while k < 33 {
+            // 13 operations, then a test and a branch for each of the ten conditions
+            let o: i64 = if k < 13 { tape.ADD + k } else if k < 23 { 100 + random.condition(k - 13) } else { 200 + random.condition(k - 23) };
+            let shift: bool = o == tape.SHL || o == tape.SHR;
+            let mut i: i64 = 0;
+            while i < random.EDGES * random.EDGES {
+                let x: i64 = random.edge(i / random.EDGES);
+                let y: i64 = if shift { random.edge(i % random.EDGES) & 63 } else { random.edge(i % random.EDGES) };
+                let mut form: i64 = 0;
+                x64.unseal(); x64.rewind();
+                let codes: i64 = C + 1100;
+                while form < 4 { st(codes + form * 8, function_of(o, form, x, y)); form = form + 1; }
+                x64.seal();
+                form = 0;
+                while form < 4 {
+                    st(C + X, x); st(C + Y, y);
+                    link.run(ld(codes + form * 8), C);
+                    if ld(C + R) != expected(o, x, y) { say("operation "); num(o); say(" form "); num(form); say(" of "); num(x); say(" and "); num(y); say(" gives "); num(ld(C + R)); ch(10); quit(1); }
+                    done = done + 1;
+                    form = form + 1;
+                }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        fields();
+        num(done); say(" results of single operations\n");
+    }
+}
+
+fn random_programs(first: i64, count: i64) {
+    let mut i: i64 = first;
+    while i < first + count { if !programs.agree(i) { failed("random program", i); } i = i + 1; }
+    num(count); say(" random programs, with "); num(@unsafe { programs.CALLS }); say(" calls, "); num(@unsafe { programs.LOOPS });
+    say(" loops and "); num(@unsafe { x64.SPILLS }); say(" values without a register\n");
+}
+
+// ---------- calls into Blood ----------
+
+static mut SCRATCH: i64 = 0;
+// Puts three words into scratch memory, as a helper on values does, and stores them as a tuple.
+fn store3(a: i64, b: i64, c: i64) -> i64 {
+    @unsafe {
+        let p: i64 = ld(C + ctx.SCRATCH);
+        st(C + ctx.SCRATCH, p + 24);
+        st(p, a); st(p + 8, b); st(p + 16, c);
+        let t: i64 = value.top();
+        value.push_word(ld(p)); value.push_word(ld(p + 8)); value.push_word(ld(p + 16));
+        value.make(value.TUP, t)
+    }
+}
+
+// A million calls with values alive across each, while the value store grows and moves.
+fn calls() {
+    @unsafe {
+        x64.CHECK_STACK = true;
+        let f: i64 = grab(2);
+        *(f as usize as *mut fn(i64, i64, i64) -> i64) = store3;
+        let n: i64 = 1000000;
+        let area: i64 = mem.pages(4096);
+        st(C + ctx.SCRATCH, area); st(C + ctx.ROWS, value.ROWS);
+        x64.unseal(); x64.rewind();
+        tape.start();
+        let scratch: i64 = emit(tape.LD, tape.B_CTX, 0, ctx.SCRATCH);
+        let k1: i64 = tape.two(tape.ADD, scratch, int(1)); let k2: i64 = tape.two(tape.MUL, scratch, int(3));
+        let k3: i64 = tape.two(tape.XOR, scratch, int(255)); let k4: i64 = tape.two(tape.SHR, scratch, int(3));
+        let i: i64 = emit(tape.CELL, int(0), 0, 0);
+        let s: i64 = emit(tape.CELL, int(0), 0, 0);
+        let top: i64 = tape.label(); let end: i64 = tape.label(); let bad: i64 = tape.label();
+        tape.loop_here(top);
+        tape.branch(tape.GE, i, int(n), end);
+        let a: i64 = tape.two(tape.SHL, i, int(6));
+        let b: i64 = tape.two(tape.SHL, tape.two(tape.AND, i, int(1023)), int(6));
+        let v: i64 = tape.call(ld(f), a, b, int(6400), 0, 0);
+        // The rows may have moved, so their address is read after the call.
+        let rows: i64 = emit(tape.AT, tape.load(tape.B_CTX, ctx.ROWS), 0, 0);
+        let row: i64 = tape.two(tape.ADD, rows, tape.two(tape.SHL, tape.two(tape.SHR, v, int(6)), int(3)));
+        tape.branch(tape.NE, emit(tape.AT, row, 0, 16), a, bad);
+        tape.branch(tape.NE, emit(tape.AT, row, 0, 24), b, bad);
+        emit(tape.SET, s, tape.two(tape.ADD, s, v), 0);
+        emit(tape.ST, tape.B_CTX, scratch, ctx.SCRATCH);
+        emit(tape.SET, i, tape.two(tape.ADD, i, int(1)), 0);
+        tape.jump(top);
+        tape.here(end);
+        emit(tape.ST, tape.B_CTX, tape.two(tape.ADD, tape.two(tape.ADD, k1, k2), tape.two(tape.ADD, k3, k4)), X);
+        emit(tape.ST, tape.B_CTX, s, Y);
+        emit(tape.LEAVE, 0, 0, ctx.DONE);
+        tape.here(bad);
+        emit(tape.LEAVE, 0, 0, ctx.CHECK);
+        let code: i64 = x64.assemble();
+        x64.seal();
+        let before: i64 = ld(value.ROWS);
+        if link.run(code, C) != ctx.DONE { failed("a stored value", ld(C + ctx.SCRATCH)); }
+        if ld(C + X) != area + 1 + area * 3 + (area ^ 255) + (area >> 3) { failed("a value kept across the calls", ld(C + X)); }
+        if ld(C + ctx.SCRATCH) != area { failed("scratch memory", ld(C + ctx.SCRATCH) - area); }
+        if ld(value.ROWS) == before { failed("the store did not move", 0); }
+        let mut sum: i64 = 0;
+        let mut j: i64 = 0;
+        while j < n { sum = sum + store3(j * 64, (j & 1023) * 64, 6400); st(C + ctx.SCRATCH, area); j = j + 1; }
+        if sum != ld(C + Y) { failed("the sum of the results", ld(C + Y)); }
+        num(n); say(" calls, and the value store moved\n");
+    }
+}
+
+// ---------- leaving ----------
+
+fn deep(x: i64, d: i64) -> i64 {
+    if d == 0 { if x % 3 == 0 { link.leave(); } return x; }
+    let r: i64 = deep(x, d - 1);
+    @unsafe { mem.stb(C + 1500 + d, r); }
+    r + 1
+}
+fn helper(x: i64) -> i64 { deep(x, x & 15) }
+static mut INNER: i64 = 0;
+// A second run inside the first with the same context block, as a drain does it. Then the outer one may be left.
+fn nested(x: i64) -> i64 {
+    @unsafe {
+        let r: i64 = link.run(INNER, C);
+        if x % 5 == 0 { link.leave(); }
+        r * 1000 + (if r == ctx.DONE { ld(C + R) - x } else { 0 })
+    }
+}
+
+fn caller(target: i64) -> i64 {
+    tape.start();
+    let x: i64 = emit(tape.LD, tape.B_CTX, 0, X);
+    let a: i64 = tape.two(tape.MUL, x, int(7));
+    let b: i64 = tape.two(tape.XOR, x, int(21));
+    let r: i64 = tape.call(target, x, 0, 0, 0, 0);
+    emit(tape.ST, tape.B_CTX, tape.two(tape.ADD, r, tape.two(tape.SUB, a, b)), R + 8);
+    emit(tape.ST, tape.B_CTX, r, R);
+    emit(tape.LEAVE, 0, 0, ctx.DONE);
+    x64.assemble()
+}
+
+// A helper that gives up under up to 15 calls, alone and in a run inside another run.
+fn leaving() {
+    @unsafe {
+        x64.CHECK_STACK = true;
+        let f: i64 = grab(4);
+        *(f as usize as *mut fn(i64) -> i64) = helper;
+        *((f + 16) as usize as *mut fn(i64) -> i64) = nested;
+        x64.unseal(); x64.rewind();
+        INNER = caller(ld(f));
+        let outer: i64 = caller(ld(f + 16));
+        x64.seal();
+        let n: i64 = 1000000;
+        let mut left: i64 = 0;
+        let mut x: i64 = 0;
+        while x < n {
+            st(C + X, x);
+            let r: i64 = link.run(INNER, C);
+            let gives_up: bool = x % 3 == 0;
+            if (r == ctx.ASK) != gives_up { failed("the exit for", x); }
+            if gives_up { left = left + 1; }
+            else if ld(C + R) != x + (x & 15) || ld(C + R + 8) != x + (x & 15) + x * 7 - (x ^ 21) { failed("the result for", x); }
+            let r2: i64 = link.run(outer, C);
+            if (r2 == ctx.ASK) != (x % 5 == 0) { failed("the exit around it for", x); }
+            if r2 == ctx.DONE && ld(C + R) != (if gives_up { ctx.ASK * 1000 } else { x & 15 }) { failed("the result around it for", x); }
+            x = x + 1;
+        }
+        num(left); say(" of "); num(n); say(" calls left half-way, and as many inside another run\n");
+    }
+}
+
+// ---------- closed parts ----------
+
+fn prim(p: i64, a: i64, b: i64) -> i64 {
+    let list: i64 = grab(2);
+    st(list, a); st(list + 8, b);
+    parse.new_node(parse.R_PRIM, 0, p, list, 0, if b == 0 { 1 } else { 2 })
+}
+fn number_node(x: i64) -> i64 { parse.new_node(parse.N_INT, 0, x, 0, 0, 0) }
+fn seven() -> i64 { let list: i64 = grab(1); st(list, number_node(7)); parse.new_node(parse.N_TUP, 0, 0, list, 0, 1) }
+
+fn closed() {
+    @unsafe {
+        let fine: i64 = prim(resolve.P_MUL, number_node(6), number_node(7));
+        let nat: i64 = prim(resolve.P_NAT, 0, 0);
+        st(nat + 32, 0);
+        let fails: i64 = prim(resolve.P_DIV, number_node(1), number_node(0));
+        let prints: i64 = prim(resolve.P_PRINTT, number_node(8), 0);
+        let text: i64 = prim(resolve.P_TOSTRING, seven(), 0);
+        // The same failure one call down
+        let d: i64 = grab(16);
+        st(d + resolve.F_BODY, fails);
+        let below: i64 = parse.new_node(parse.R_CALL, 0, d, 0, 0, 0);
+        let lazy: i64 = failing_filter();
+        let now: i64 = grab(1);
+        let then: i64 = grab(1);
+        eval.CUR = now; eval.NXT = then;
+        let ranks: i64 = lex.ranks();
+        let out: i64 = mem.place();
+        let mut i: i64 = 0;
+        while i < 100000 {
+            if link.closed(fine, 0) != value.int(42) { failed("6 * 7", i); }
+            if link.closed(nat, 0) != value.NAT { failed("Nat", i); }
+            if link.closed(fails, 0) != value.NONE { failed("1 \\div 0", i); }
+            if link.closed(below, 0) != value.NONE { failed("a definition that fails", i); }
+            if link.closed(prints, 0) != value.NONE { failed("PrintT", i); }
+            if link.closed(text, 0) != value.NONE { failed("ToString of something new", i); }
+            if link.closed(lazy, 0) != value.NONE { failed("a lazy set that fails", i); }
+            if eval.CUR != now || eval.NXT != then { failed("the evaluator reads another state after it was left", i); }
+            i = i + 1;
+        }
+        if eval.depth() != 0 { failed("the calls that were left still count", eval.depth()); }
+        if lex.ranks() != ranks { failed("a string that was met is still known", lex.ranks()); }
+        if mem.place() != out { failed("something was written", mem.place() - out); }
+        // Once a string has been met it is like any other.
+        let s: i64 = eval.eval(text, 0);
+        if link.closed(text, 0) != s { failed("ToString of something known", 0); }
+        num(i * 7); say(" closed parts, five of seven given up\n");
+    }
+}
+
+// ---------- the output of a search that starts again ----------
+
+// Writes n numbered lines, some of them through a held buffer that is cut again.
+// {x \in SUBSET {1} : 1 \div 0 = 0}, which fails while its members are worked out.
+fn failing_filter() -> i64 {
+    let list: i64 = grab(1);
+    st(list, number_node(1));
+    let ones: i64 = parse.new_node(parse.N_ENUM, 0, 0, list, 0, 1);
+    let bound: i64 = grab(4);
+    st(bound, 0); st(bound + 8, prim(resolve.P_SUBSET, ones, 0)); st(bound + 16, 1); st(bound + 24, lex.name("x"));
+    let bounds: i64 = grab(1);
+    st(bounds, bound);
+    parse.new_node(parse.N_FILTER, 0, prim(resolve.P_DIV, number_node(1), number_node(0)), bounds, 0, 1)
+}
+
+// ---------- sharing ----------
+
+fn same_value(x: i64) -> i64 { x }
+fn count_up(x: i64) -> i64 { st(@unsafe { C } + X, ld(@unsafe { C } + X) + x); 0 }
+
+// What may be shared across labels, calls and moves of a base. The random programs do not make these.
+fn sharing() {
+    @unsafe {
+        // Jumps to the head of a loop with a call in it, past a value that the loop makes again.
+        let f: i64 = grab(2);
+        *(f as usize as *mut fn(i64) -> i64) = same_value;
+        x64.unseal(); x64.rewind(); tape.start();
+        let skip: i64 = emit(tape.LD, tape.B_CTX, 0, X);
+        let y: i64 = emit(tape.LD, tape.B_CTX, 0, Y);
+        let rounds: i64 = emit(tape.CELL, int(0), 0, 0);
+        let sum: i64 = emit(tape.CELL, int(0), 0, 0);
+        let top: i64 = tape.label();
+        let done: i64 = tape.label();
+        tape.branch(tape.EQ, skip, int(0), top);
+        emit(tape.ST, tape.B_CTX, tape.two(tape.ADD, y, int(100)), R);
+        tape.loop_here(top);
+        tape.branch(tape.GE, rounds, int(2), done);
+        let r: i64 = tape.call(ld(f), tape.two(tape.ADD, y, int(100)), 0, 0, 0, 0);
+        emit(tape.SET, sum, tape.two(tape.ADD, sum, r), 0);
+        emit(tape.SET, rounds, tape.two(tape.ADD, rounds, int(1)), 0);
+        tape.jump(top);
+        tape.here(done);
+        emit(tape.ST, tape.B_CTX, sum, R);
+        emit(tape.LEAVE, 0, 0, ctx.DONE);
+        let first: i64 = x64.assemble();
+        x64.seal();
+        let mut i: i64 = 0;
+        while i < 2 {
+            st(C + X, i); st(C + Y, 42); st(C + R, 0);
+            link.run(first, C);
+            if ld(C + R) != 284 { failed("a value that a jump into a loop skipped", ld(C + R)); }
+            i = i + 1;
+        }
+        // Reads the first word of five sources: one, one after a move of the base, and three in a loop.
+        let words: i64 = grab(8);
+        i = 0;
+        while i < 5 { st(words + i * 8, 1 << (i * 8)); i = i + 1; }
+        x64.unseal(); x64.rewind(); tape.start();
+        let one: i64 = tape.load(tape.B_STATE, 0);
+        emit(tape.BUMP, tape.B_STATE, 0, 8);
+        let total: i64 = emit(tape.CELL, tape.two(tape.ADD, one, tape.load(tape.B_STATE, 0)), 0, 0);
+        let left: i64 = emit(tape.CELL, int(3), 0, 0);
+        let again: i64 = tape.label();
+        tape.loop_here(again);
+        emit(tape.BUMP, tape.B_STATE, 0, 8);
+        emit(tape.SET, total, tape.two(tape.ADD, total, tape.load(tape.B_STATE, 0)), 0);
+        emit(tape.SET, left, tape.two(tape.SUB, left, int(1)), 0);
+        tape.branch(tape.NE, left, int(0), again);
+        emit(tape.ST, tape.B_CTX, total, R);
+        emit(tape.LEAVE, 0, 0, ctx.DONE);
+        let second: i64 = x64.assemble();
+        x64.seal();
+        st(C + ctx.STATE, words);
+        link.run(second, C);
+        if ld(C + R) != 4311810305 { failed("a word read from a base that has moved", ld(C + R)); }
+        // An address and its scaled index that are compared with 0 before the address is used. The code for an address
+        // works out the parts by itself, and a comparison must not take them for something else.
+        x64.unseal(); x64.rewind(); tape.start();
+        let base: i64 = emit(tape.LD, tape.B_CTX, 0, X);
+        let index: i64 = tape.two(tape.SHL, emit(tape.LD, tape.B_CTX, 0, Y), int(3));
+        let place: i64 = tape.two(tape.ADD, base, index);
+        let nowhere: i64 = tape.label();
+        let found: i64 = emit(tape.CELL, int(0), 0, 0);
+        let zero: i64 = tape.test(tape.EQ, index, int(0));
+        tape.branch(tape.EQ, place, int(0), nowhere);
+        emit(tape.SET, found, tape.two(tape.ADD, emit(tape.AT, place, 0, 0), zero), 0);
+        tape.here(nowhere);
+        // The other way round: a distance in bytes made by AND, used in an address and then compared with 0.
+        let past: i64 = tape.label();
+        let bytes: i64 = tape.two(tape.AND, index, int(56));
+        let word: i64 = emit(tape.AT, tape.two(tape.ADD, base, bytes), 0, 0);
+        emit(tape.SET, found, tape.two(tape.ADD, found, word), 0);
+        tape.branch(tape.EQ, bytes, int(0), past);
+        emit(tape.SET, found, tape.two(tape.ADD, found, int(1)), 0);
+        tape.here(past);
+        emit(tape.ST, tape.B_CTX, found, R);
+        emit(tape.LEAVE, 0, 0, ctx.DONE);
+        let third: i64 = x64.assemble();
+        x64.seal();
+        i = 0;
+        while i < 5 {
+            st(C + X, words); st(C + Y, i); st(C + R, 0);
+            link.run(third, C);
+            let want: i64 = 2 * ld(words + i * 8) + 1;
+            if ld(C + R) != want { failed("an address that was compared with 0 first, word", i); }
+            i = i + 1;
+        }
+        // A word of the context block that a call in a loop changes, loaded before the loop and in it.
+        let g: i64 = grab(2);
+        *(g as usize as *mut fn(i64) -> i64) = count_up;
+        x64.unseal(); x64.rewind(); tape.start();
+        let sum3: i64 = emit(tape.CELL, tape.load(tape.B_CTX, X), 0, 0);
+        let left3: i64 = emit(tape.CELL, int(3), 0, 0);
+        let round: i64 = tape.label();
+        tape.inner_loop_here(round);
+        emit(tape.SET, sum3, tape.two(tape.ADD, sum3, tape.load(tape.B_CTX, X)), 0);
+        tape.call(ld(g), int(1), 0, 0, 0, 0);
+        emit(tape.SET, left3, tape.two(tape.SUB, left3, int(1)), 0);
+        tape.branch(tape.NE, left3, int(0), round);
+        emit(tape.ST, tape.B_CTX, sum3, R);
+        emit(tape.LEAVE, 0, 0, ctx.DONE);
+        let fourth: i64 = x64.assemble();
+        x64.seal();
+        st(C + X, 10); st(C + R, 0);
+        link.run(fourth, C);
+        if ld(C + R) != 43 { failed("a word that a call in an inner loop changes", ld(C + R)); }
+        // A test that a branch then compares with 0, for every condition and both ways.
+        let mut k: i64 = 0;
+        while k < 20 {
+            let cond: i64 = random.condition(k / 2);
+            x64.unseal(); x64.rewind(); tape.start();
+            let p: i64 = emit(tape.LD, tape.B_CTX, 0, X);
+            let q: i64 = emit(tape.LD, tape.B_CTX, 0, Y);
+            let taken: i64 = tape.label();
+            emit(tape.ST, tape.B_CTX, int(1), R);
+            tape.branch(if k % 2 == 0 { tape.EQ } else { tape.NE }, tape.test(cond, p, q), int(0), taken);
+            emit(tape.ST, tape.B_CTX, int(0), R);
+            tape.here(taken);
+            emit(tape.LEAVE, 0, 0, ctx.DONE);
+            let fifth: i64 = x64.assemble();
+            x64.seal();
+            i = 0;
+            while i < 9 {
+                let x: i64 = i / 3 - 1; let y: i64 = i % 3 - 1;
+                st(C + X, x); st(C + Y, y);
+                link.run(fifth, C);
+                if (ld(C + R) == 1) != (programs.true_when(cond, x, y) == (k % 2 == 1)) { failed("a branch on a test, condition", cond); }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        // Picking 0 or 1 on a 1-bit test vs a non-1-bit AND result.
+        x64.unseal(); x64.rewind(); tape.start();
+        let px: i64 = emit(tape.LD, tape.B_CTX, 0, X);
+        let py: i64 = emit(tape.LD, tape.B_CTX, 0, Y);
+        let t: i64 = tape.test(tape.EQ, px, py);
+        emit(tape.ST, tape.B_CTX, tape.pick(t, int(1), int(0)), R);
+        emit(tape.ST, tape.B_CTX, tape.pick(t, int(0), int(1)), R + 8);
+        emit(tape.ST, tape.B_CTX, tape.pick(tape.two(tape.AND, px, int(2)), int(1), int(0)), R + 16);
+        emit(tape.LEAVE, 0, 0, ctx.DONE);
+        let sixth: i64 = x64.assemble();
+        x64.seal();
+        st(C + X, 2); st(C + Y, 2); link.run(sixth, C);
+        if ld(C + R) != 1 || ld(C + R + 8) != 0 || ld(C + R + 16) != 1 { failed("pick on bit or AND, equal", ld(C + R + 16)); }
+        st(C + X, 2); st(C + Y, 3); link.run(sixth, C);
+        if ld(C + R) != 0 || ld(C + R + 8) != 1 || ld(C + R + 16) != 1 { failed("pick on bit or AND, unequal", ld(C + R + 8)); }
+        say("values passed by a jump into a loop, words that move or change, addresses compared with 0, and branches on tests\n");
+    }
+}
+
+fn lines(n: i64) {
+    let mut i: i64 = 0;
+    while i < n {
+        let m: i64 = mem.hold();
+        say("never written");
+        mem.out_cut(m);
+        mem.release();
+        say("line "); num(i); ch(10);
+        i = i + 1;
+    }
+}
+fn output() {
+    say("before\n");
+    let p: i64 = mem.place();
+    lines(3000);
+    mem.again(p);
+    lines(20000);
+    mem.again(p);
+    lines(1000);
+    mem.again(p);
+    lines(20001);
+    say("after\n");
+}
+
+fn find(text: i64, s: &str) -> bool {
+    let q: i64 = mem.keep(s);
+    let mut i: i64 = 0;
+    while i <= str_len(s) { if ldb(text + i) != ldb(q + i) { return false; } i = i + 1; }
+    true
+}
+fn argument(i: i32, otherwise: i64) -> i64 {
+    if i >= args_count() { return otherwise; }
+    let p: i64 = mem.keep(args_get(i));
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while ldb(p + k) != 0 { n = n * 10 + ldb(p + k) - 48; k = k + 1; }
+    n
+}
+
+fn main() -> i32 {
+    if args_count() < 2 { say("usage: engine CHECK [FIRST COUNT]\n"); quit(2); }
+    let check: i64 = mem.keep(args_get(1));
+    let first: i64 = argument(2, 1);
+    let count: i64 = argument(3, 1000);
+    mem.deep_stack();
+    lex.setup(); parse.setup(); resolve.setup(); value.setup(); eval.setup(); tape.setup(); x64.setup();
+    if !link.setup() { failed("this processor has no BMI2 or POPCNT", 0); }
+    @unsafe { C = grab(256); }
+    if find(check, "operations") { operations(); }
+    else if find(check, "programs") { random_programs(first, count); }
+    else if find(check, "sharing") { sharing(); }
+    else if find(check, "calls") { calls(); }
+    else if find(check, "leaving") { leaving(); }
+    else if find(check, "closed") { closed(); }
+    else if find(check, "output") { output(); }
+    else if find(check, "shapes") {
+        let r: i64 = shapes.rule();
+        if r != 0 { failed("rule", r); }
+        let mut i: i64 = first;
+        while i < first + count { if !shapes.agree(i) { failed("random shape", i); } i = i + 1; }
+        num(count); say(" random shapes, and the rules one by one\n");
+    }
+    else if find(check, "lookups") {
+        // Every set of abilities with every kind of table, and then runs in which the table grows.
+        let mut i: i64 = first;
+        let mut runs: i64 = 0;
+        while i < first + count {
+            let can: i64 = i % 32;
+            if !lookups.agree(i, 1, visit.STATES, can, 12, 700) { failed("states in the slots, run", i); }
+            if !lookups.agree(i, 1 + i / 32 % 3, visit.NUMBERS, can + (if i / 96 % 2 == 1 { visit.EDGES } else { 0 }), 12, 700) { failed("numbers in the slots, run", i); }
+            if !lookups.agree_with_keys(i, 1 + i / 32 % 3, can, 12, 700) { failed("keys, run", i); }
+            runs = runs + 3;
+            i = i + 1;
+        }
+        if first == 1 {
+            if !lookups.agree(1, 1, visit.STATES, 0, 1500, 390000) || !lookups.agree(2, 3, visit.NUMBERS, 2, 1500, 390000) || !lookups.agree_with_keys(3, 3, 2, 1500, 390000) { failed("a table that grows", 0); }
+            let more: i64 = lookups.corners();
+            if more == 0 { failed("the corners of the table", 0); }
+            runs = runs + 3 + more;
+        }
+        num(runs); say(" runs of the lookup: "); lookups.say_exits(); ch(10);
+    }
+    else if find(check, "full") { lookups.full(); }
+    else { failed("no such check", 0); }
+    quit(0);
+    0
+}

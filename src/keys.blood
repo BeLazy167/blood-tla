@@ -1,0 +1,1667 @@
+// Keys: what stands for a state in the table when the config has a VIEW or SYMMETRY. Section 15 of docs/engine.md.
+//
+// The keyer is generated code that works out the key words of the entries after they were made and before they are looked up.
+// There are three ways to a key:
+//   VIEWED  the value of the VIEW in a shape of its own. code.blood compiles it, and whatever it cannot do a helper does.
+//   IMAGES  the lowest image of the state's words under all permutations, put together from tables. Any order will do, because
+//           the permutations form a group: two states have the same images or none in common.
+//   WHOLE   a helper works out the key as search.blood does. For a VIEW of the lowest image TLC's own order counts, and
+//           for maps without an inverse too.
+// An entry whose key fails, or would compare values that TLC cannot compare, goes to the evaluator.
+
+mod mem;
+mod ctx;
+mod lex;
+mod value;
+mod eval;
+mod search;
+mod sym;
+mod shape;
+mod tape;
+mod x64;
+mod link;
+mod visit;
+use mem.{ld, st, grab, arr, cnt, at, add};
+use value.{kind_of, size, elem, lazy};
+use shape.{kind, part, bits};
+use tape.{int, two, emit, branch, here, label};
+
+const VIEWED: i64 = 1; const IMAGES: i64 = 2; const WHOLE: i64 = 3;
+static mut WAY: i64 = 0;
+pub static mut K: i64 = 0;                      // words of a key, 0 when the state itself is the key
+pub static mut BY_HELPER: bool = false;         // for tests: never the first two ways
+pub static mut CALLS: i64 = 0;                  // how often a helper worked out a whole key
+pub static mut MAKING: i64 = 0;                 // nanoseconds that the tables took
+
+fn nothing() -> i64 { 0 }
+// What code.blood gives: the shape of the VIEW, or 0; and operations that put the words of the VIEW of the state at ENTRY into
+// WORDS, in the shape ROOT. They go to OTHERWISE where they cannot. VIEW returns 0 when they always go there.
+pub static mut VIEW_SHAPE: fn() -> i64 = nothing;
+pub static mut VIEW: fn() -> i64 = nothing;
+pub static mut VIEW_ASKS: fn() -> i64 = nothing;     // the code behind it that counts its asks and goes to OTHERWISE
+pub static mut ROOT: i64 = 0;
+pub static mut ENTRY: i64 = 0;
+pub static mut WORDS: i64 = 0;
+pub static mut OTHERWISE: i64 = 0;
+
+static mut C: i64 = 0;          // the context block
+static mut W: i64 = 0;          // words of a state
+static mut STATE: i64 = 0;      // the shapes of the variables,
+static mut KEY: i64 = 0;        // and of the same in the lowest image
+static mut VARS: i64 = 0;
+
+pub fn setup(context: i64) { @unsafe { C = context; VIEW_SHAPE = nothing; VIEW = nothing; VIEW_ASKS = nothing; LEARNED = arr(0); } }
+
+// ---------- shapes that every permutation leaves as they are ----------
+
+fn held() -> i64 { shape.held() }
+fn or_held(s: i64) -> i64 { if s == 0 { shape.held() } else { s } }
+
+// The shape for the images of the values of a shape.
+fn image_of(s: i64, m: i64) -> i64 {
+    let k: i64 = kind(s);
+    if k == shape.ONE { return shape.one(sym.image(shape.a(s), m)); }
+    if k == shape.BITS { return or_held(shape.subset(sym.image(shape.a(s), m))); }
+    if k == shape.SEQ { return or_held(shape.sequence(shape.a(s), image_of(shape.b(s), m))); }
+    if k == shape.SMALL { return or_held(shape.small(shape.a(s), image_of(shape.b(s), m))); }
+    if k != shape.FCN { return shape.copy(s); }
+    let n: i64 = shape.b(s);
+    let domain: i64 = sym.image(shape.a(s), m);
+    let parts: i64 = grab(n + 1);
+    let mut i: i64 = 0;
+    while i < n { st(parts + place_of(domain, sym.image(elem(shape.a(s), i), m)) * 8, image_of(part(s, i), m)); i = i + 1; }
+    shape.record(domain, parts)
+}
+fn place_of(list: i64, v: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < size(list) { if elem(list, i) == v { return i; } i = i + 1; }
+    -1
+}
+
+fn most(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn least(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+// A shape that has room for the values of both.
+fn both(s: i64, t: i64) -> i64 { if alike(s, t) { s } else { shape.as_often(joined(s, t), s, t) } }
+fn joined(s: i64, t: i64) -> i64 {
+    let k: i64 = kind(s);
+    if k == kind(t) {
+        if k == shape.NUM { return shape.number(least(shape.a(s), shape.a(t)), most(shape.b(s), shape.b(t))); }
+        if k == shape.ONE || k == shape.BITS {
+            let list: i64 = shape.joined(shape.a(s), shape.a(t), shape.LONGEST_LIST);
+            return if list == 0 { held() } else if k == shape.ONE { shape.one(list) } else { or_held(shape.subset(list)) };
+        }
+        if k == shape.SEQ { return or_held(shape.sequence(most(shape.a(s), shape.a(t)), both(shape.b(s), shape.b(t)))); }
+        if k == shape.SMALL { return or_held(shape.small(most(shape.a(s), shape.a(t)), both(shape.b(s), shape.b(t)))); }
+        if k == shape.FCN && shape.a(s) == shape.a(t) {
+            let parts: i64 = grab(shape.b(s) + 1);
+            let mut i: i64 = 0;
+            while i < shape.b(s) { st(parts + i * 8, both(part(s, i), part(t, i))); i = i + 1; }
+            return shape.record(shape.a(s), parts);
+        }
+        return held();
+    }
+    if k == shape.ONE { return with_values(t, shape.a(s)); }
+    if kind(t) == shape.ONE { with_values(s, shape.a(t)) } else { held() }
+}
+fn with_values(s: i64, list: i64) -> i64 {
+    let mut r: i64 = s;
+    let mut i: i64 = 0;
+    while i < size(list) && kind(r) != shape.HELD { r = with_value(r, elem(list, i)); i = i + 1; }
+    r
+}
+fn with_value(s: i64, v: i64) -> i64 {
+    let k: i64 = kind(s);
+    let mut i: i64 = 0;
+    if lazy(v) || k == shape.HELD { return held(); }
+    if k == shape.ONE { return both(s, shape.one(value.make1(value.SET, v))); }
+    if k == shape.NUM && kind_of(v) == value.INT { return both(s, shape.number(value.load(v), value.load(v))); }
+    if k == shape.BITS && kind_of(v) == value.SET { return both(s, or_held(shape.subset(v))); }
+    if k == shape.SEQ && kind_of(v) == value.TUP || k == shape.SMALL && kind_of(v) == value.SET {
+        let mut e: i64 = shape.b(s);
+        while i < size(v) { e = with_value(e, elem(v, i)); i = i + 1; }
+        let n: i64 = most(shape.a(s), size(v));
+        return or_held(if k == shape.SEQ { shape.sequence(n, e) } else { shape.small(n, e) });
+    }
+    if k == shape.FCN && value.is_fcn(v) && value.length(v) == shape.b(s) {
+        let parts: i64 = grab(shape.b(s) + 1);
+        while i < shape.b(s) {
+            if value.argument(v, i) != elem(shape.a(s), i) { return held(); }
+            st(parts + i * 8, with_value(part(s, i), value.result(v, i)));
+            i = i + 1;
+        }
+        return shape.record(shape.a(s), parts);
+    }
+    held()
+}
+fn alike(s: i64, t: i64) -> bool {
+    let k: i64 = kind(s);
+    if k != kind(t) { return false; }
+    if k == shape.HELD { return true; }
+    if shape.a(s) != shape.a(t) { return false; }
+    if k == shape.SEQ || k == shape.SMALL { return alike(shape.b(s), shape.b(t)); }
+    if shape.b(s) != shape.b(t) { return false; }
+    let mut i: i64 = 0;
+    while k == shape.FCN && i < shape.b(s) { if !alike(part(s, i), part(t, i)) { return false; } i = i + 1; }
+    true
+}
+
+// Decides the way. With IMAGES it makes the shapes of the variables larger until each holds the images of its own values.
+pub fn choose(roots: i64, vars: i64) {
+    @unsafe {
+        WAY = 0; K = 0; VARS = vars; STATE = roots;
+        if !search.KEYED { return; }
+        WAY = if BY_HELPER || sym.ON && (!sym.EXACT || search.VIEW != 0) { WHOLE } else if sym.ON { IMAGES } else { VIEWED };
+        if WAY != IMAGES { return; }
+        let mut i: i64 = 0;
+        while i < vars {
+            let mut again: bool = true;
+            while again {
+                again = false;
+                let mut g: i64 = 0;
+                while g < cnt(sym.generators()) {
+                    let s: i64 = ld(roots + i * 8);
+                    let r: i64 = both(s, image_of(s, at(sym.generators(), g)));
+                    if !alike(r, s) { st(roots + i * 8, shape.copy(r)); again = true; }
+                    g = g + 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+}
+
+// ---------- the shape of a key ----------
+
+// Values of the VIEW that did not fit into the shape that code.blood gave it, from the searches so far.
+static mut LEARNED: i64 = 0;
+fn zero(p: i64, n: i64) { let mut i: i64 = 0; while i < n { st(p + i * 8, 0); i = i + 1; } }
+
+fn place_root(s: i64) -> i64 { let r: i64 = grab(1); st(r, s); shape.place(r, 1) }
+fn learn(s: i64) -> i64 {
+    @unsafe {
+        let mut r: i64 = s;
+        let mut i: i64 = 0;
+        while i < cnt(LEARNED) {
+            let words: i64 = grab(place_root(r));
+            let node: i64 = shape.encode(r, at(LEARNED, i), words);
+            if node == 0 { i = i + 1; } else { r = shape.widen(r, node, shape.refused_value()); }
+        }
+        r
+    }
+}
+
+// Called when the variables have their places and code.blood is ready. w: words of a state.
+pub fn settle(w: i64) {
+    @unsafe {
+        W = w;
+        if WAY == 0 { return; }
+        let from: i64 = mem.now();
+        if WAY == IMAGES && !make_tables() { WAY = WHOLE; }
+        if WAY != IMAGES {
+            let f: fn() -> i64 = VIEW_SHAPE;
+            let s: i64 = if WAY == VIEWED { f() } else { 0 };
+            if s == 0 { WAY = WHOLE; }
+            ROOT = if s == 0 { held() } else { learn(shape.copy(s)) };
+            K = place_root(ROOT);
+        }
+        MAKING = mem.now() - from;
+    }
+}
+
+fn key_of_entry(e: i64) -> i64 { e + @unsafe { W } * 8 + 8 }
+
+// Whether the keyer can give the key of a state that the evaluator has made. Where it does not ask, all images can be compared.
+pub fn by_tables() -> bool { @unsafe { WAY == IMAGES } }
+
+// Puts the key of a state that the evaluator has made into its entry. v is what search.key gave, row the state in plain
+// values. Returns false when the shape is too small, which will be larger in the next search.
+pub fn put(v: i64, row: i64, e: i64) -> bool {
+    @unsafe {
+        let to: i64 = key_of_entry(e);
+        if WAY == IMAGES { lowest(row, to); return true; }
+        zero(to, K);
+        if shape.encode(ROOT, v, to) == 0 { return true; }
+        add(LEARNED, v);
+        false
+    }
+}
+
+// ---------- the lowest image, value by value ----------
+
+static mut ORDER: i64 = 0;      // the key words that a permutation can change, the one that counts most first
+static mut MOVED: i64 = 0;      // how many
+static mut TRIED: i64 = 0;
+static mut SLICE_W: i64 = 0;    // canonical comparison order: (key word, bitmask) pairs
+static mut SLICE_M: i64 = 0;
+static mut SLICES: i64 = 0;
+
+// The same as the tables give, for the evaluator's states and for -compare.
+pub fn lowest(row: i64, best: i64) {
+    @unsafe {
+        let mut m: i64 = 0;
+        while m < sym.count() {
+            zero(TRIED, K);
+            let mut i: i64 = 0;
+            while i < VARS {
+                if shape.encode(ld(KEY + i * 8), sym.image(ld(row + i * 8), m), TRIED) != 0 { value.fail("unsupported: an image without a shape.", value.E_UNSUPPORTED); }
+                i = i + 1;
+            }
+            let mut below: bool = m == 0;
+            i = 0;
+            while i < SLICES && !below {
+                let w: i64 = at(SLICE_W, i);
+                let msk: i64 = at(SLICE_M, i);
+                let a: i64 = ld(TRIED + w * 8) & msk;
+                let b: i64 = ld(best + w * 8) & msk;
+                if a != b { below = tape.holds(tape.LTU, a, b); break; }
+                i = i + 1;
+            }
+            i = 0;
+            while below && i < K { st(best + i * 8, ld(TRIED + i * 8)); i = i + 1; }
+            m = m + 1;
+        }
+    }
+}
+
+// ---------- tables ----------
+
+// The leaves of all variables, by number: in the state, and in the key where the present map puts them.
+static mut FROM: i64 = 0; static mut TO: i64 = 0;
+static mut CHANGED: i64 = 0;    // by leaf: whether some map moves it or changes what is in it
+
+fn leaves_from(s: i64) {
+    let mut i: i64 = 0;
+    if kind(s) == shape.FCN { while i < shape.b(s) { leaves_from(part(s, i)); i = i + 1; } return; }
+    @unsafe { if bits(s) > 0 { add(FROM, s); } }
+}
+// The leaves of the key in the order of those that map m takes them from.
+fn leaves_to(s: i64, t: i64, m: i64) {
+    let mut i: i64 = 0;
+    if kind(s) == shape.FCN {
+        while i < shape.b(s) { leaves_to(part(s, i), part(t, place_of(shape.a(t), sym.image(elem(shape.a(s), i), m))), m); i = i + 1; }
+        return;
+    }
+    @unsafe { if bits(s) > 0 { add(TO, t); } }
+}
+fn go_to(m: i64) { @unsafe { mem.cut(TO, 0); let mut i: i64 = 0; while i < VARS { leaves_to(ld(STATE + i * 8), ld(KEY + i * 8), m); i = i + 1; } } }
+
+// A list has something in it that a map changes.
+fn is_touched(s: i64) -> bool {
+    let k: i64 = kind(s);
+    if k == shape.ONE || k == shape.BITS { return sym.touches(shape.a(s)); }
+    if k == shape.SEQ || k == shape.SMALL { return is_touched(shape.b(s)); }
+    k == shape.HELD
+}
+// What has no table of its own is held in the key: a set whose members a map puts in another order, and a sequence of anything
+// but members of a list or sets with few bits.
+fn is_row(s: i64) -> bool {
+    if kind(s) == shape.HELD { return true; }
+    if !is_touched(s) { return false; }
+    let e: i64 = if kind(s) == shape.SEQ { shape.b(s) } else { 0 };
+    kind(s) == shape.SMALL || e != 0 && kind(e) != shape.ONE && (kind(e) != shape.BITS || bits(e) >= MOST_BITS)
+}
+fn for_key(s: i64) -> i64 {
+    if is_row(s) { return held(); }
+    if kind(s) == shape.FCN { let mut i: i64 = 0; while i < shape.b(s) { shape.set_part(s, i, for_key(part(s, i))); i = i + 1; } }
+    s
+}
+
+// A piece is some bits of a state: [what, leaf, from, count]. A chunk is a row of pieces, and its bits together are the place in
+// a table: [first piece, pieces, word, shift, bits, key words that it goes to, where its first table is]. Elements of a sequence make a chunk
+// of their own, with how many of them are there above their bits.
+const COPY: i64 = 0;        // bits as they are, count of them from bit from of the leaf on
+const LISTED: i64 = 1;      // a ONE
+const MEMBERS: i64 = 2;     // count bits of a BITS
+const ELEMENTS: i64 = 3;    // count elements of a SEQ
+const PIECE: i64 = 4; const CHUNK: i64 = 9;
+static mut PIECES: i64 = 0;
+static mut CHUNKS: i64 = 0;
+// The leaves that are held values, or held only in the key: [leaf, table offset or -1 when fixed in place, key-word targets mask].
+const ROW_STEP: i64 = 3;
+static mut ROWS: i64 = 0;
+const MOST_BITS: i64 = 8;       // of a chunk
+const MOST_BYTES: i64 = 67108864;
+const FEW_BYTES: i64 = 524288;  // what fits into a fast cache
+const MOST_KEYS: i64 = 60;      // words
+const MAX_FAC: i64 = 4;         // independent quotient factors
+const MAX_FAC_MAPS: i64 = 2048;
+static mut TABLES: i64 = 0; static mut TABLE_BYTES: i64 = 0;
+static mut ZERO_ROW: i64 = 0; static mut WINNERS: i64 = 0;
+static mut FIRST_PASS: i64 = 0; static mut LAST_PASS: i64 = 0;
+static mut NFACTORS: i64 = 0;
+static mut LEAF_FAC: i64 = 0;       // by leaf: factor 0..NFACTORS-1, or -1 for trailing
+static mut COSETS: i64 = 0;         // by factor: arr of coset representative map ids
+static mut FAC_STRIDE: i64 = 0;     // by factor: byte stride in PROD
+static mut H_SIZE: i64 = 0;         // size of remaining subgroup H = intersection of kernels
+static mut PROD: i64 = 0;           // nmaps qwords: map offset (g * 8) for each factor tuple and h in H
+static mut FAC_ORDER: i64 = 0;      // by factor: arr of key words touched by that factor
+static mut FAC_WIN: i64 = 0;        // by factor: buffer of winning coset offsets (j * 8)
+static mut FAC_WCNT: i64 = 0;       // by factor: tape cell holding winning count * 8
+static mut TRAIL_ORDER: i64 = 0;    // arr of key words in the trailing stage
+
+fn chunk(c: i64, i: i64) -> i64 { @unsafe { at(CHUNKS, c * CHUNK + i) } }
+fn set_chunk(c: i64, i: i64, x: i64) { @unsafe { mem.put(CHUNKS, c * CHUNK + i, x); } }
+fn piece(p: i64, i: i64) -> i64 { @unsafe { at(PIECES, p * PIECE + i) } }
+fn from_leaf(l: i64) -> i64 { @unsafe { at(FROM, l) } }
+fn to_leaf(l: i64) -> i64 { @unsafe { at(TO, l) } }
+fn leaf_fac(l: i64) -> i64 { @unsafe { if LEAF_FAC == 0 { -1 } else { ld(LEAF_FAC + l * 8) } } }
+fn fac_maps(fac: i64) -> i64 { @unsafe { if fac < 0 { sym.count() } else { cnt(ld(COSETS + fac * 8)) } } }
+
+fn new_piece(what: i64, leaf: i64, from: i64, count: i64, word: i64, shift: i64, width: i64, apart: bool, limit: i64) {
+    @unsafe {
+        let fac: i64 = leaf_fac(leaf);
+        let n: i64 = cnt(CHUNKS) / CHUNK;
+        let last: i64 = n - 1;
+        let joins: bool = n > 0 && !apart && chunk(last, 2) == word && chunk(last, 3) + chunk(last, 4) == shift && chunk(last, 4) + width <= limit && chunk(last, 5) == 0 && chunk(last, 8) == fac;
+        add(PIECES, what); add(PIECES, leaf); add(PIECES, from); add(PIECES, count);
+        if joins { set_chunk(last, 1, chunk(last, 1) + 1); set_chunk(last, 4, chunk(last, 4) + width); return; }
+        add(CHUNKS, cnt(PIECES) / PIECE - 1); add(CHUNKS, 1); add(CHUNKS, word); add(CHUNKS, shift); add(CHUNKS, width);
+        // Nothing can join a chunk that stands apart, which a 1 says until its key words are known.
+        add(CHUNKS, if apart { 1 } else { 0 }); add(CHUNKS, 0); add(CHUNKS, 1); add(CHUNKS, fac);
+    }
+}
+// Bits that can be cut anywhere.
+fn cut_up(what: i64, leaf: i64, from: i64, n: i64, word: i64, shift: i64, limit: i64) {
+    @unsafe {
+        let mut done: i64 = 0;
+        while done < n {
+            let last: i64 = cnt(CHUNKS) / CHUNK - 1;
+            let next_to: bool = last >= 0 && chunk(last, 5) == 0 && chunk(last, 2) == word && chunk(last, 3) + chunk(last, 4) == shift + done;
+            let room: i64 = if next_to && chunk(last, 4) < limit { limit - chunk(last, 4) } else { limit };
+            let some: i64 = least(room, n - done);
+            new_piece(what, leaf, from + done, some, word, shift + done, some, false, limit);
+            done = done + some;
+        }
+    }
+}
+fn width_for(n: i64) -> i64 { shape.width(n + 1) }
+
+fn cut_leaf(l: i64, limit: i64) {
+    @unsafe {
+        let s: i64 = from_leaf(l);
+        let k: i64 = kind(s);
+        let mut i: i64 = 0;
+        if is_row(s) { add(ROWS, l); add(ROWS, -1); add(ROWS, 0); return; }
+        if k == shape.ONE { new_piece(LISTED, l, 0, bits(s), shape.word(s), shape.shift(s), bits(s), false, limit); return; }
+        if k == shape.SEQ && is_touched(s) {
+            let e: i64 = bits(shape.b(s));
+            cut_up(COPY, l, 0, shape.length_bits(s), shape.word(s), shape.shift(s), limit);
+            while i < shape.a(s) {
+                let mut n: i64 = 1;
+                while bits(s) <= 64 && i + n < shape.a(s) && (n + 1) * e + width_for(n + 1) <= limit { n = n + 1; }
+                let word: i64 = if bits(s) <= 64 { shape.word(s) } else { shape.leaf_word(s, i + 1) };
+                let shift: i64 = if bits(s) <= 64 { shape.shift(s) + shape.length_bits(s) + i * e } else { shape.leaf_shift(s, i + 1) };
+                new_piece(ELEMENTS, l, i, n, word, shift, n * e + width_for(n), true, limit);
+                i = i + n;
+            }
+            return;
+        }
+        while i < shape.leaves(s) {
+            cut_up(if k == shape.BITS { MEMBERS } else { COPY }, l, i * 64, shape.leaf_bits(s, i), shape.leaf_word(s, i), shape.leaf_shift(s, i), limit);
+            i = i + 1;
+        }
+    }
+}
+
+// Where bit x of a leaf in a key is, from the start of the key. Bit 64 * i + j is bit j of its i-th leaf.
+fn bit_place(s: i64, x: i64) -> i64 { let i: i64 = x / 64; shape.leaf_word(s, i) * 64 + shape.leaf_shift(s, i) + x % 64 }
+
+fn words_of(s: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut i: i64 = 0;
+    while i < shape.leaves(s) { r = r | (1 << shape.leaf_word(s, i)); i = i + 1; }
+    r
+}
+
+// The places in a list where the present map takes the members of another one: [list, other list, places...].
+static mut PLACES: i64 = 0;
+fn places(from: i64, to: i64, m: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(PLACES) { if ld(at(PLACES, i)) == from && ld(at(PLACES, i) + 8) == to { return at(PLACES, i) + 16; } i = i + 1; }
+        let p: i64 = grab(size(from) + 2);
+        st(p, from); st(p + 8, to);
+        i = 0;
+        while i < size(from) { st(p + 16 + i * 8, place_of(to, sym.image(elem(from, i), m))); i = i + 1; }
+        add(PLACES, p);
+        p + 16
+    }
+}
+fn set_bits(words: i64, place: i64, x: i64) { let p: i64 = words + place / 64 * 8; st(p, ld(p) | (x << (place % 64))); }
+// Adds to key words what map m makes of a piece with the bits x.
+fn add_piece(p: i64, x: i64, m: i64, words: i64) {
+    let l: i64 = piece(p, 1);
+    let s: i64 = from_leaf(l);
+    let t: i64 = to_leaf(l);
+    let what: i64 = piece(p, 0);
+    let from: i64 = piece(p, 2);
+    let mut i: i64 = 0;
+    if what == COPY { if x != 0 { set_bits(words, bit_place(t, from), x); } return; }
+    if what == LISTED { if x < size(shape.a(s)) { set_bits(words, bit_place(t, 0), ld(places(shape.a(s), shape.a(t), m) + x * 8)); } return; }
+    if what == MEMBERS {
+        let to: i64 = places(shape.a(s), shape.a(t), m);
+        while i < piece(p, 3) {
+            if ((x >> i) & 1) == 1 { let y: i64 = ld(to + (from + i) * 8); set_bits(words, shape.word(t) * 64 + shape.shift(t) + y, 1); }
+            i = i + 1;
+        }
+        return;
+    }
+    // Elements that are not there have no bits.
+    let e: i64 = bits(shape.b(s));
+    while i < x >> (piece(p, 3) * e) && i < piece(p, 3) {
+        let y: i64 = (x >> (i * e)) & ((1 << e) - 1);
+        let mut to: i64 = y;
+        if kind(shape.b(s)) == shape.ONE { if y < size(shape.a(shape.b(s))) { to = ld(places(shape.a(shape.b(s)), shape.a(shape.b(t)), m) + y * 8); } }
+        else {
+            let where_to: i64 = places(shape.a(shape.b(s)), shape.a(shape.b(t)), m);
+            let mut j: i64 = 0;
+            to = 0;
+            while j < e { if ((y >> j) & 1) == 1 { to = to | (1 << ld(where_to + j * 8)); } j = j + 1; }
+        }
+        let place: i64 = if bits(t) <= 64 { shape.word(t) * 64 + shape.shift(t) + shape.length_bits(t) + (from + i) * e } else { shape.leaf_word(t, from + i + 1) * 64 + shape.leaf_shift(t, from + i + 1) };
+        set_bits(words, place, to);
+        i = i + 1;
+    }
+}
+fn piece_bits(p: i64) -> i64 {
+    if piece(p, 0) == ELEMENTS { piece(p, 3) * bits(shape.b(from_leaf(piece(p, 1)))) + width_for(piece(p, 3)) } else { piece(p, 3) }
+}
+
+fn count_of(mask: i64) -> i64 { tape.fold(tape.COUNT, mask, 0) }
+
+fn limit_for_leaf(l: i64, base_limit: i64, fac_cap: i64) -> i64 {
+    let fac: i64 = leaf_fac(l);
+    if fac < 0 { return base_limit; }
+    let qn: i64 = fac_maps(fac);
+    let want: i64 = if qn <= 16 { MOST_BITS } else if qn <= 64 { 6 } else { base_limit };
+    least(want, fac_cap)
+}
+
+fn cut_all(limit: i64, fac_cap: i64) -> i64 {
+    @unsafe {
+        let nmaps: i64 = sym.count();
+        mem.cut(PIECES, 0); mem.cut(CHUNKS, 0); mem.cut(ROWS, 0);
+        let mut l: i64 = 0;
+        while l < cnt(FROM) { if at(CHANGED, l) == 1 { cut_leaf(l, limit_for_leaf(l, limit, fac_cap)); } l = l + 1; }
+        let mut c: i64 = 0;
+        while c < cnt(CHUNKS) / CHUNK { set_chunk(c, 5, 0); set_chunk(c, 7, 1); c = c + 1; }
+        let mut r: i64 = 0;
+        let r0: i64 = grab(cnt(ROWS) / ROW_STEP + 1);
+        go_to(0);
+        while r < cnt(ROWS) / ROW_STEP { st(r0 + r * 8, to_leaf(at(ROWS, r * ROW_STEP))); mem.put(ROWS, r * ROW_STEP + 1, -1); mem.put(ROWS, r * ROW_STEP + 2, 0); r = r + 1; }
+        // The key words that each chunk and row goes to under some map
+        let mut m: i64 = 0;
+        while m < nmaps {
+            go_to(m);
+            c = 0;
+            while c < cnt(CHUNKS) / CHUNK {
+                let mut p: i64 = 0;
+                while p < chunk(c, 1) { set_chunk(c, 5, chunk(c, 5) | words_of(to_leaf(piece(chunk(c, 0) + p, 1)))); p = p + 1; }
+                c = c + 1;
+            }
+            r = 0;
+            while r < cnt(ROWS) / ROW_STEP {
+                let t: i64 = to_leaf(at(ROWS, r * ROW_STEP));
+                mem.put(ROWS, r * ROW_STEP + 2, at(ROWS, r * ROW_STEP + 2) | (1 << shape.word(t)));
+                if t != ld(r0 + r * 8) { mem.put(ROWS, r * ROW_STEP + 1, 0); }
+                r = r + 1;
+            }
+            m = m + 1;
+        }
+        // Chunk-major layout: for each chunk, entry x -> target t -> map/coset slot j.
+        let mut total: i64 = 0;
+        c = 0;
+        while c < cnt(CHUNKS) / CHUNK {
+            let nm: i64 = fac_maps(chunk(c, 8));
+            set_chunk(c, 6, total);
+            total = total + ((count_of(chunk(c, 5)) * nm * 8) << chunk(c, 4));
+            c = c + 1;
+        }
+        // For a row that moves between leaves: shifts[m], then mask[t][m] for each target key word.
+        r = 0;
+        while r < cnt(ROWS) / ROW_STEP {
+            if at(ROWS, r * ROW_STEP + 1) >= 0 {
+                mem.put(ROWS, r * ROW_STEP + 1, total);
+                total = total + (1 + count_of(at(ROWS, r * ROW_STEP + 2))) * nmaps * 8;
+            }
+            r = r + 1;
+        }
+        total
+    }
+}
+
+fn fill_chunk(c: i64, m: i64, slot: i64, nmaps: i64, table: i64) {
+    @unsafe {
+        let targets: i64 = chunk(c, 5);
+        let nt: i64 = count_of(targets);
+        let n: i64 = 1 << chunk(c, 4);
+        let words: i64 = TRIED;
+        // The parts are worked out one after the other: first what a piece gives by itself, then with those before it.
+        let mut x: i64 = 0;
+        while x < n {
+            zero(words, K);
+            let mut p: i64 = 0;
+            let mut low: i64 = 0;
+            while p < chunk(c, 1) {
+                let q: i64 = chunk(c, 0) + p;
+                let width: i64 = piece_bits(q);
+                add_piece(q, (x >> low) & ((1 << width) - 1), m, words);
+                low = low + width;
+                p = p + 1;
+            }
+            let mut t: i64 = 0;
+            let mut i: i64 = 0;
+            while i < K {
+                if ((targets >> i) & 1) == 1 {
+                    let v: i64 = ld(words + i * 8);
+                    st(table + ((x * nt + t) * nmaps + slot) * 8, v);
+                    if x == 0 && v != 0 { set_chunk(c, 7, 0); }
+                    t = t + 1;
+                }
+                i = i + 1;
+            }
+            x = x + 1;
+        }
+    }
+}
+
+// How much there is to load for a key word of an image inside factor fac (-1 for trailing).
+fn loads_for(fac: i64, i: i64) -> i64 {
+    @unsafe {
+        let mut n: i64 = 0;
+        let mut c: i64 = 0;
+        while c < cnt(CHUNKS) / CHUNK {
+            if chunk(c, 8) == fac { n = n + ((chunk(c, 5) >> i) & 1); }
+            c = c + 1;
+        }
+        if fac < 0 {
+            let mut r: i64 = 0;
+            while r < cnt(ROWS) / ROW_STEP {
+                if ((at(ROWS, r * ROW_STEP + 2) >> i) & 1) == 1 { n = n + 1000; }
+                r = r + 1;
+            }
+        }
+        n
+    }
+}
+
+// ---------- group factor decomposition ----------
+
+fn list_fixed(list: i64, m: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < size(list) { if sym.image(elem(list, i), m) != elem(list, i) { return false; } i = i + 1; }
+    true
+}
+fn leaf_values_fixed(s: i64, m: i64) -> bool {
+    let k: i64 = kind(s);
+    if k == shape.NUM || !is_touched(s) { return true; }
+    if k == shape.ONE || k == shape.BITS { return list_fixed(shape.a(s), m); }
+    if k == shape.SEQ { return list_fixed(shape.a(shape.b(s)), m); }
+    m == 0
+}
+fn uf_find(par: i64, x: i64) -> i64 {
+    let mut r: i64 = x;
+    while ld(par + r * 8) != r { r = ld(par + r * 8); }
+    r
+}
+fn same_kernel(a: i64, b: i64, nmaps: i64) -> bool {
+    let mut m: i64 = 0;
+    while m < nmaps { if mem.ldb(a + m) != mem.ldb(b + m) { return false; } m = m + 1; }
+    true
+}
+
+// Finds independent quotient factors G/K_0, ..., G/K_{r-1} from leaf-orbit kernels (section 15 of docs/engine.md).
+// Falls back to NFACTORS = 0 whenever no proper factor exists or any group check fails.
+fn find_factors(l0: i64) {
+    @unsafe {
+        let nmaps: i64 = sym.count();
+        let nleaves: i64 = cnt(FROM);
+        NFACTORS = 0; H_SIZE = nmaps;
+        LEAF_FAC = grab(nleaves + 1);
+        let mut l: i64 = 0;
+        while l < nleaves { st(LEAF_FAC + l * 8, -1); l = l + 1; }
+        if nmaps < 4 || nmaps > MAX_FAC_MAPS || nleaves == 0 { return; }
+
+        // 1. Partition changed leaves into G-orbits using sym.generators().
+        let par: i64 = grab(nleaves + 1);
+        l = 0;
+        while l < nleaves { st(par + l * 8, l); l = l + 1; }
+        let mut g: i64 = 0;
+        while g < cnt(sym.generators()) {
+            go_to(at(sym.generators(), g));
+            l = 0;
+            while l < nleaves {
+                if at(CHANGED, l) == 1 {
+                    let tl: i64 = to_leaf(l);
+                    let mut l2: i64 = 0;
+                    while l2 < nleaves && ld(l0 + l2 * 8) != tl { l2 = l2 + 1; }
+                    if l2 < nleaves {
+                        let r1: i64 = uf_find(par, l);
+                        let r2: i64 = uf_find(par, l2);
+                        if r1 != r2 { st(par + r2 * 8, r1); }
+                    }
+                }
+                l = l + 1;
+            }
+            g = g + 1;
+        }
+        let orbit_id: i64 = grab(nleaves + 1);
+        let root_to_orb: i64 = grab(nleaves + 1);
+        l = 0;
+        while l < nleaves { st(orbit_id + l * 8, -1); st(root_to_orb + l * 8, -1); l = l + 1; }
+        let mut norbits: i64 = 0;
+        l = 0;
+        while l < nleaves {
+            if at(CHANGED, l) == 1 {
+                let r: i64 = uf_find(par, l);
+                if ld(root_to_orb + r * 8) < 0 { st(root_to_orb + r * 8, norbits); norbits = norbits + 1; }
+                st(orbit_id + l * 8, ld(root_to_orb + r * 8));
+            }
+            l = l + 1;
+        }
+        if norbits == 0 { return; }
+        let orbit_ok: i64 = grab(norbits + 1);
+        let mut o: i64 = 0;
+        while o < norbits { st(orbit_ok + o * 8, 1); o = o + 1; }
+        l = 0;
+        while l < nleaves {
+            if at(CHANGED, l) == 1 && is_row(from_leaf(l)) { st(orbit_ok + ld(orbit_id + l * 8) * 8, 0); }
+            l = l + 1;
+        }
+
+        // 2. Compute exact pointwise kernel K_o for each non-row leaf orbit o.
+        let orb_ker: i64 = grab((norbits * nmaps + 7) / 8 + 1);
+        o = 0;
+        while o < norbits {
+            let v: i64 = if ld(orbit_ok + o * 8) == 1 { 1 } else { 0 };
+            let mut m: i64 = 0;
+            while m < nmaps { mem.stb(orb_ker + o * nmaps + m, v); m = m + 1; }
+            o = o + 1;
+        }
+        let mut m: i64 = 0;
+        while m < nmaps {
+            go_to(m);
+            l = 0;
+            while l < nleaves {
+                if at(CHANGED, l) == 1 {
+                    let oo: i64 = ld(orbit_id + l * 8);
+                    let cell: i64 = orb_ker + oo * nmaps + m;
+                    if mem.ldb(cell) != 0 {
+                        if to_leaf(l) != ld(l0 + l * 8) || !leaf_values_fixed(from_leaf(l), m) { mem.stb(cell, 0); }
+                    }
+                }
+                l = l + 1;
+            }
+            m = m + 1;
+        }
+
+        // 3. Deduplicate distinct proper normal kernels (1 < |K| < |G|).
+        let cand_ker: i64 = grab(norbits + 1);
+        let cand_ks: i64 = grab(norbits + 1);
+        let orb_cand: i64 = grab(norbits + 1);
+        let mut ncands: i64 = 0;
+        o = 0;
+        while o < norbits {
+            st(orb_cand + o * 8, -1);
+            if ld(orbit_ok + o * 8) == 1 {
+                let kp: i64 = orb_ker + o * nmaps;
+                let mut ks: i64 = 0;
+                m = 0;
+                while m < nmaps { ks = ks + mem.ldb(kp + m); m = m + 1; }
+                if ks > 1 && ks < nmaps && nmaps % ks == 0 && mem.ldb(kp) == 1 {
+                    let mut f: i64 = 0;
+                    while f < ncands && !same_kernel(ld(cand_ker + f * 8), kp, nmaps) { f = f + 1; }
+                    if f == ncands { st(cand_ker + ncands * 8, kp); st(cand_ks + ncands * 8, ks); ncands = ncands + 1; }
+                    st(orb_cand + o * 8, f);
+                }
+            }
+            o = o + 1;
+        }
+        if ncands == 0 { return; }
+
+        // Sort candidates by largest quotient index [G : K] = nmaps / ks first (smallest ks first).
+        let order_c: i64 = grab(ncands + 1);
+        let mut f: i64 = 0;
+        while f < ncands {
+            st(order_c + f * 8, f);
+            let mut j: i64 = f;
+            while j > 0 && ld(cand_ks + ld(order_c + (j - 1) * 8) * 8) > ld(cand_ks + f * 8) {
+                st(order_c + j * 8, ld(order_c + (j - 1) * 8));
+                j = j - 1;
+            }
+            st(order_c + j * 8, f);
+            f = f + 1;
+        }
+
+        // 4. Greedily select up to MAX_FAC independent factors satisfying [G : H cap K] = [G : H] * [G : K].
+        let h_bits: i64 = grab((nmaps + 7) / 8 + 1);
+        m = 0;
+        while m < nmaps { mem.stb(h_bits + m, 1); m = m + 1; }
+        let mut h_sz: i64 = nmaps;
+        let chosen_cand: i64 = grab(MAX_FAC + 1);
+        let chosen_ker: i64 = grab(MAX_FAC + 1);
+        let chosen_ks: i64 = grab(MAX_FAC + 1);
+        let mut nf: i64 = 0;
+        let mut ci: i64 = 0;
+        while ci < ncands && nf < MAX_FAC {
+            let cf: i64 = ld(order_c + ci * 8);
+            let kp: i64 = ld(cand_ker + cf * 8);
+            let ks: i64 = ld(cand_ks + cf * 8);
+            let mut inter: i64 = 0;
+            m = 0;
+            while m < nmaps { if mem.ldb(h_bits + m) == 1 && mem.ldb(kp + m) == 1 { inter = inter + 1; } m = m + 1; }
+            if inter * nmaps == h_sz * ks {
+                st(chosen_cand + nf * 8, cf); st(chosen_ker + nf * 8, kp); st(chosen_ks + nf * 8, ks);
+                m = 0;
+                while m < nmaps { if mem.ldb(kp + m) == 0 { mem.stb(h_bits + m, 0); } m = m + 1; }
+                h_sz = inter;
+                nf = nf + 1;
+            }
+            ci = ci + 1;
+        }
+        if nf == 0 { return; }
+
+        // 5. Verify normality and build coset reps C_a inside N_a = cap_{b != a} K_b.
+        let cosets: i64 = grab(nf + 1);
+        let seen: i64 = grab((nmaps + 7) / 8 + 1);
+        let mut a: i64 = 0;
+        while a < nf {
+            let kp: i64 = ld(chosen_ker + a * 8);
+            let ks: i64 = ld(chosen_ks + a * 8);
+            let ca: i64 = arr(0);
+            st(cosets + a * 8, ca);
+            m = 0;
+            while m < nmaps { mem.stb(seen + m, 0); m = m + 1; }
+            m = 0;
+            while m < nmaps {
+                if mem.ldb(seen + m) == 0 {
+                    let mut in_na: bool = true;
+                    let mut b: i64 = 0;
+                    while b < nf && in_na {
+                        if b != a && mem.ldb(ld(chosen_ker + b * 8) + m) == 0 { in_na = false; }
+                        b = b + 1;
+                    }
+                    if in_na {
+                        add(ca, m);
+                        let mut h: i64 = 0;
+                        while h < nmaps {
+                            if mem.ldb(kp + h) == 1 {
+                                let mh: i64 = sym.compose(m, h);
+                                if mh < 0 { return; }
+                                mem.stb(seen + mh, 1);
+                            }
+                            h = h + 1;
+                        }
+                    }
+                }
+                m = m + 1;
+            }
+            if cnt(ca) != nmaps / ks { return; }
+            m = 0;
+            while m < nmaps { if mem.ldb(seen + m) == 0 { return; } m = m + 1; }
+            a = a + 1;
+        }
+
+        // 6. Build H_LIST and PROD[0..nmaps-1], verifying an exact bijection onto G.
+        let h_list: i64 = arr(0);
+        m = 0;
+        while m < nmaps { if mem.ldb(h_bits + m) == 1 { add(h_list, m); } m = m + 1; }
+        if cnt(h_list) != h_sz { return; }
+        let strides: i64 = grab(nf + 1);
+        let mut st_val: i64 = h_sz * 8;
+        a = nf - 1;
+        while a >= 0 {
+            st(strides + a * 8, st_val);
+            st_val = st_val * cnt(ld(cosets + a * 8));
+            a = a - 1;
+        }
+        if st_val != nmaps * 8 { return; }
+        let prod: i64 = grab(nmaps + 1);
+        m = 0;
+        while m < nmaps { mem.stb(seen + m, 0); m = m + 1; }
+        let mut idx: i64 = 0;
+        while idx < nmaps {
+            let mut rem: i64 = idx;
+            let mut map_id: i64 = 0;
+            a = 0;
+            while a < nf {
+                let sq: i64 = ld(strides + a * 8) / 8;
+                let qj: i64 = rem / sq;
+                rem = rem % sq;
+                map_id = sym.compose(map_id, at(ld(cosets + a * 8), qj));
+                if map_id < 0 { return; }
+                a = a + 1;
+            }
+            map_id = sym.compose(map_id, at(h_list, rem));
+            if map_id < 0 || mem.ldb(seen + map_id) != 0 { return; }
+            mem.stb(seen + map_id, 1);
+            st(prod + idx * 8, map_id * 8);
+            idx = idx + 1;
+        }
+
+        // 7. Commit the verified factorization and assign each leaf to its factor.
+        NFACTORS = nf; H_SIZE = h_sz; COSETS = cosets; FAC_STRIDE = strides; PROD = prod;
+        l = 0;
+        while l < nleaves {
+            if at(CHANGED, l) == 1 {
+                let oc: i64 = ld(orb_cand + ld(orbit_id + l * 8) * 8);
+                if oc >= 0 {
+                    a = 0;
+                    while a < nf {
+                        if ld(chosen_cand + a * 8) == oc { st(LEAF_FAC + l * 8, a); a = nf; }
+                        a = a + 1;
+                    }
+                }
+            }
+            l = l + 1;
+        }
+    }
+}
+
+// Places KEY variables so factor-pure and small changed variables pack into the first key words and wide sequences/sets
+// or held values sit in later words, without increasing the number of key words.
+fn place_key(var_starts: i64) {
+    @unsafe {
+        let k_orig: i64 = shape.place(KEY, VARS);
+        let ranks: i64 = grab(VARS + 1);
+        let perm: i64 = grab(VARS + 1);
+        go_to(0);
+        let mut v: i64 = 0;
+        while v < VARS {
+            let from: i64 = ld(var_starts + v * 8);
+            let to: i64 = ld(var_starts + (v + 1) * 8);
+            let mut changed: bool = false;
+            let mut has_row: bool = false;
+            let mut has_wide: bool = false;
+            let mut only_fac: i64 = -2;
+            let mut total_bits: i64 = 0;
+            let mut l: i64 = from;
+            while l < to {
+                let s: i64 = from_leaf(l);
+                total_bits = total_bits + bits(to_leaf(l));
+                if at(CHANGED, l) == 1 {
+                    changed = true;
+                    let lf: i64 = leaf_fac(l);
+                    if only_fac == -2 { only_fac = lf; } else if only_fac != lf { only_fac = -1; }
+                    if is_row(s) { has_row = true; }
+                    else if kind(s) == shape.SEQ || (kind(s) == shape.BITS && bits(s) > 16) { has_wide = true; }
+                }
+                l = l + 1;
+            }
+            let group: i64 = if !changed { 400000 } else if has_row { 300000 } else if only_fac >= 0 { only_fac * 10000 } else if has_wide { 200000 } else { 100000 };
+            st(ranks + v * 8, group + total_bits);
+            st(perm + v * 8, v);
+            let mut j: i64 = v;
+            while j > 0 && ld(ranks + ld(perm + (j - 1) * 8) * 8) > ld(ranks + v * 8) {
+                st(perm + j * 8, ld(perm + (j - 1) * 8));
+                j = j - 1;
+            }
+            st(perm + j * 8, v);
+            v = v + 1;
+        }
+        let ordered: i64 = grab(VARS + 1);
+        v = 0;
+        while v < VARS { st(ordered + v * 8, ld(KEY + ld(perm + v * 8) * 8)); v = v + 1; }
+        let k_new: i64 = shape.place(ordered, VARS);
+        if k_new > k_orig { K = shape.place(KEY, VARS); } else { K = k_new; }
+    }
+}
+
+fn add_sorted_word(list: i64, fac: i64, w: i64) {
+    let mut j: i64 = cnt(list);
+    add(list, w);
+    while j > 0 && loads_for(fac, at(list, j - 1)) > loads_for(fac, w) { mem.put(list, j, at(list, j - 1)); j = j - 1; }
+    mem.put(list, j, w);
+}
+
+// Returns false when there would be too many of them.
+fn make_tables() -> bool {
+    @unsafe {
+        let nmaps: i64 = sym.count();
+        KEY = grab(VARS + 1);
+        let mut i: i64 = 0;
+        while i < VARS { st(KEY + i * 8, for_key(shape.copy(ld(STATE + i * 8)))); i = i + 1; }
+        if TRIED != 0 { zero(TRIED, MOST_KEYS); } else { TRIED = grab(MOST_KEYS); FROM = arr(0); TO = arr(0); CHANGED = arr(0); PIECES = arr(0); CHUNKS = arr(0); ROWS = arr(0); PLACES = arr(0); ORDER = arr(0); SLICE_W = arr(0); SLICE_M = arr(0); TRAIL_ORDER = arr(0); }
+        mem.cut(FROM, 0); mem.cut(CHANGED, 0); mem.cut(ORDER, 0); mem.cut(SLICE_W, 0); mem.cut(SLICE_M, 0); mem.cut(TRAIL_ORDER, 0);
+        NFACTORS = 0; SLICES = 0; LEAF_FAC = 0;
+        let var_starts: i64 = grab(VARS + 2);
+        i = 0;
+        while i < VARS { st(var_starts + i * 8, cnt(FROM)); leaves_from(ld(STATE + i * 8)); i = i + 1; }
+        st(var_starts + VARS * 8, cnt(FROM));
+        go_to(0);
+        let l0: i64 = grab(cnt(FROM) + 1);
+        i = 0;
+        while i < cnt(FROM) { st(l0 + i * 8, to_leaf(i)); add(CHANGED, if is_touched(from_leaf(i)) { 1 } else { 0 }); i = i + 1; }
+        let mut m: i64 = 1;
+        while m < nmaps { go_to(m); i = 0; while i < cnt(FROM) { if to_leaf(i) != ld(l0 + i * 8) { mem.put(CHANGED, i, 1); } i = i + 1; } m = m + 1; }
+        find_factors(l0);
+        place_key(var_starts);
+        if K > MOST_KEYS { return false; }
+        let mut limit: i64 = MOST_BITS;
+        let mut fac_cap: i64 = MOST_BITS;
+        TABLE_BYTES = cut_all(limit, fac_cap);
+        while TABLE_BYTES > FEW_BYTES && limit > 4 { limit = limit - 2; TABLE_BYTES = cut_all(limit, fac_cap); }
+        while TABLE_BYTES > FEW_BYTES && fac_cap > 4 { fac_cap = fac_cap - 2; TABLE_BYTES = cut_all(limit, fac_cap); }
+        if TABLE_BYTES > MOST_BYTES { return false; }
+        TABLES = mem.pages(TABLE_BYTES + 8);
+        let mut max_nt: i64 = 1;
+        let mut c: i64 = 0;
+        let chunks: i64 = cnt(CHUNKS) / CHUNK;
+        while c < chunks { let nt: i64 = count_of(chunk(c, 5)); if nt > max_nt { max_nt = nt; } c = c + 1; }
+        ZERO_ROW = mem.pages(max_nt * nmaps * 8 + 8);
+        WINNERS = grab(nmaps + 1);
+        // Fill factor tables over each factor's coset representatives.
+        let mut a: i64 = 0;
+        while a < NFACTORS {
+            let ca: i64 = ld(COSETS + a * 8);
+            let qn: i64 = cnt(ca);
+            let mut j: i64 = 0;
+            while j < qn {
+                let mp: i64 = at(ca, j);
+                go_to(mp);
+                mem.cut(PLACES, 0);
+                c = 0;
+                while c < chunks { if chunk(c, 8) == a { fill_chunk(c, mp, j, qn, TABLES + chunk(c, 6)); } c = c + 1; }
+                j = j + 1;
+            }
+            a = a + 1;
+        }
+        // Fill trailing chunks and moving rows over all maps in G.
+        let mut has_trail_work: bool = cnt(ROWS) > 0;
+        c = 0;
+        while c < chunks && !has_trail_work { if chunk(c, 8) < 0 { has_trail_work = true; } c = c + 1; }
+        if has_trail_work {
+            m = 0;
+            while m < nmaps {
+                go_to(m);
+                mem.cut(PLACES, 0);
+                c = 0;
+                while c < chunks { if chunk(c, 8) < 0 { fill_chunk(c, m, m, nmaps, TABLES + chunk(c, 6)); } c = c + 1; }
+                let mut r: i64 = 0;
+                while r < cnt(ROWS) / ROW_STEP {
+                    let off: i64 = at(ROWS, r * ROW_STEP + 1);
+                    if off >= 0 {
+                        let t: i64 = to_leaf(at(ROWS, r * ROW_STEP));
+                        let targets: i64 = at(ROWS, r * ROW_STEP + 2);
+                        let w: i64 = shape.word(t);
+                        let before: i64 = count_of(targets & ((1 << w) - 1));
+                        let base: i64 = TABLES + off;
+                        st(base + m * 8, shape.shift(t));
+                        st(base + (1 + before) * nmaps * 8 + m * 8, -1);
+                    }
+                    r = r + 1;
+                }
+                m = m + 1;
+            }
+        }
+        go_to(0);
+        // Compute disjoint key-word bitmasks per factor and for the trailing stage, and build the canonical slice order.
+        let fac_mask: i64 = grab(NFACTORS * K + 1);
+        let trail_mask: i64 = grab(K + 1);
+        let mut l: i64 = 0;
+        while l < cnt(FROM) {
+            if at(CHANGED, l) == 1 {
+                let t: i64 = to_leaf(l);
+                let lf: i64 = leaf_fac(l);
+                let mut q: i64 = 0;
+                while q < shape.leaves(t) {
+                    let w: i64 = shape.leaf_word(t, q);
+                    let msk: i64 = tape.ones(shape.leaf_bits(t, q)) << shape.leaf_shift(t, q);
+                    if lf >= 0 { let p: i64 = fac_mask + (lf * K + w) * 8; st(p, ld(p) | msk); }
+                    else { let p: i64 = trail_mask + w * 8; st(p, ld(p) | msk); }
+                    q = q + 1;
+                }
+            }
+            l = l + 1;
+        }
+        FAC_ORDER = grab(NFACTORS + 1);
+        FAC_WIN = grab(NFACTORS + 1);
+        FAC_WCNT = grab(NFACTORS + 1);
+        a = 0;
+        while a < NFACTORS {
+            let fo: i64 = arr(0);
+            st(FAC_ORDER + a * 8, fo);
+            st(FAC_WIN + a * 8, grab(cnt(ld(COSETS + a * 8)) + 1));
+            i = 0;
+            while i < K { if ld(fac_mask + (a * K + i) * 8) != 0 { add_sorted_word(fo, a, i); } i = i + 1; }
+            i = 0;
+            while i < cnt(fo) { let w: i64 = at(fo, i); add(SLICE_W, w); add(SLICE_M, ld(fac_mask + (a * K + w) * 8)); i = i + 1; }
+            a = a + 1;
+        }
+        i = 0;
+        while i < K { if ld(trail_mask + i * 8) != 0 { add_sorted_word(TRAIL_ORDER, -1, i); } i = i + 1; }
+        i = 0;
+        while i < cnt(TRAIL_ORDER) { let w: i64 = at(TRAIL_ORDER, i); add(SLICE_W, w); add(SLICE_M, ld(trail_mask + w * 8)); i = i + 1; }
+        SLICES = cnt(SLICE_W);
+        // MOVED > 0 tells image_words whether any key bit changes under symmetry.
+        MOVED = SLICES;
+        if NFACTORS == 0 {
+            i = 0;
+            while i < cnt(TRAIL_ORDER) { add(ORDER, at(TRAIL_ORDER, i)); i = i + 1; }
+        }
+        FIRST_PASS = grab(chunks + 1); LAST_PASS = grab(chunks + 1);
+        c = 0;
+        while c < chunks {
+            let targets: i64 = chunk(c, 5);
+            let fac: i64 = chunk(c, 8);
+            let ord: i64 = if fac >= 0 { ld(FAC_ORDER + fac * 8) } else { TRAIL_ORDER };
+            let n_ord: i64 = cnt(ord);
+            let mut fp: i64 = n_ord;
+            let mut lp: i64 = -1;
+            let mut p: i64 = 0;
+            while p < n_ord {
+                if ((targets >> at(ord, p)) & 1) == 1 { if fp == n_ord { fp = p; } lp = p; }
+                p = p + 1;
+            }
+            st(FIRST_PASS + c * 8, fp); st(LAST_PASS + c * 8, lp);
+            c = c + 1;
+        }
+        begin_orbits();
+        true
+    }
+}
+
+// ---------- held values ----------
+
+// The images of a held value under all maps, by the value and its leaf, because values of one leaf are compared with those of
+// the leaves that it moves to. A slot of the cache: [leaf class and handle plus 1, address of the images]. All of them are in a second table.
+static mut CACHE: i64 = 0;
+const CACHE_BITS: i64 = 15;
+static mut ALL: i64 = 0; static mut ALL_MASK: i64 = 0; static mut ALL_COUNT: i64 = 0;
+static mut MOULDS: i64 = 0;         // by class, see new_mould
+static mut APART: i64 = 0;          // the address of a word: 1 when two values of one class cannot be compared. Then every new value asks. Those
+                                    // that were found before it can all be compared with each other, so they need no test
+static mut ASKING: i64 = 0;         // [leaf or -1, class and handle, slot, address of the images] of a call
+static mut FIND: i64 = 0; static mut WORK: i64 = 0;     // addresses of the two helpers
+
+fn begin_orbits() {
+    @unsafe {
+        if APART == 0 { APART = grab(1); }
+        st(APART, 0);
+        if cnt(ROWS) == 0 { return; }
+        CACHE = mem.pages(16 << CACHE_BITS);
+        ALL = mem.pages(65536 * 16); ALL_MASK = 65535; ALL_COUNT = 0;
+        MOULDS = grab(cnt(FROM) + 1);
+        FITTED = mem.pages(FITTED_SLOTS * 16);
+    }
+}
+
+fn slot_for(key: i64) -> i64 {
+    @unsafe {
+        let mut q: i64 = value.hash_words(ASKING + 8, 1, 7) & ALL_MASK;
+        while ld(ALL + q * 16) != 0 && ld(ALL + q * 16) != key { q = (q + 1) & ALL_MASK; }
+        ALL + q * 16
+    }
+}
+fn grow_all() {
+    @unsafe {
+        let old: i64 = ALL;
+        let n: i64 = ALL_MASK + 1;
+        let was: i64 = ld(ASKING + 8);
+        ALL = mem.pages(n * 4 * 16); ALL_MASK = n * 4 - 1;
+        let mut i: i64 = 0;
+        while i < n {
+            let key: i64 = ld(old + i * 16);
+            if key != 0 { st(ASKING + 8, key); let p: i64 = slot_for(key); st(p, key); st(p + 8, ld(old + i * 16 + 8)); }
+            i = i + 1;
+        }
+        st(ASKING + 8, was);
+        mem.unmap(old, n * 16);
+    }
+}
+
+// What the values of one class are made of, all of them together: [the kind of those that are no model values plus one, the type
+// of the typed model values, what the members or the arguments are made of, functions by domain]. Two values can be compared
+// when their parts at the same place can, so it is enough that each new value fits in with all before it.
+fn new_mould() -> i64 { grab(4) }
+fn family(v: i64) -> i64 { if value.is_fcn(v) { value.FCN } else { kind_of(v) } }
+static mut FITTED: i64 = 0;         // [mould, value] pairs that were taken in, the last ones
+const FITTED_SLOTS: i64 = 65536;
+fn takes(mould: i64, v: i64) -> bool {
+    @unsafe {
+        let slot: i64 = FITTED + (((v >> 6) * 40503 + (mould >> 3) * 7919 + kind_of(v)) & (FITTED_SLOTS - 1)) * 16;
+        if ld(slot) == mould && ld(slot + 8) == v { return true; }
+        if !takes_all(mould, v) { return false; }
+        st(slot, mould); st(slot + 8, v);
+        true
+    }
+}
+fn takes_all(mould: i64, v: i64) -> bool {
+    if kind_of(v) == value.MODEL {
+        let t: i64 = value.typed(v);
+        if t == 0 { return true; }
+        if ld(mould) != 0 || ld(mould + 8) != 0 && ld(mould + 8) != t { return false; }
+        st(mould + 8, t);
+        return true;
+    }
+    if ld(mould + 8) != 0 || ld(mould) != 0 && ld(mould) != family(v) + 1 { return false; }
+    st(mould, family(v) + 1);
+    if kind_of(v) < value.SET { return true; }
+    if ld(mould + 16) == 0 { st(mould + 16, new_mould()); st(mould + 24, arr(0)); }
+    let mut i: i64 = 0;
+    if kind_of(v) == value.SET { while i < size(v) { if !takes(ld(mould + 16), elem(v, i)) { return false; } i = i + 1; } return true; }
+    // The values of two functions are only compared when they have one domain.
+    let n: i64 = value.length(v);
+    while i < n { if !takes(ld(mould + 16), value.argument(v, i)) { return false; } i = i + 1; }
+    let domain: i64 = if kind_of(v) == value.TUP { value.int(n) } else { value.arguments(v) };
+    let known: i64 = ld(mould + 24);
+    let mut d: i64 = 0;
+    while d < cnt(known) && at(known, d) != domain { d = d + 2; }
+    if d == cnt(known) {
+        let parts: i64 = grab(n + 1);
+        i = 0;
+        while i < n { st(parts + i * 8, new_mould()); i = i + 1; }
+        add(known, domain); add(known, parts);
+    }
+    let parts: i64 = at(known, d + 1);
+    i = 0;
+    while i < n { if !takes(ld(parts + i * 8), value.result(v, i)) { return false; } i = i + 1; }
+    true
+}
+// Whether a value and all its images can be compared with the images of the values of its class so far.
+fn agrees(class: i64, v: i64) -> bool {
+    @unsafe {
+        let place: i64 = MOULDS + class * 8;
+        if ld(place) == 0 { st(place, new_mould()); }
+        let mut m: i64 = 0;
+        while m < sym.count() { if !takes(ld(place), sym.image(v, m)) { return false; } m = m + 1; }
+        true
+    }
+}
+
+// Finds the images of the value that a call asks for. What is held only in the key is taken from the entry.
+fn find_images() -> i64 {
+    @unsafe {
+        let l: i64 = ld(ASKING);
+        if l >= 0 { st(ASKING + 8, ld(ASKING + 8) + shape.handle(shape.decode(from_leaf(l), ld(C + ctx.KEYING)))); }
+        let key: i64 = ld(ASKING + 8);
+        let mut p: i64 = slot_for(key);
+        if ld(p) == 0 {
+            let v: i64 = shape.from_handle((key - 1) & 4294967295);
+            if ld(APART) == 0 && !agrees((key - 1) >> 32, v) { st(APART, 1); }
+            if ld(APART) == 1 { link.leave(); }
+            let n: i64 = sym.count();
+            let images: i64 = grab(n);
+            let mut m: i64 = 0;
+            while m < n { st(images + m * 8, shape.handle(sym.image(v, m))); m = m + 1; }
+            if ALL_COUNT * 2 > ALL_MASK { grow_all(); }
+            p = slot_for(key);
+            st(p, key); st(p + 8, images);
+            ALL_COUNT = ALL_COUNT + 1;
+        }
+        st(ASKING + 24, ld(p + 8));
+        if ld(ASKING + 16) != 0 { st(ld(ASKING + 16), key); st(ld(ASKING + 16) + 8, ld(p + 8)); }
+    }
+    0
+}
+
+// Works out the key of the entry at KEYING as search.blood does.
+static mut ROW: i64 = 0;
+fn work_out() -> i64 {
+    @unsafe {
+        CALLS = CALLS + 1;
+        let e: i64 = ld(C + ctx.KEYING);
+        let area: i64 = eval.area();
+        let ranks: i64 = lex.ranks();
+        let written: i64 = mem.out_len();
+        let mut i: i64 = 0;
+        while i < VARS { st(ROW + i * 8, shape.decode(ld(STATE + i * 8), e)); i = i + 1; }
+        let v: i64 = search.key(ROW, ROW);
+        if lex.ranks() != ranks || mem.out_len() != written { link.leave(); }
+        zero(key_of_entry(e), K);
+        if shape.encode(ROOT, v, key_of_entry(e)) != 0 { link.leave(); }
+        eval.area_back(area);
+    }
+    0
+}
+
+fn addresses() {
+    @unsafe {
+        if ASKING != 0 { return; }
+        ASKING = grab(4); ROW = grab(VARS + 1);
+        let f: i64 = grab(4);
+        *(f as usize as *mut fn() -> i64) = find_images;
+        *((f + 16) as usize as *mut fn() -> i64) = work_out;
+        FIND = ld(f); WORK = ld(f + 16);
+    }
+}
+
+// ---------- the keyer ----------
+
+fn give(i: i64, v: i64) { emit(tape.PUT, int(@unsafe { ASKING } + i * 8), v, 0); }
+
+// The address of the images of a held leaf.
+fn images_of(l: i64, word: i64) -> i64 {
+    @unsafe {
+        let s: i64 = from_leaf(l);
+        // Leaves that one can move to are of one class: the first of them gives the number.
+        let class: i64 = class_of(l);
+        if kind(s) != shape.HELD {
+            give(0, int(l)); give(1, int((class << 32) + 1)); give(2, int(0));
+            emit(tape.SLOW, 0, 0, FIND);
+            return emit(tape.AT, int(ASKING), 0, 24);
+        }
+        let key: i64 = two(tape.ADD, tape.field(word, shape.shift(s), 32), int((class << 32) + 1));
+        let slot: i64 = two(tape.ADD, int(CACHE), two(tape.SHL, two(tape.SHR, two(tape.MUL, key, int(-7046029254386353131)), int(64 - CACHE_BITS)), int(4)));
+        let on: i64 = label();
+        branch(tape.EQ, emit(tape.AT, slot, 0, 0), key, on);
+        give(0, int(-1)); give(1, key); give(2, slot);
+        emit(tape.SLOW, 0, 0, FIND);
+        here(on);
+        emit(tape.AT, slot, 0, 8)
+    }
+}
+fn class_of(l: i64) -> i64 {
+    @unsafe {
+        let mut first: i64 = l;
+        let mut m: i64 = 0;
+        go_to(0);
+        let t: i64 = to_leaf(l);
+        while m < sym.count() {
+            go_to(m);
+            let mut i: i64 = 0;
+            while i < first { if to_leaf(i) == t { first = i; } i = i + 1; }
+            m = m + 1;
+        }
+        go_to(0);
+        first
+    }
+}
+
+// Puts operations for the lowest image of the entry's state into out.
+fn image_words(e: i64, out: i64) {
+    @unsafe {
+        let words: i64 = grab(W);
+        let mut i: i64 = 0;
+        while i < W { st(words + i * 8, emit(tape.AT, e, 0, i * 8)); i = i + 1; }
+        // What no map changes
+        i = 0;
+        while i < K { st(out + i * 8, 0); i = i + 1; }
+        let masks: i64 = grab(W * K);
+        let mut l: i64 = 0;
+        while l < cnt(FROM) {
+            let s: i64 = from_leaf(l);
+            let t: i64 = to_leaf(l);
+            i = 0;
+            while at(CHANGED, l) == 0 && i < shape.leaves(s) {
+                let w: i64 = shape.leaf_word(s, i);
+                let v: i64 = shape.leaf_word(t, i);
+                if shape.leaf_shift(s, i) == shape.leaf_shift(t, i) {
+                    let p: i64 = masks + (w * K + v) * 8;
+                    st(p, ld(p) | (tape.ones(shape.leaf_bits(s, i)) << shape.leaf_shift(s, i)));
+                } else { or_into(out + v * 8, two(tape.SHL, tape.field(ld(words + w * 8), shape.leaf_shift(s, i), shape.leaf_bits(s, i)), int(shape.leaf_shift(t, i)))); }
+                i = i + 1;
+            }
+            l = l + 1;
+        }
+        i = 0;
+        while i < W * K { if ld(masks + i * 8) != 0 { or_into(out + i % K * 8, two(tape.AND, ld(words + i / K * 8), int(ld(masks + i * 8)))); } i = i + 1; }
+        if MOVED > 0 { lowest_words(words, out); }
+        i = 0;
+        while i < K { if ld(out + i * 8) == 0 { st(out + i * 8, int(0)); } i = i + 1; }
+    }
+}
+fn or_into(p: i64, v: i64) { st(p, if ld(p) == 0 { v } else { two(tape.OR, ld(p), v) }); }
+
+// By chunk: the base address of its table row for this state. By row: the address of its images.
+static mut BASE: i64 = 0; static mut ORBIT: i64 = 0;
+
+fn is_eager_chunk(c: i64, start_from_winners: bool) -> bool {
+    @unsafe {
+        if ld(FIRST_PASS + c * 8) != ld(LAST_PASS + c * 8) { return true; }
+        !start_from_winners && ld(FIRST_PASS + c * 8) == 0
+    }
+}
+
+fn chunk_base(c: i64, words: i64, nmaps: i64) -> i64 {
+    @unsafe {
+        let x: i64 = raw_index(c, words);
+        let row_bytes: i64 = count_of(chunk(c, 5)) * nmaps * 8;
+        let off: i64 = if (row_bytes & (row_bytes - 1)) == 0 { two(tape.SHL, x, int(shape.width(row_bytes))) } else { two(tape.MUL, x, int(row_bytes)) };
+        let addr: i64 = two(tape.ADD, int(TABLES + chunk(c, 6)), off);
+        if chunk(c, 7) == 1 { tape.pick(x, addr, int(ZERO_ROW)) } else { addr }
+    }
+}
+
+// Runs one independent stage (either factor fac >= 0 over 0..nmaps-1, or trailing fac == -1 over 0..nmaps-1 or WINNERS).
+// Writes each minimized slice into out, and when keep_winners is true returns the cell holding (winner count * 8) in win_buf.
+fn run_stage(fac: i64, ord: i64, nmaps: i64, win_buf: i64, init_wcnt: i64, keep_winners: bool, words: i64, out: i64) -> i64 {
+    @unsafe {
+        let n_ord: i64 = cnt(ord);
+        let chunks: i64 = cnt(CHUNKS) / CHUNK;
+        let from_winners: bool = init_wcnt != 0;
+        let mut c: i64 = 0;
+        while c < chunks {
+            if chunk(c, 8) == fac && is_eager_chunk(c, from_winners) { st(BASE + c * 8, chunk_base(c, words, nmaps)); }
+            c = c + 1;
+        }
+        let best: i64 = grab(n_ord + 1);
+        let mut i: i64 = 0;
+        while i < n_ord { st(best + i * 8, emit(tape.CELL, int(-1), 0, 0)); i = i + 1; }
+        let mut wcount: i64 = init_wcnt;
+        if !from_winners && n_ord == 1 && !keep_winners {
+            let m8: i64 = emit(tape.CELL, int(0), 0, 0);
+            let again: i64 = label(); let next: i64 = label();
+            here(again);
+            let mo: i64 = emit(tape.ADD, m8, int(0), 0);
+            let x: i64 = image_word(fac, at(ord, 0), mo, nmaps);
+            branch(tape.GEU, x, ld(best), next);
+            emit(tape.SET, ld(best), x, 0);
+            here(next);
+            emit(tape.SET, m8, two(tape.ADD, mo, int(8)), 0);
+            branch(tape.LTU, m8, int(nmaps * 8), again);
+        } else {
+            let done_stage: i64 = label();
+            let mut start_p: i64 = 0;
+            let mut best_mo: i64 = 0;
+            if !from_winners {
+                wcount = emit(tape.CELL, int(0), 0, 0);
+                best_mo = emit(tape.CELL, int(0), 0, 0);
+                let m8: i64 = emit(tape.CELL, int(0), 0, 0);
+                let again0: i64 = label(); let tie0: i64 = label(); let next0: i64 = label();
+                here(again0);
+                let mo0: i64 = emit(tape.ADD, m8, int(0), 0);
+                let x0: i64 = image_word(fac, at(ord, 0), mo0, nmaps);
+                branch(tape.GTU, x0, ld(best), next0);
+                branch(tape.EQ, x0, ld(best), tie0);
+                emit(tape.SET, ld(best), x0, 0);
+                emit(tape.SET, best_mo, mo0, 0);
+                emit(tape.SET, wcount, int(8), 0);
+                tape.jump(next0);
+                here(tie0);
+                let wc0: i64 = emit(tape.ADD, wcount, int(0), 0);
+                let had_tie: i64 = label();
+                branch(tape.NE, wc0, int(8), had_tie);
+                emit(tape.PUT, int(win_buf), emit(tape.ADD, best_mo, int(0), 0), 0);
+                here(had_tie);
+                emit(tape.PUT, two(tape.ADD, int(win_buf), wc0), mo0, 0);
+                emit(tape.SET, wcount, two(tape.ADD, wc0, int(8)), 0);
+                here(next0);
+                emit(tape.SET, m8, two(tape.ADD, mo0, int(8)), 0);
+                branch(tape.LTU, m8, int(nmaps * 8), again0);
+                if n_ord == 1 && keep_winners { emit(tape.PUT, int(win_buf), emit(tape.ADD, best_mo, int(0), 0), 0); }
+                start_p = 1;
+            }
+            let mut p: i64 = start_p;
+            while p < n_ord {
+                let tie_p: i64 = label();
+                branch(tape.NE, wcount, int(8), tie_p);
+                let win_mo: i64 = if p == 1 && best_mo != 0 { emit(tape.ADD, best_mo, int(0), 0) } else { emit(tape.AT, int(win_buf), 0, 0) };
+                if p == 1 && best_mo != 0 && keep_winners { emit(tape.PUT, int(win_buf), win_mo, 0); }
+                let mut j: i64 = p;
+                while j < n_ord { emit(tape.SET, ld(best + j * 8), image_word_one(fac, at(ord, j), win_mo, words, nmaps, from_winners), 0); j = j + 1; }
+                tape.jump(done_stage);
+                here(tie_p);
+                c = 0;
+                while c < chunks {
+                    if chunk(c, 8) == fac && !is_eager_chunk(c, from_winners) && ld(FIRST_PASS + c * 8) == p { st(BASE + c * 8, chunk_base(c, words, nmaps)); }
+                    c = c + 1;
+                }
+                let save_win: bool = p < n_ord - 1 || keep_winners;
+                let ncount: i64 = if save_win { emit(tape.CELL, int(0), 0, 0) } else { 0 };
+                let k: i64 = emit(tape.CELL, int(0), 0, 0);
+                let again_p: i64 = label(); let next_p: i64 = label();
+                here(again_p);
+                let ko: i64 = emit(tape.ADD, k, int(0), 0);
+                let mo: i64 = emit(tape.AT, two(tape.ADD, int(win_buf), ko), 0, 0);
+                let xp: i64 = image_word(fac, at(ord, p), mo, nmaps);
+                if !save_win {
+                    branch(tape.GEU, xp, ld(best + p * 8), next_p);
+                    emit(tape.SET, ld(best + p * 8), xp, 0);
+                } else {
+                    let tie_in: i64 = label();
+                    branch(tape.GTU, xp, ld(best + p * 8), next_p);
+                    branch(tape.EQ, xp, ld(best + p * 8), tie_in);
+                    emit(tape.SET, ld(best + p * 8), xp, 0);
+                    emit(tape.PUT, int(win_buf), mo, 0);
+                    emit(tape.SET, ncount, int(8), 0);
+                    tape.jump(next_p);
+                    here(tie_in);
+                    let nc: i64 = emit(tape.ADD, ncount, int(0), 0);
+                    emit(tape.PUT, two(tape.ADD, int(win_buf), nc), mo, 0);
+                    emit(tape.SET, ncount, two(tape.ADD, nc, int(8)), 0);
+                }
+                here(next_p);
+                emit(tape.SET, k, two(tape.ADD, ko, int(8)), 0);
+                branch(tape.LTU, k, wcount, again_p);
+                if save_win { emit(tape.SET, wcount, ncount, 0); }
+                p = p + 1;
+            }
+            here(done_stage);
+        }
+        i = 0;
+        while i < n_ord { or_into(out + at(ord, i) * 8, ld(best + i * 8)); i = i + 1; }
+        wcount
+    }
+}
+
+fn emit_combine(a: i64, acc_idx: i64, wcount: i64) {
+    @unsafe {
+        if a == NFACTORS {
+            if H_SIZE == 1 {
+                let mo: i64 = emit(tape.AT, two(tape.ADD, int(PROD), acc_idx), 0, 0);
+                let wc: i64 = emit(tape.ADD, wcount, int(0), 0);
+                emit(tape.PUT, two(tape.ADD, int(WINNERS), wc), mo, 0);
+                emit(tape.SET, wcount, two(tape.ADD, wc, int(8)), 0);
+                return;
+            }
+            let ih: i64 = emit(tape.CELL, int(0), 0, 0);
+            let again: i64 = label();
+            here(again);
+            let iho: i64 = emit(tape.ADD, ih, int(0), 0);
+            let idx: i64 = two(tape.ADD, acc_idx, iho);
+            let mo: i64 = emit(tape.AT, two(tape.ADD, int(PROD), idx), 0, 0);
+            let wc: i64 = emit(tape.ADD, wcount, int(0), 0);
+            emit(tape.PUT, two(tape.ADD, int(WINNERS), wc), mo, 0);
+            emit(tape.SET, wcount, two(tape.ADD, wc, int(8)), 0);
+            emit(tape.SET, ih, two(tape.ADD, iho, int(8)), 0);
+            branch(tape.LTU, ih, int(H_SIZE * 8), again);
+            return;
+        }
+        let k: i64 = emit(tape.CELL, int(0), 0, 0);
+        let again: i64 = label();
+        here(again);
+        let ko: i64 = emit(tape.ADD, k, int(0), 0);
+        let jo: i64 = emit(tape.AT, two(tape.ADD, int(ld(FAC_WIN + a * 8)), ko), 0, 0);
+        let sq: i64 = ld(FAC_STRIDE + a * 8) / 8;
+        let term: i64 = if sq == 1 { jo } else if (sq & (sq - 1)) == 0 { two(tape.SHL, jo, int(shape.width(sq))) } else { two(tape.MUL, jo, int(sq)) };
+        let next_acc: i64 = if a == 0 { term } else { two(tape.ADD, acc_idx, term) };
+        emit_combine(a + 1, next_acc, wcount);
+        emit(tape.SET, k, two(tape.ADD, ko, int(8)), 0);
+        branch(tape.LTU, k, ld(FAC_WCNT + a * 8), again);
+    }
+}
+
+fn lowest_words(words: i64, out: i64) {
+    @unsafe {
+        let chunks: i64 = cnt(CHUNKS) / CHUNK;
+        let rows: i64 = cnt(ROWS) / ROW_STEP;
+        let nmaps: i64 = sym.count();
+        BASE = grab(chunks + 1); ORBIT = grab(rows + 1);
+        let mut i: i64 = 0;
+        // Calls come first, so that nothing has to be kept for long.
+        while i < rows { let l: i64 = at(ROWS, i * ROW_STEP); st(ORBIT + i * 8, images_of(l, ld(words + shape.word(from_leaf(l)) * 8))); i = i + 1; }
+        if NFACTORS == 0 {
+            run_stage(-1, ORDER, nmaps, WINNERS, 0, false, words, out);
+            return;
+        }
+        let has_trail: bool = cnt(TRAIL_ORDER) > 0;
+        let mut a: i64 = 0;
+        while a < NFACTORS {
+            let wc: i64 = run_stage(a, ld(FAC_ORDER + a * 8), cnt(ld(COSETS + a * 8)), ld(FAC_WIN + a * 8), 0, has_trail, words, out);
+            st(FAC_WCNT + a * 8, wc);
+            a = a + 1;
+        }
+        if !has_trail { return; }
+        let wcount: i64 = emit(tape.CELL, int(0), 0, 0);
+        emit_combine(0, 0, wcount);
+        run_stage(-1, TRAIL_ORDER, nmaps, WINNERS, wcount, false, words, out);
+    }
+}
+
+fn raw_index(c: i64, words: i64) -> i64 {
+    let p: i64 = chunk(c, 0);
+    let w: i64 = ld(words + chunk(c, 2) * 8);
+    if piece(p, 0) != ELEMENTS { return tape.field(w, chunk(c, 3), chunk(c, 4)); }
+    // How many of these elements are there stands above their bits.
+    let s: i64 = from_leaf(piece(p, 1));
+    let n: i64 = piece(p, 3);
+    let from: i64 = piece(p, 2);
+    let e: i64 = bits(shape.b(s));
+    let length: i64 = tape.field(ld(words + shape.word(s) * 8), shape.shift(s), shape.length_bits(s));
+    let past: i64 = two(tape.SUB, length, int(from));
+    let some: i64 = tape.pick(tape.test(tape.GT, past, int(n)), int(n), past);
+    let there: i64 = if from == 0 { some } else { tape.pick(tape.test(tape.LT, past, int(0)), int(0), some) };
+    two(tape.OR, tape.field(w, chunk(c, 3), n * e), two(tape.SHL, there, int(n * e)))
+}
+
+fn add_rows_to_word(i: i64, mo: i64, nmaps: i64, sum: i64) {
+    @unsafe {
+        let mut r: i64 = 0;
+        while r < cnt(ROWS) / ROW_STEP {
+            let targets: i64 = at(ROWS, r * ROW_STEP + 2);
+            if ((targets >> i) & 1) == 1 {
+                let l: i64 = at(ROWS, r * ROW_STEP);
+                let off: i64 = at(ROWS, r * ROW_STEP + 1);
+                let v: i64 = emit(tape.AT, two(tape.ADD, ld(ORBIT + r * 8), mo), 0, 0);
+                if off < 0 {
+                    or_into(sum, two(tape.SHL, v, int(shape.shift(to_leaf(l)))));
+                } else {
+                    let before: i64 = count_of(targets & ((1 << i) - 1));
+                    let base: i64 = TABLES + off;
+                    let sh: i64 = emit(tape.AT, two(tape.ADD, int(base), mo), 0, 0);
+                    let msk: i64 = emit(tape.AT, two(tape.ADD, int(base), mo), 0, (1 + before) * nmaps * 8);
+                    or_into(sum, two(tape.SHL, two(tape.AND, v, msk), sh));
+                }
+            }
+            r = r + 1;
+        }
+    }
+}
+
+// Key word i of the state's image inside factor fac (-1 for trailing) under slot offset mo (= j * 8).
+fn image_word(fac: i64, i: i64, mo: i64, nmaps: i64) -> i64 {
+    @unsafe {
+        let sum: i64 = grab(1);
+        let mut c: i64 = 0;
+        while c < cnt(CHUNKS) / CHUNK {
+            let targets: i64 = chunk(c, 5);
+            if chunk(c, 8) == fac && ((targets >> i) & 1) == 1 {
+                let before: i64 = count_of(targets & ((1 << i) - 1));
+                or_into(sum, emit(tape.AT, two(tape.ADD, ld(BASE + c * 8), mo), 0, before * nmaps * 8));
+            }
+            c = c + 1;
+        }
+        if fac < 0 { add_rows_to_word(i, mo, nmaps, sum); }
+        if ld(sum) == 0 { int(0) } else { ld(sum) }
+    }
+}
+
+// Single-winner fast path for key word i: lazy chunks skip memory loads when their bits are 0,
+// and sequence element chunks skip index calculation when the sequence length does not reach them.
+fn image_word_one(fac: i64, i: i64, mo: i64, words: i64, nmaps: i64, from_winners: bool) -> i64 {
+    @unsafe {
+        let sum: i64 = grab(1);
+        let mut has_skip: bool = false;
+        let mut c: i64 = 0;
+        while c < cnt(CHUNKS) / CHUNK {
+            let targets: i64 = chunk(c, 5);
+            if chunk(c, 8) == fac && ((targets >> i) & 1) == 1 {
+                let before: i64 = count_of(targets & ((1 << i) - 1));
+                if is_eager_chunk(c, from_winners) {
+                    or_into(sum, emit(tape.AT, two(tape.ADD, ld(BASE + c * 8), mo), 0, before * nmaps * 8));
+                } else if chunk(c, 7) == 1 {
+                    has_skip = true;
+                } else {
+                    let b: i64 = chunk_base(c, words, nmaps);
+                    or_into(sum, emit(tape.AT, two(tape.ADD, b, mo), 0, before * nmaps * 8));
+                }
+            }
+            c = c + 1;
+        }
+        if fac < 0 { add_rows_to_word(i, mo, nmaps, sum); }
+        if !has_skip { return if ld(sum) == 0 { int(0) } else { ld(sum) }; }
+        let acc: i64 = emit(tape.CELL, if ld(sum) == 0 { int(0) } else { ld(sum) }, 0, 0);
+        c = 0;
+        while c < cnt(CHUNKS) / CHUNK {
+            let targets: i64 = chunk(c, 5);
+            if chunk(c, 8) == fac && ((targets >> i) & 1) == 1 && !is_eager_chunk(c, from_winners) && chunk(c, 7) == 1 {
+                let before: i64 = count_of(targets & ((1 << i) - 1));
+                let skip: i64 = label();
+                let p0: i64 = chunk(c, 0);
+                if piece(p0, 0) == ELEMENTS {
+                    let s: i64 = from_leaf(piece(p0, 1));
+                    let length: i64 = tape.field(ld(words + shape.word(s) * 8), shape.shift(s), shape.length_bits(s));
+                    branch(tape.LEU, length, int(piece(p0, 2)), skip);
+                }
+                let x: i64 = raw_index(c, words);
+                if piece(p0, 0) != ELEMENTS { branch(tape.EQ, x, int(0), skip); }
+                let row_bytes: i64 = count_of(targets) * nmaps * 8;
+                let off: i64 = if (row_bytes & (row_bytes - 1)) == 0 { two(tape.SHL, x, int(shape.width(row_bytes))) } else { two(tape.MUL, x, int(row_bytes)) };
+                let addr: i64 = two(tape.ADD, int(TABLES + chunk(c, 6)), off);
+                let v: i64 = emit(tape.AT, two(tape.ADD, addr, mo), 0, before * nmaps * 8);
+                emit(tape.SET, acc, two(tape.OR, acc, v), 0);
+                here(skip);
+            }
+            c = c + 1;
+        }
+        emit(tape.ADD, acc, int(0), 0)
+    }
+}
+
+fn finish(e: i64, last: i64, words: i64) {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < K { emit(tape.PUT, e, ld(words + i * 8), W * 8 + 8 + i * 8); i = i + 1; }
+        let h: i64 = visit.hash(words, K);
+        emit(tape.PUT, e, two(tape.OR, h, last), W * 8);
+        emit(tape.FETCH, visit.slot_address(h), 0, 0);
+    }
+}
+
+// Code that works out the keys of the entries from KEYING to KEYED, and their hashes. It asks at the entry at KEYING.
+pub fn keyer() -> i64 {
+    @unsafe {
+        addresses();
+        tape.start();
+        let e: i64 = emit(tape.CELL, emit(tape.LD, tape.B_CTX, 0, ctx.KEYING), 0, 0);
+        let each: i64 = label(); let next: i64 = label(); let done: i64 = label(); let ask: i64 = label();
+        tape.loop_here(each);
+        branch(tape.GEU, e, tape.load(tape.B_CTX, ctx.KEYED), done);
+        emit(tape.ST, tape.B_CTX, e, ctx.KEYING);
+        let last: i64 = emit(tape.AT, e, 0, W * 8);
+        // A VIEW that a helper works out may write something or meet a string, also for a step that changes nothing.
+        branch(tape.NE, two(tape.AND, last, int(if WAY == WHOLE && search.VIEW != 0 { ctx.OUTSIDE } else { ctx.OUTSIDE | ctx.SAME })), int(0), next);
+        let words: i64 = grab(K);
+        if WAY == IMAGES {
+            image_words(e, words);
+            finish(e, last, words);
+            tape.jump(next);
+        } else {
+            let helper: i64 = label();
+            if WAY == VIEWED {
+                ENTRY = e; WORDS = words; OTHERWISE = helper;
+                let f: fn() -> i64 = VIEW;
+                if f() != 0 { finish(e, last, words); tape.jump(next); }
+                let asks: fn() -> i64 = VIEW_ASKS;
+                asks();
+            }
+            if WAY != VIEWED || tape.led(helper) {
+                here(helper);
+                emit(tape.SLOW, 0, 0, WORK);
+                let mut i: i64 = 0;
+                while i < K { st(words + i * 8, emit(tape.AT, e, 0, W * 8 + 8 + i * 8)); i = i + 1; }
+                finish(e, last, words);
+            }
+        }
+        here(next);
+        emit(tape.SET, e, two(tape.ADD, e, int(visit.entry_bytes(W))), 0);
+        tape.jump(each);
+        here(done);
+        emit(tape.LEAVE, 0, 0, ctx.DONE);
+        here(ask);
+        emit(tape.LEAVE, 0, 0, ctx.ASK);
+    }
+    x64.assemble()
+}

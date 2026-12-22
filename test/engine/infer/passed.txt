@@ -1,0 +1,7 @@
+eq: NUM 0..1
+in: NUM 0..2
+sub: BITS 2
+act: NUM 0..3
+implied: NUM 0..1
+1 word, 8 bits
+0 times too small

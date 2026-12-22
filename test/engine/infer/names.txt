@@ -1,0 +1,6 @@
+pc: 3 x ONE of 3
+owner: ONE of 4
+mixed: ONE of 4
+flag: 1 x ONE of 1, 2 x ONE of 2
+1 word, 12 bits
+0 times too small

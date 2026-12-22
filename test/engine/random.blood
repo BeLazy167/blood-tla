@@ -1,0 +1,25 @@
+// Random numbers with a start that is printed, so that a failure can be run again.
+
+static mut SEED: i64 = 1;
+pub fn begin(seed: i64) { @unsafe { SEED = seed * 7919 + 1; } }
+fn step() -> i64 { @unsafe { SEED = SEED * 6364136223846793005 + 1442695040888963407; (SEED >> 33) & 2147483647 } }
+pub fn below(n: i64) -> i64 { step() % n }
+pub fn chance(one_in: i64) -> bool { below(one_in) == 0 }
+
+// Numbers at the edges of what an instruction can hold, and some without a pattern.
+pub fn number() -> i64 {
+    let k: i64 = below(20);
+    if k < 16 { return edge(k); }
+    if k < 18 { return below(1000) - 500; }
+    step() * 4294967296 + step() * 2 + below(2)
+}
+pub const EDGES: i64 = 16;
+pub fn edge(k: i64) -> i64 {
+    if k == 0 { 0 } else if k == 1 { 1 } else if k == 2 { -1 } else if k == 3 { 127 } else if k == 4 { 128 } else if k == 5 { -128 }
+    else if k == 6 { -129 } else if k == 7 { 2147483647 } else if k == 8 { 2147483648 } else if k == 9 { -2147483648 }
+    else if k == 10 { -2147483649 } else if k == 11 { 4294967295 } else if k == 12 { 4294967296 }
+    else if k == 13 { 9223372036854775807 } else if k == 14 { -9223372036854775807 - 1 } else { 1311768467463790320 }
+}
+
+// The ten conditions of tape.blood.
+pub fn condition(k: i64) -> i64 { if k < 6 { k + 2 } else { k + 6 } }

@@ -1,0 +1,750 @@
+// The search that runs generated code: expand, look up, and go on after every exit. Sections 5 and 6 of
+// docs/engine.md say what each step has to keep. What is said about the states stays in search.blood.
+//
+// A generator puts its functions into SHAPES, SUCCESSORS and CHECKS. Without one every variable is HELD
+// and the evaluator makes every successor and tests every new state.
+
+mod mem;
+mod ctx;
+mod lex;
+mod value;
+mod eval;
+mod search;
+mod shape;
+mod tape;
+mod x64;
+mod link;
+mod visit;
+mod live;
+mod keys;
+use mem.{ld, st, grab, arr, cnt, at, say, num, ch};
+
+fn nothing() -> i64 { 0 }
+
+// ---------- what a generator gives; hooks take no arguments, see value.blood ----------
+
+fn anything() -> i64 { @unsafe { ROOTS = shape.all_held(search.VARS); } 0 }
+fn ask() -> i64 { @unsafe { tape.jump(ASK_LABEL); } 0 }
+fn all_checks() -> i64 {
+    @unsafe {
+        if cnt(search.INVARIANTS) > 0 {
+            tape.branch(tape.NE, tape.two(tape.AND, LAST, tape.int(ctx.ALL_CHECKS)), tape.int(0), BAD_LABEL);
+        }
+    }
+    0
+}
+pub static mut SHAPES: fn() -> i64 = anything;      // puts the first shape of each variable into ROOTS
+pub static mut INITIAL: fn() -> i64 = ask;          // operations that write the entries of all initial states
+pub static mut SUCCESSORS: fn() -> i64 = ask;       // operations that write the entries of the state at STATE
+pub static mut CHECKS: fn() -> i64 = all_checks;    // operations that test the state at ENTRY
+pub static mut PLACED: fn() -> i64 = nothing;       // called before the code is written, when every shape has its place
+pub static mut WRITTEN: fn() -> i64 = nothing;      // and when it is written
+pub static mut MORE_STATS: fn() -> i64 = nothing;   // for -stats
+pub static mut LABELS: fn() -> i64 = label_all;     // writes the label of every state, see live.blood
+pub static mut LABELLED: fn() -> i64 = nothing;     // for compare.blood, after that
+pub static mut CAN: i64 = 0;            // what those two need of the lookup, besides deadlocks and constraints
+pub static mut ASK_LABEL: i64 = 0;      // where INITIAL and SUCCESSORS go when the evaluator has to take over
+pub static mut ENTRY: i64 = 0;          // for CHECKS: the entry, its last word, and where a failed test goes
+pub static mut LAST: i64 = 0;
+pub static mut BAD_LABEL: i64 = 0;
+
+// For compare.blood: around each lookup, and when the evaluator checks the entry at CHECKING.
+pub static mut BEFORE_LOOK: fn() -> i64 = nothing;
+pub static mut AFTER_LOOK: fn() -> i64 = nothing;
+pub static mut ON_CHECK: fn() -> i64 = nothing;
+pub static mut CHECKING: i64 = 0;
+pub static mut ASKED: i64 = -2;         // the state the evaluator has expanded last, -1 for the initial states
+
+pub static mut CHUNK: i64 = 64;         // sources in a chunk, at most 64
+pub static mut FEW: i64 = 0;            // when not 0, the buffer is full after so many entries
+pub static mut NUMBERS: bool = false;   // state numbers in the slots, whatever the states look like
+
+// ---------- the store ----------
+
+pub static mut C: i64 = 0;              // the context block
+pub static mut W: i64 = 0;              // words of a state
+pub static mut SIZE: i64 = 0;           // bytes of an entry
+pub static mut ROOTS: i64 = 0;          // the shape of each variable
+static mut STATES: i64 = 0;             // growing arrays: W words for each state,
+static mut PARENTS: i64 = 0;            // and 4 bytes, two parents in a word,
+static mut KEYS: i64 = 0;               // and the key words
+
+const FULL: i64 = 1048576;              // bytes in the buffer after which it is drained
+pub const SPARE: i64 = 3145728;         // what one source may write without a test for a full buffer
+
+pub fn c(at: i64) -> i64 { @unsafe { ld(C + at) } }
+pub fn set(at: i64, x: i64) { @unsafe { st(C + at, x); } }
+pub fn state(i: i64) -> i64 { @unsafe { ld(STATES) + i * W * 8 } }
+pub fn key(i: i64) -> i64 { @unsafe { ld(KEYS) + i * keys.K * 8 } }
+pub fn parent(i: i64) -> i64 {
+    let two: i64 = at(@unsafe { PARENTS }, i / 2);
+    let p: i64 = (if i % 2 == 0 { two } else { two >> 32 }) & 4294967295;
+    if p == 4294967295 { -1 } else { p }
+}
+fn end_of(source: i64) -> i64 { c(ctx.ENDS) + source * 8 }
+
+pub fn unpack(words: i64, row: i64) {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < search.VARS { st(row + i * 8, shape.decode(ld(ROOTS + i * 8), words)); i = i + 1; }
+    }
+}
+
+// The states whose words do not tell an empty function from <<>>: [number, row for the evaluator], by number.
+static mut KEPT: i64 = 0;
+static mut ASIDE: i64 = 0;      // such a row while it is not known whether the state is new,
+static mut SHAPED: bool = false;        // and whether there is one
+// The place in KEPT of the first such state from number s on.
+fn kept_from(s: i64) -> i64 {
+    @unsafe {
+        let mut lo: i64 = 0;
+        let mut hi: i64 = cnt(KEPT) / 2;
+        while lo < hi {
+            let m: i64 = (lo + hi) / 2;
+            if at(KEPT, 2 * m) < s { lo = m + 1; } else { hi = m; }
+        }
+        lo
+    }
+}
+pub fn kept(s: i64) -> i64 {
+    @unsafe {
+        let i: i64 = kept_from(s);
+        if 2 * i < cnt(KEPT) && at(KEPT, 2 * i) == s { at(KEPT, 2 * i + 1) } else { 0 }
+    }
+}
+// The row from which the evaluator works out the successors of a state.
+pub fn load(s: i64, row: i64) {
+    let r: i64 = kept(s);
+    if r != 0 { search.copy(r, row); } else { unpack(state(s), row); }
+}
+
+// Writes a row of plain values as state words. Returns the first variable whose shape is too small, or -1.
+static mut TOO_SMALL: i64 = 0;          // the part of its shape that refused
+pub fn pack(row: i64, words: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < W { st(words + i * 8, 0); i = i + 1; }
+        i = 0;
+        while i < search.VARS {
+            TOO_SMALL = shape.encode(ld(ROOTS + i * 8), ld(row + i * 8), words);
+            if TOO_SMALL != 0 { return i; }
+            i = i + 1;
+        }
+    }
+    -1
+}
+
+// ---------- running code that a Blood function may leave ----------
+
+const EXPANDING: i64 = 0; const LOOKING: i64 = 1; pub const TRYING: i64 = 2;    // they nest in this order
+const SAVED: i64 = link.SAVED + 8;      // and the number of strings that have been met
+static mut SAVES: i64 = 0;
+static mut REPORT: fn() -> i64 = nothing;       // what starts an error message
+
+fn save(which: i64) {
+    let p: i64 = @unsafe { SAVES } + which * SAVED;
+    link.save(p);
+    st(p + link.SAVED, lex.ranks());
+    // What a function writes before it is left has to stay in the buffer, where it can be taken back.
+    mem.hold();
+}
+
+pub fn run(code: i64, which: i64) -> i64 {
+    @unsafe {
+        let start: fn() -> i64 = value.FAIL_START;
+        save(which);
+        link.leave_on_failure();
+        let r: i64 = link.run(code, C);
+        value.FAIL_START = start;
+        if r == ctx.ASK {
+            let p: i64 = SAVES + which * SAVED;
+            link.restore(p);
+            lex.forget_ranks(ld(p + link.SAVED));
+            if UNSURE { give_up(); }
+        } else { mem.release(); }
+        r
+    }
+}
+
+// The evaluator met an EXCEPT that <<>> refuses and an empty function does not, and the state does not tell which one it
+// has, see eval.ALIKE. All of the search is left, one run after the other, so that each takes back its output.
+static mut UNSURE: bool = false;
+fn give_up() -> i64 { if link.running() { link.leave() } else { link.leave_all() } }
+fn unsure() -> i64 { @unsafe { UNSURE = true; } give_up() }
+
+// ---------- looking up ----------
+
+static mut COUNTED: i64 = 0;            // the entries before this one are in search.GENERATED
+static mut TAKING_OVER: bool = false;   // the entry is the state that the evaluator has just made
+
+// Looks up the entries from NEXT to end. Sources below closed are complete.
+fn look(closed: i64, end: i64) {
+    @unsafe {
+        set(ctx.CLOSED, closed); set(ctx.END, end);
+        let count: i64 = c(ctx.COUNT);
+        let n: i64 = (end - c(ctx.NEXT)) / SIZE;
+        mem.cut(STATES, count * W); mem.room(STATES, n * W);
+        mem.cut(PARENTS, (count + 1) / 2); mem.room(PARENTS, n / 2 + 1);
+        visit.room(C, n, GROW);
+        if live.ON {
+            let edges: i64 = edge_count();
+            mem.cut(live.EDGES, (edges + 1) / 2); mem.room(live.EDGES, n / 2 + 1);
+            set(ctx.EDGE_BASE, ld(live.EDGES)); set(ctx.EDGES, ld(live.EDGES) + edges * 4);
+            mem.cut(live.ENDS, count); mem.room(live.ENDS, 1);
+            set(ctx.EDGE_ENDS, ld(live.ENDS));
+        }
+        mem.cut(KEYS, count * keys.K); mem.room(KEYS, n * keys.K);
+        set(ctx.STATES, ld(STATES)); set(ctx.PARENTS, ld(PARENTS)); set(ctx.KEYS, ld(KEYS));
+        let before: fn() -> i64 = BEFORE_LOOK;
+        before();
+        if !TAKING_OVER { COUNTED = c(ctx.NEXT); }
+        loop {
+            let r: i64 = run(LOOK, LOOKING);
+            if c(ctx.NEXT) > COUNTED {
+                let more: i64 = (c(ctx.NEXT) - COUNTED) / SIZE;
+                COUNTED = c(ctx.NEXT);
+                // TLC says how many initial states there are while it counts them.
+                if search.LEVEL == 0 { let mut i: i64 = 0; while i < more { search.counted(); i = i + 1; } }
+                else { search.GENERATED = search.GENERATED + more; }
+            }
+            if r == ctx.DONE { break; }
+            if r == ctx.DEADLOCK { search.deadlocked(); }
+            if r == ctx.ASK { HELPERS_LEFT = HELPERS_LEFT + 1; }
+            check_entry(c(ctx.NEXT) - SIZE, r != ctx.PROPERTY);
+        }
+        if SHAPED && c(ctx.COUNT) > count {
+            let r: i64 = grab(search.VARS);
+            search.copy(ASIDE, r);
+            mem.add(KEPT, count); mem.add(KEPT, r);
+        }
+        let after: fn() -> i64 = AFTER_LOOK;
+        after();
+    }
+}
+
+// ---------- keys ----------
+
+static mut KEYER: i64 = 0;
+static mut KEY_ASKS: i64 = 0;
+// Works out the keys of the entries from NEXT to end. Returns the first entry whose key asked, or 0. What was looked up before it
+// is all that may be looked up now.
+fn work_out_keys(end: i64) -> i64 {
+    @unsafe {
+        if keys.K == 0 || c(ctx.NEXT) >= end { return 0; }
+        set(ctx.KEYING, c(ctx.NEXT)); set(ctx.KEYED, end);
+        if run(KEYER, EXPANDING) == ctx.DONE { return 0; }
+        KEY_ASKS = KEY_ASKS + 1;
+    }
+    c(ctx.KEYING)
+}
+// The source of an entry, when those below open are complete.
+fn source_of(e: i64, open: i64) -> i64 {
+    let mut s: i64 = c(ctx.SOURCE);
+    while s < open && ld(end_of(s)) <= e { s = s + 1; }
+    s
+}
+
+// The evaluator decides about a state whose tests failed or could not be decided. It comes back only when
+// the state is good. The invariants of a known state have been tested before, but a step to it can still break a
+// property of steps.
+fn check_entry(e: i64, invariants: bool) {
+    @unsafe {
+        CHECKS_MADE = CHECKS_MADE + 1;
+        if !invariants { KNOWN_CHECKED = KNOWN_CHECKED + 1; }
+        CHECKING = e;
+        let note: fn() -> i64 = ON_CHECK;
+        note();
+        let area: i64 = eval.area();
+        // The evaluator's own state is there already, in NEXT or ROW as the spec writes it.
+        if !TAKING_OVER {
+            if live.ON && search.LEVEL > 0 { drained_successors(c(ctx.FIRST) + c(ctx.SOURCE)); }
+            unpack(e, search.PLAIN);
+            search.copy(search.PLAIN, search.SHAPED);
+            if search.LEVEL > 0 { search.copy(search.PLAIN, search.NEXT); }
+            if search.LEVEL > 0 && (live.ON || live.many(live.STEPS) > 0) { load(c(ctx.FIRST) + c(ctx.SOURCE), search.ROW); }
+        }
+        let kept: bool = invariants && (ld(e + W * 8) & ctx.OUTSIDE) == 0;
+        if invariants {
+            eval.look_at(search.SHAPED, search.UNSET, 0);
+            search.check_invariants(kept);
+        }
+        search.check_steps(kept);
+        search.WORK = search.W_STATE;
+        eval.area_back(area);
+    }
+}
+
+// Expand calls this when the buffer is full. The states and the table may move.
+fn drain() -> i64 {
+    @unsafe {
+        DRAINS = DRAINS + 1;
+        let s: i64 = c(ctx.AT);
+        if c(ctx.OUT) > (if s > c(ctx.SOURCE) { ld(end_of(s - 1)) } else { c(ctx.BUFFER) }) { DRAINS_INSIDE = DRAINS_INSIDE + 1; }
+        // Errors are reported here, and what is written or met stays, also when expand is left later.
+        let leaving: fn() -> i64 = value.FAIL_START;
+        value.FAIL_START = REPORT;
+        mem.release();
+        let bad: i64 = work_out_keys(c(ctx.OUT));
+        if bad != 0 { set(ctx.AT, source_of(bad, c(ctx.AT))); }
+        look(c(ctx.AT), if bad != 0 { bad } else { c(ctx.OUT) });
+        empty_buffer();
+        save(EXPANDING);
+        value.FAIL_START = leaving;
+        // The evaluator goes on at that entry, and what the code would have made after it is made again.
+        if bad != 0 { link.leave(); }
+    }
+    0
+}
+
+fn empty_buffer() {
+    set(ctx.NEXT, c(ctx.BUFFER)); set(ctx.OUT, c(ctx.BUFFER));
+    set(ctx.STATE, state(c(ctx.FIRST) + c(ctx.AT)));
+}
+
+// ---------- the evaluator in place of generated code ----------
+
+static mut SKIP: i64 = 0;               // successors of the asked state that a drain has looked up
+static mut SEEN: i64 = 0;               // successors the evaluator has made of it
+static mut RESTART: bool = false;
+static mut GIVEN_UP: bool = false;      // a VIEW leaves a state with a value that has no end, so the old search has to do it
+
+// Finishes one state from the evaluator before the next one is made.
+fn arrived() -> i64 {
+    @unsafe {
+        SEEN = SEEN + 1;
+        if SEEN <= SKIP { return 0; }
+        let area: i64 = eval.area();
+        let initial: i64 = eval.initial();
+        let number: i64 = eval.state();
+        search.counted();
+        let inside: bool = search.accepted();
+        if live.ON && inside {
+            if ASKED >= 0 { live.successor(search.SHAPED); }
+            else { search.WORK = search.W_LIVE; live.first(search.SHAPED); eval.look_at(search.SHAPED, search.UNSET, 0); }
+        }
+        let e: i64 = c(ctx.BUFFER);
+        let v: i64 = pack(search.PLAIN, e);
+        let mut fits: bool = v < 0;
+        if !fits {
+            let wider: i64 = shape.widen(ld(ROOTS + v * 8), TOO_SMALL, shape.refused_value());
+            if wider == 0 { GIVEN_UP = true; } else { st(ROOTS + v * 8, wider); }
+        } else if keys.K > 0 && inside {
+            search.WORK = search.W_VIEW;
+            set(ctx.KEYING, e); set(ctx.KEYED, e + SIZE);
+            st(e + W * 8, 0);
+            if !keys.by_tables() || run(KEYER, EXPANDING) != ctx.DONE { fits = keys.put(search.key(search.PLAIN, search.SHAPED), search.PLAIN, e); }
+        }
+        if !fits {
+            RESTART = true;
+            eval.stop();
+        } else {
+            st(e + W * 8, ctx.ALL_CHECKS | steps_or_starts(ASKED < 0) | (if inside { 0 } else { ctx.OUTSIDE }));
+            set(ctx.NEXT, e);
+            link.run(FINISH, C);
+            COUNTED = e + SIZE;
+            // The invariants may look at other states, so the shapes of this one are put aside first.
+            SHAPED = !eval.ALIKE && search.is_shaped();
+            if SHAPED { search.copy(search.SHAPED, ASIDE); }
+            look(c(ctx.SOURCE), e + SIZE);
+            SHAPED = false;
+        }
+        search.evaluator_back(area, initial, number);
+    }
+    0
+}
+
+// The flag of an entry for which nobody has tested the properties of steps, or for an initial state those of its start.
+pub fn steps_or_starts(initial: bool) -> i64 { @unsafe { if live.many(if initial { live.STARTS } else { live.STEPS }) > 0 { ctx.STEP } else { 0 } } }
+
+// The successors of a source that a drain has looked up, as live.blood wants them.
+fn drained_successors(s: i64) {
+    @unsafe {
+        live.begin_source();
+        let mut i: i64 = live.from(s);
+        while i < edge_count() { load(live.edge(i), search.NEXT); live.successor(search.NEXT); i = i + 1; }
+    }
+}
+
+// Expands a source, or makes the initial states, for code that has asked.
+fn take_over(source: i64) {
+    @unsafe {
+        ASKS = ASKS + 1;
+        if c(ctx.MADE) > 0 { ASKS_INSIDE = ASKS_INSIDE + 1; }
+        ASKED = c(ctx.FIRST) + source;
+        TAKING_OVER = true; SKIP = c(ctx.MADE) / SIZE; SEEN = 0;
+        search.WORK = search.W_STATE;
+        eval.EMIT = arrived;
+        let area: i64 = eval.area();
+        if live.ON && ASKED >= 0 { drained_successors(ASKED); }
+        search.clear(search.NEXT);
+        if ASKED < 0 {
+            search.clear(search.ROW);
+            eval.look_at(search.ROW, search.UNSET, 1);
+            eval.run_all(search.INITS);
+        } else {
+            load(ASKED, search.ROW);
+            eval.look_at(search.ROW, search.NEXT, 0);
+            eval.run(search.ACTION, 0);
+            // A deadlock comes before what is wrong with the state itself.
+            if live.ON && !RESTART && (SEEN > 0 || search.DEADLOCK == 0) { search.WORK = search.W_LIVE; live.close(search.ROW, LABEL); search.WORK = search.W_STATE; }
+        }
+        eval.area_back(area);
+        TAKING_OVER = false;
+    }
+}
+
+fn make_initial_states() {
+    if cnt(@unsafe { search.INITS }) == 0 { return; }
+    empty_buffer();
+    if run(@unsafe { INIT }, EXPANDING) == ctx.DONE {
+        let bad: i64 = work_out_keys(c(ctx.OUT));
+        look(0, if bad == 0 { c(ctx.OUT) } else { bad });
+        if bad == 0 { return; }
+    }
+    take_over(0);
+}
+
+// ---------- the code ----------
+
+static mut INIT: i64 = 0;
+static mut EXPAND: i64 = 0;
+static mut LOOK: i64 = 0;
+static mut FINISH: i64 = 0;
+static mut GROW: i64 = 0;
+static mut DRAIN: i64 = 0;              // the address of drain
+
+// Operations that drain a full buffer. They stand before each source. INITIAL and SUCCESSORS put them after
+// each entry when they can write more than SPARE bytes.
+pub fn drain_when_full() {
+    let room: i64 = tape.label();
+    tape.branch(tape.LTU, tape.emit(tape.BASE, tape.B_OUT, 0, 0), tape.load(tape.B_CTX, ctx.LIMIT), room);
+    tape.emit(tape.SLOW, 0, 0, @unsafe { DRAIN });
+    tape.here(room);
+}
+
+fn write_init() {
+    @unsafe {
+        tape.start();
+        ASK_LABEL = tape.label();
+        let states: fn() -> i64 = INITIAL;
+        states();
+        tape.emit(tape.LEAVE, 0, 0, ctx.DONE);
+        tape.here(ASK_LABEL);
+        tape.emit(tape.LEAVE, 0, 0, ctx.ASK);
+        INIT = x64.assemble();
+    }
+}
+
+fn write_expand() {
+    @unsafe {
+        tape.start();
+        ASK_LABEL = tape.label();
+        let source: i64 = tape.emit(tape.CELL, tape.emit(tape.LD, tape.B_CTX, 0, ctx.AT), 0, 0);
+        let next: i64 = tape.label(); let end: i64 = tape.label();
+        tape.loop_here(next);
+        tape.branch(tape.GE, source, tape.load(tape.B_CTX, ctx.SOURCES), end);
+        tape.emit(tape.ST, tape.B_CTX, source, ctx.AT);
+        drain_when_full();
+        let successors: fn() -> i64 = SUCCESSORS;
+        successors();
+        let place: i64 = tape.two(tape.ADD, tape.load(tape.B_CTX, ctx.ENDS), tape.two(tape.SHL, source, tape.int(3)));
+        tape.emit(tape.PUT, place, tape.emit(tape.BASE, tape.B_OUT, 0, 0), 0);
+        tape.emit(tape.BUMP, tape.B_STATE, 0, W * 8);
+        tape.emit(tape.SET, source, tape.two(tape.ADD, source, tape.int(1)), 0);
+        tape.jump(next);
+        tape.here(end);
+        tape.emit(tape.LEAVE, 0, 0, ctx.DONE);
+        tape.here(ASK_LABEL);
+        tape.emit(tape.LEAVE, 0, 0, ctx.ASK);
+        EXPAND = x64.assemble();
+    }
+}
+
+fn checks(e: i64, last: i64, bad: i64) {
+    @unsafe {
+        ENTRY = e; LAST = last; BAD_LABEL = bad;
+        let tests: fn() -> i64 = CHECKS;
+        tests();
+    }
+}
+
+fn write_code() {
+    @unsafe {
+        keys.choose(ROOTS, search.VARS);
+        W = shape.place(ROOTS, search.VARS);
+        let used: i64 = shape.used();
+        let placed: fn() -> i64 = PLACED;
+        placed();
+        keys.settle(W);
+        let chosen: i64 = visit.layout(W, used, keys.K, live.ON);
+        let layout: i64 = if NUMBERS { visit.NUMBERS } else { chosen };
+        SIZE = visit.entry_bytes(W);
+        let steps: i64 = if live.many(live.STEPS) + live.many(live.STARTS) > 0 { visit.STEP } else { 0 };
+        let limits: bool = cnt(search.CONSTRAINTS) + cnt(search.ACTION_CONSTRAINTS) > 0;
+        x64.unseal(); x64.rewind();
+        write_init();
+        write_expand();
+        LOOK = visit.lookup(W, layout, CAN | steps | (if live.ON { visit.EDGES } else { 0 }) | (if search.DEADLOCK == 1 { visit.DEADLOCK } else { 0 }) | (if limits { visit.OUTSIDE } else { 0 }), checks);
+        if keys.K > 0 { KEYER = keys.keyer(); }
+        FINISH = visit.finisher(W);
+        GROW = visit.grower(layout);
+        x64.seal();
+        let done: fn() -> i64 = WRITTEN;
+        done();
+    }
+}
+
+// ---------- properties of whole behaviours ----------
+
+static mut LABEL: i64 = 0;
+// How many edges have been written.
+pub fn edge_count() -> i64 { (c(ctx.EDGES) - c(ctx.EDGE_BASE)) / 4 }
+fn load_state() -> i64 { @unsafe { load(live.A, live.B); } 0 }
+
+// Works out one label with the evaluator, which reported every error when the state was expanded.
+pub fn label_one(s: i64) { @unsafe { load(s, search.ROW); live.label(search.ROW, ld(live.LABELS) + s * live.WORDS * 8); } }
+fn expanded_so_far() -> i64 { c(ctx.FIRST) + c(ctx.SOURCE) }
+fn label_all() -> i64 { @unsafe { let mut s: i64 = 0; while s < c(ctx.COUNT) { label_one(s); s = s + 1; } } 0 }
+
+fn finish_graph() {
+    @unsafe {
+        let n: i64 = c(ctx.COUNT);
+        mem.cut(live.EDGES, (edge_count() + 1) / 2);
+        mem.cut(live.ENDS, n);
+        mem.room(live.LABELS, n * live.WORDS); mem.cut(live.LABELS, n * live.WORDS);
+        let labels: fn() -> i64 = LABELS;
+        labels();
+        let after: fn() -> i64 = LABELLED;
+        after();
+    }
+}
+
+// ---------- the search ----------
+
+static mut EDGE: i64 = 0;               // the states from here on are on the level after the present one
+
+fn note_depth() { @unsafe { if c(ctx.COUNT) > EDGE { search.DEPTH = search.LEVEL + 1; } } }
+
+fn begin_source_0(first: i64) { set(ctx.FIRST, first); set(ctx.SOURCE, 0); set(ctx.FRESH, 0); set(ctx.MADE, 0); }
+
+// The first source of the chunk from AT on that generated code must not see, or n. Its words look like those of
+// a state with <<>>, and a step that copies them would lose the empty function.
+fn hidden_source(first: i64, n: i64) -> i64 {
+    @unsafe {
+        let i: i64 = kept_from(first + c(ctx.AT));
+        if 2 * i < cnt(KEPT) && at(KEPT, 2 * i) < first + n { at(KEPT, 2 * i) - first } else { n }
+    }
+}
+
+// Expands n states from number first on. Returns false when the search has to start again.
+fn chunk(first: i64, n: i64) -> bool {
+    @unsafe {
+        begin_source_0(first);
+        set(ctx.AT, 0);
+        loop {
+            empty_buffer();
+            let end: i64 = hidden_source(first, n);
+            set(ctx.SOURCES, end);
+            let done: bool = run(EXPAND, EXPANDING) == ctx.DONE;
+            // What was found before the asked state comes first. Its own entries in the buffer are dropped. The
+            // next lookup finds it complete, with nothing more in the buffer.
+            let whole: i64 = if done { end } else { c(ctx.AT) };
+            let last: i64 = if done { c(ctx.OUT) } else if whole > c(ctx.SOURCE) { ld(end_of(whole - 1)) } else { c(ctx.NEXT) };
+            let bad: i64 = work_out_keys(last);
+            if bad != 0 { set(ctx.AT, source_of(bad, whole)); look(c(ctx.AT), bad); }
+            else {
+                if done || whole > c(ctx.SOURCE) { look(whole, last); }
+                if done && end == n { return true; }
+                set(ctx.AT, whole);
+            }
+            let s: i64 = c(ctx.AT);
+            take_over(s);
+            if RESTART { return false; }
+            st(end_of(s), c(ctx.BUFFER));
+            set(ctx.AT, s + 1);
+        }
+    }
+    true
+}
+
+// One search from the initial states on. Returns false when a shape was too small, which is wider now.
+fn search_once() -> bool {
+    @unsafe {
+        write_code();
+        RESTART = false; GIVEN_UP = false; ASKED = -2; EDGE = 0;
+        search.GENERATED = 0; search.DEPTH = 0; search.LEVEL = 0;
+        mem.cut(STATES, 0); mem.cut(PARENTS, 0); mem.cut(KEPT, 0); mem.cut(KEYS, 0);
+        visit.clear(C);
+        set(ctx.COUNT, 0); set(ctx.AT, 0);
+        set(ctx.LIMIT, c(ctx.BUFFER) + (if FEW > 0 { FEW * SIZE } else { FULL }));
+        let mut i: i64 = 0;
+        while i < 32 { st(c(ctx.DEGREES) + i * 8, 0); i = i + 1; }
+        begin_source_0(-1);
+        if live.ON { live.no_graph(); set(ctx.EDGE_BASE, 0); set(ctx.EDGES, 0); }
+        make_initial_states();
+        if RESTART { return false; }
+        // No edge leads to an initial state.
+        set(ctx.EDGES, c(ctx.EDGE_BASE));
+        note_depth();
+        search.COUNT = c(ctx.COUNT);
+        search.initial_done();
+        search.LEVEL = 1;
+        EDGE = c(ctx.COUNT);
+        let mut head: i64 = 0;
+        while head < c(ctx.COUNT) {
+            if head == EDGE { note_depth(); search.LEVEL = search.LEVEL + 1; EDGE = c(ctx.COUNT); }
+            let n: i64 = if EDGE - head > CHUNK { CHUNK } else { EDGE - head };
+            if !chunk(head, n) { return false; }
+            head = head + n;
+        }
+        true
+    }
+}
+
+static mut BEGUN: i64 = 0;      // how much had been written before the search
+fn search_all() -> i64 {
+    link.begin_all();
+    @unsafe {
+        while !search_once() { if GIVEN_UP { return 0; } start_again(); }
+        if live.ON { finish_graph(); }
+        counts(c(ctx.COUNT));
+        search.completed();
+    }
+    0
+}
+// The new search writes the same output first, which is dropped until something new comes.
+fn start_again() {
+    @unsafe {
+        RESTARTS = RESTARTS + 1;
+        if mem.place() > BEGUN { RESTARTS_WRITTEN = RESTARTS_WRITTEN + 1; }
+        mem.again(BEGUN);
+    }
+    link.back_to_mark();
+}
+// First as if <<>> and an empty function were one value. When something tells them apart, once more from the start.
+fn search_for_all(code: i64) {
+    @unsafe {
+        let top: i64 = value.top(); let holds: i64 = mem.holds(); let depth: i64 = eval.depth(); let area: i64 = eval.area();
+        let row: i64 = search.ROW; let next: i64 = search.NEXT; let plain: i64 = search.PLAIN; let shaped: i64 = search.SHAPED;
+        let filling: i64 = eval.FILLING; let kept: i64 = live.KEPT;
+        if link.run_all(code) { return; }
+        value.FAIL_START = REPORT;
+        mem.hold_again(holds); eval.abandon(top); eval.depth_back(depth); eval.area_back(area);
+        // Whoever did a step beside the search had put its own rows there.
+        search.ROW = row; search.NEXT = next; search.PLAIN = plain; search.SHAPED = shaped; eval.FILLING = filling; live.KEPT = kept;
+        TAKING_OVER = false; SHAPED = false; UNSURE = false;
+        search.no_report();
+        start_again();
+        eval.ALIKE = false;
+        link.mark();
+        link.run_all(code);
+    }
+}
+
+fn engine() -> i64 {
+    @unsafe {
+        if !link.setup() { say("Warning: This processor lacks BMI2 or POPCNT, so the evaluator does the search.\n"); return 0; }
+        REPORT = value.FAIL_START;
+        search.BEFORE_REPORT = report;
+        search.EXPANDED = expanded_so_far;
+        C = grab(ctx.BYTES / 8);
+        SAVES = grab(3 * SAVED / 8);
+        keys.setup(C);
+        STATES = arr(65536); PARENTS = arr(8192); KEPT = arr(0); KEYS = arr(0); ASIDE = grab(search.VARS + 1);
+        set(ctx.ROWS, value.ROWS);
+        set(ctx.BUFFER, mem.pages(FULL + SPARE)); set(ctx.ENDS, grab(64)); set(ctx.DEGREES, grab(32));
+        let f: i64 = grab(4);
+        *(f as usize as *mut fn() -> i64) = drain;
+        *((f + 16) as usize as *mut fn() -> i64) = search_all;
+        DRAIN = ld(f);
+        let all: i64 = link.caller(ld(f + 16));
+        if live.ON { LABEL = grab(live.WORDS); live.LOAD = load_state; }
+        let shapes: fn() -> i64 = SHAPES;
+        shapes();
+        BEGUN = mem.place();
+        eval.ALIKE = true; eval.UNSURE = unsure;
+        link.mark();
+        search_for_all(all);
+        if GIVEN_UP {
+            // The other search starts as if this one had never been.
+            mem.again(BEGUN);
+            link.back_to_mark();
+            eval.ALIKE = false;
+            search.BEFORE_REPORT = nothing;
+            search.no_states();
+            search.GENERATED = 0; search.DEPTH = 0; search.LEVEL = 0; search.HEAD = 0; search.TAKEN = 0;
+            search.clear(search.ROW); search.clear(search.NEXT);
+            C = 0;
+            return 0;
+        }
+        mem.quit(0);
+    }
+    0
+}
+
+// Makes the engine do the search. A static that holds a function is null until it is set.
+pub fn choose() {
+    @unsafe {
+        search.ENGINE = engine;
+        SHAPES = anything; INITIAL = ask; SUCCESSORS = ask; CHECKS = all_checks;
+        LABELS = label_all; LABELLED = nothing;
+        PLACED = nothing; WRITTEN = nothing; MORE_STATS = nothing;
+        BEFORE_LOOK = nothing; AFTER_LOOK = nothing; ON_CHECK = nothing;
+    }
+    mem.at_quit(say_stats);
+}
+
+// ---------- reports ----------
+
+fn counts(taken: i64) {
+    @unsafe {
+        note_depth();
+        search.COUNT = c(ctx.COUNT);
+        search.TAKEN = taken;
+        search.FRESH = c(ctx.FRESH);
+        search.DEGREES = arr(32);
+        let mut i: i64 = 0;
+        while i < 32 { mem.add(search.DEGREES, ld(c(ctx.DEGREES) + i * 8)); i = i + 1; }
+    }
+}
+
+// Before search.blood reports something about the state being expanded. It gets the counts and, as if
+// nothing else had been found, the states on the way to that one. An initial state from generated code is made
+// again, because it is shown as the spec writes it. Whatever else that could write or meet comes after it, or
+// the code would have asked.
+fn report() -> i64 {
+    @unsafe {
+        let head: i64 = if c(ctx.FIRST) < 0 { -1 } else { c(ctx.FIRST) + c(ctx.SOURCE) };
+        counts(head + 1);
+        if head < 0 && !TAKING_OVER { search.initial_as_written(search.PLAIN); }
+        let mut n: i64 = 0;
+        let mut x: i64 = head;
+        while x >= 0 { n = n + 1; x = parent(x); }
+        search.STATES = arr(n * search.VARS); search.PARENT = arr(n); search.SHAPES = arr(n);
+        mem.room(search.SHAPES, n);
+        search.HEAD = n - 1;
+        x = head;
+        while x >= 0 { n = n - 1; unpack(state(x), search.stored(n)); mem.put(search.PARENT, n, n - 1); mem.put(search.SHAPES, n, kept(x)); x = parent(x); }
+    }
+    0
+}
+
+pub static mut STATS: bool = false;
+pub static mut RESTARTS: i64 = 0;
+static mut ASKS: i64 = 0; static mut CHECKS_MADE: i64 = 0; static mut DRAINS: i64 = 0;
+pub static mut HELPER_CALLS: i64 = 0;
+// For compare.blood: how often the rarer cases came up. Inside a source means after some of its successors.
+pub static mut ASKS_INSIDE: i64 = 0; pub static mut DRAINS_INSIDE: i64 = 0; pub static mut HELPERS_LEFT: i64 = 0;
+pub static mut KNOWN_CHECKED: i64 = 0; pub static mut RESTARTS_WRITTEN: i64 = 0;
+
+pub fn say_stats() -> i64 {
+    @unsafe {
+        if !STATS || C == 0 { return 0; }
+        say("Engine: "); num(ASKS); say(" states expanded by the evaluator, "); num(CHECKS_MADE); say(" entries checked by it, ");
+        num(RESTARTS); say(" restarts, "); num(DRAINS); say(" drains, "); num(HELPER_CALLS); say(" helper calls, "); num(W); say(" words in a state\n");
+        if keys.K > 0 { say("Engine: "); num(keys.K); say(" words in a key, "); num(keys.CALLS); say(" keys by a helper, "); num(KEY_ASKS); say(" keys that asked, tables "); num(keys.MAKING / 1000); say(" us\n"); }
+        let more: fn() -> i64 = MORE_STATS;
+        more();
+    }
+    0
+}

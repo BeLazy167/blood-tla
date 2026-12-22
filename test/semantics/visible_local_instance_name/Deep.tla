@@ -1,0 +1,3 @@
+---- MODULE Deep ----
+H == TRUE
+====

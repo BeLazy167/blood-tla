@@ -1,0 +1,7 @@
+tree: 4 x NUM 0..4
+root: NUM 0..4
+other: NUM 1..2
+sum: NUM 0..255
+same: 2 x NUM 0..4
+1 word, 30 bits
+0 times too small
