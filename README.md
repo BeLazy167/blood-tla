@@ -2,7 +2,7 @@
 
 blood-tla is a model checker for [TLA+](https://lamport.azurewebsites.net/tla/tla.html), written in [Blood](https://github.com/jkindrix/blood). It reads a `.tla` module and a TLC `.cfg` file, and it prints TLC's result lines and exit statuses. It turns the spec into x86-64 machine code inside its own process and then searches breadth first with one thread.
 
-On the 25 models of [tlabench](https://github.com/BeLazy167/tlabench) it gives TLC's answer every time. It is 207 times as fast as TLC with one worker, as a geometric mean.
+On the 25 models of [tlabench](https://github.com/BeLazy167/tlabench) it gives TLC's answer every time. In its published run it is 162 times as fast as TLC with one worker, as a geometric mean.
 
 ## Install
 
