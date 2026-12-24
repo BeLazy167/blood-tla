@@ -5,6 +5,7 @@ mod mem;
 mod lex;
 mod parse;
 mod config;
+mod overrides;
 use mem.{ld, st, grab, arr, cnt, cut, at, put, add, keep, say, num, ch, quit};
 use lex.{name, say_name, meet, T_END, T_NAME, T_STR, TOK};
 use parse.{kind, na, nb, nc, nn, item, new_node, bad_module};
@@ -52,22 +53,26 @@ pub const F_MODULE: i64 = 72;
 pub const F_BOUND: i64 = 80;    // as F_LEVEL, by TLC's own rules instead of its parser's
 pub const F_DECLARED: i64 = 88; // 1 for a CONSTANT
 const F_USED: i64 = 96;         // 1 when something used it before it had a body
-const F_MEMO: i64 = 104;        // [levels of the arguments, level it has with them] that were checked
+pub const F_DATA: i64 = 104;    // what levels.blood knows about it
 const F_INSIDE: i64 = 112;      // 1 for a definition of a module that a LET instantiates
 const F_SWAP: i64 = 120;        // a line of the config such as P <- [M] R replaces the body: 1 by an operator, 2 by a value; 3 for A!P <- R
 pub const F_PLAIN: i64 = 128;       // for the operator that P <- R puts in the place of P: what P meant before, as A!P still does
-const F_LIMIT: i64 = 136;       // for what an instance puts in the place of a name: 1 + the highest level it may have, or 0
-const F_FRESH: i64 = 144;       // 1 when an instance made it for a name of its module
+pub const F_SECTION: i64 = 136; // 1 when it stands in a RECURSIVE section, at the level of the statement
+pub const F_FRESH: i64 = 144;       // 1 when an instance made it for a name of its module
 pub const F_RECURSIVE: i64 = 152;   // 1 for an operator that a RECURSIVE statement declares
-const F_FACT: i64 = 160;        // 1 for the name of an ASSUME or a THEOREM
+pub const F_FACT: i64 = 160;        // 1 for the name of an ASSUME or a THEOREM
 const F_OWN: i64 = 168;         // whether it uses a variable of an instance: 0 not known, 1 no, 2 yes
-const F_ROOT: i64 = 176;        // the instance that it was made for, or 0
-const F_WORDS: i64 = 23;
+pub const F_ROOT: i64 = 176;    // the instance that it was made for, or 0
+pub const F_SUB: i64 = 184;     // 1 when this is a non-trivial 0-arg WITH substitution def
+pub const F_PLACE: i64 = 192;   // where it stands, from its name to its end
+pub const F_LET: i64 = 200;     // 1 for a definition of a LET
+pub const F_LOCAL: i64 = 208;   // 1 for a LOCAL definition of a module
+const F_WORDS: i64 = 27;
 
 // What a name means: [tag, x, y, z].
-const E_VAR: i64 = 1;       // x number
+pub const E_VAR: i64 = 1;       // x number
 const E_DEF: i64 = 2;       // x definition
-const E_PRIM: i64 = 3;      // x operator, y arity, z 1 for one of TLA+ itself that an instance puts in for a constant
+pub const E_PRIM: i64 = 3;      // x operator, y arity, z 1 for one of TLA+ itself that an instance puts in for a constant
 const E_INSTANCE: i64 = 4;  // x scope, y how many parameters of its own, z their [name, arity], then I_SEEN + I_LET
 const I_SEEN: i64 = 1;      // the checked module knows its operators by the names A!P
 const I_LET: i64 = 2;       // a LET made it
@@ -92,6 +97,7 @@ static mut HOLDER: i64 = 0;         // 0, or the definitions of the LET that mak
 static mut CHECKING: i64 = 0;       // 1 while a module inside another one is only checked
 static mut ROOT: i64 = 0;           // 0, or the instance being resolved
 static mut MOD: i64 = 0;
+pub static mut ASKS_TLC: bool = false;     // some module has a TLCGet
 static mut BASE: i64 = 0;           // scope of the operators that need no module
 static mut DIRS: i64 = 0;           // folders to look for modules in: [address, length]
 pub static mut MAIN: i64 = 0;       // scope of the checked module
@@ -99,12 +105,14 @@ pub static mut MAIN_NAME: i64 = 0;
 static mut ORDER: i64 = 0;          // the modules, each after those it needs
 
 pub fn say_place(n: i64) {
+    if n == 0 { return; }
     say("line "); num(ld(n + 40)); say(", col "); num(ld(n + 48));
     say(" to line "); num(ld(n + 56)); say(", col "); num(ld(n + 64));
-    say(" of module "); say_name(ld(n + 72));
+    if ld(n + 72) != 0 { say(" of module "); say_name(ld(n + 72)); }
 }
 
-fn semantic(n: i64, a: &str, s: i64, b: &str) {
+pub fn semantic(n: i64, a: &str, s: i64, b: &str) {
+    @unsafe { parse.MEANING = true; }
     say("*** Errors: 1\n\n");
     if n != 0 { say_place(n); say("\n\n"); }
     say(a);
@@ -387,7 +395,7 @@ fn made_up_params(n: i64) -> i64 {
 }
 
 fn no_name(a: &str, s: i64, b: &str) {
-    say("Error: In the configuration file, "); say(a); say_name(s); say(b); ch(10);
+    mem.message(2226, 1); say("In the configuration file, "); say(a); say_name(s); say(b); ch(10);
     quit(151);
 }
 
@@ -401,7 +409,7 @@ fn arity_of(e: i64) -> i64 {
 // How many arguments the operator that module m knows as s takes, or -1.
 fn arity_in(m: i64, s: i64, inside: bool) -> i64 {
     let r: i64 = module_of(m);
-    if is_standard(m) { return arity_of(find(module_scope(m, 0), s)); }
+    if is_standard(m) { return arity_of(find(module_scope(m, 0, 0), s)); }
     if r <= 0 { return -1; }
     let mut i: i64 = 0;
     while i < ld(r + parse.M_COUNT) {
@@ -481,13 +489,13 @@ fn check_replacements() {
                 }
                 let new: i64 = arity_of(replacing(by));
                 if new < 0 {
-                    say("Error: The configuration file substitutes for "); say_name(s);
+                    mem.message(2224, 1); say("The configuration file substitutes for "); say_name(s);
                     say(" with the undefined identifier "); say_name(by); ch(10);
                     quit(151);
                 }
                 // TRUE and the like are values to TLC, so it does not count their arguments.
                 if new != old && find(MAIN, by) != 0 {
-                    say("Error: The configuration file substitutes for "); say_name(s); say(" with "); say_name(by);
+                    mem.message(2225, 1); say("The configuration file substitutes for "); say_name(s); say(" with "); say_name(by);
                     say(" of different number of arguments.\n");
                     quit(151);
                 }
@@ -579,7 +587,8 @@ fn labelled(n: i64) -> i64 {
         i = labels;
         while i < cnt(LABELS) { if at(LABELS, i) == nc(n) { semantic(n, "Duplicate label ", nc(n), "."); } i = i + 1; }
         add(LABELS, nc(n));
-        e
+        // The level check has rules of its own for a label. Nothing else needs it.
+        if ALONE != 0 && ROOT == 0 { new_node(N_LABEL, n, e, 0, nc(n), 0) } else { e }
     }
 }
 
@@ -645,19 +654,21 @@ fn binder(n: i64) -> i64 {
 }
 
 fn count_error(n: i64, s: i64, k: i64) {
+    @unsafe { parse.MEANING = true; }
     say("*** Errors: 1\n\n"); say_place(n);
     say("\n\nThe operator "); say_name(s); say(" requires "); num(k); say(" arguments.\n");
     bad_module();
 }
 
 // Arguments of an operator; one that takes operators gets R_OPER or N_LAMBDA nodes.
-fn arguments(list: i64, n: i64, params: i64) -> i64 {
+fn arguments(list: i64, n: i64, params: i64, put_in: bool) -> i64 {
     let r: i64 = grab(n + 1);
     let mut i: i64 = 0;
     while i < n {
         let x: i64 = item(list, i);
         let k: i64 = if params == 0 { 0 } else { item(params, 2 * i + 1) };
-        if k == 0 { st(r + i * 8, resolve(x)); } else { st(r + i * 8, operator_argument(x, k)); }
+        // For the module of an instance such an operator is one that takes values.
+        st(r + i * 8, if k == 0 { resolve(x) } else if put_in { as_operator(resolve(x), k) } else { operator_argument(x, k) });
         i = i + 1;
     }
     r
@@ -673,6 +684,14 @@ fn no_arguments(x: i64) {
     }
 }
 
+// A value where an operator with k arguments is wanted. TLC takes the value then, whatever the arguments are.
+fn as_operator(v: i64, k: i64) -> i64 {
+    let names: i64 = made_up_params(k);
+    let mut i: i64 = 0;
+    while i < k { st(names + i * 16, lex.fresh(item(names, 2 * i))); i = i + 1; }
+    new_node(N_LAMBDA, v, v, names, 0, k)
+}
+
 fn operator_argument(x: i64, k: i64) -> i64 {
     if kind(x) == N_LAMBDA {
         if nn(x) != k { semantic(x, "The LAMBDA has the wrong number of parameters.", 0, ""); }
@@ -686,7 +705,24 @@ fn operator_argument(x: i64, k: i64) -> i64 {
     no_arguments(x);
     let r: i64 = look_up(x);
     if (kind(r) != R_OPER && kind(r) != N_LAMBDA) || nn(r) != k { semantic(x, "An operator argument has the wrong number of arguments.", 0, ""); }
-    r
+    let d: i64 = if kind(r) == R_OPER && (na(r) == R_CALL || na(r) == R_LETREF) { nb(r) } else { 0 };
+    let ps: i64 = if d != 0 { ld(d + F_PARAMS) + ld(d + F_OUTER) * 16 } else if kind(r) == N_LAMBDA { nb(r) } else { 0 };
+    let mut higher: bool = kind(r) == R_OPER && na(r) == R_PRIM && (nb(r) == P_SELECTSEQ || nb(r) == P_SORTSEQ || nb(r) == P_BAGOFALL);
+    let mut i: i64 = 0;
+    while ps != 0 && i < k { if item(ps, 2 * i + 1) > 0 { higher = true; } i = i + 1; }
+    if !higher { return r; }
+    if @unsafe { ROOT } == 0 || d == 0 { semantic(x, "An operator that takes an operator cannot be an argument.", 0, ""); }
+    // An instance may put one in all the same.
+    let names: i64 = made_up_params(k);
+    let list: i64 = grab(k);
+    i = 0;
+    while i < k {
+        st(names + i * 16, lex.fresh(item(names, 2 * i)));
+        let v: i64 = new_node(R_LOCAL, x, item(names, 2 * i), 0, 0, 0);
+        st(list + i * 8, if item(ps, 2 * i + 1) > 0 { as_operator(v, item(ps, 2 * i + 1)) } else { v });
+        i = i + 1;
+    }
+    new_node(N_LAMBDA, x, new_node(na(r), x, d, list, 0, k), names, 0, k)
 }
 
 // A use of what e means, with n arguments already resolved or, when late is 1, still to resolve.
@@ -715,9 +751,10 @@ fn refer_to(place: i64, e: i64, s: i64, args: i64, n: i64, late: i64, from: i64)
             if n == 0 { return new_node(R_OPER, place, R_PARAM, inside, 0, k); }
             if n != k { count_error(place, s, k); }
             CALLS_PARAMETER = true;
-            return new_node(R_PARAM, place, inside, if late == 1 { arguments(args, n, 0) } else { args }, 0, n);
+            return new_node(R_PARAM, place, inside, if late == 1 { arguments(args, n, 0, false) } else { args }, 0, n);
         }
         if tag == E_PRIM {
+            if x == P_PRINT || x == P_PRINTT { PRINTING = true; }
             
             let k: i64 = ld(e + 16);
             if n == 0 && k > 0 { return new_node(R_OPER, place, R_PRIM, x, 0, k); }
@@ -731,6 +768,7 @@ fn refer_to(place: i64, e: i64, s: i64, args: i64, n: i64, late: i64, from: i64)
                     add(NO_BODY, use_of_it);
                     return use_of_it;
                 }
+                if x == P_GET { ASKS_TLC = true; }
                 if x == P_ENABLED { st(item(list, 0) + parse.MARK, ROOT); }
                 if x == P_NEG && kind(item(list, 0)) == N_INT { return new_node(N_INT, place, 0 - na(item(list, 0)), 0, 1, 0); }
                 return new_node(R_PRIM, place, x, list, s, n);
@@ -772,7 +810,7 @@ fn refer_to(place: i64, e: i64, s: i64, args: i64, n: i64, late: i64, from: i64)
             else { st(list + i * 8, passed(place, ld(x + F_PARAMS), i)); }
             i = i + 1;
         }
-        let rest: i64 = if late == 1 { arguments(args, n, ld(x + F_PARAMS) + outer * 16) } else { args };
+        let rest: i64 = if late == 1 { arguments(args, n, ld(x + F_PARAMS) + outer * 16, ld(e + 24) == 2) } else { args };
         i = 0;
         while i < n { st(list + (outer + i) * 8, item(rest, i)); i = i + 1; }
         // c is 1 for A(x)!B, whose arguments are written here.
@@ -842,14 +880,14 @@ fn look_up(n: i64) -> i64 {
             let how: i64 = if e != 0 && ld(e) == E_INSTANCE { ld(e + 32) } else { 0 };
             while i < k - 1 {
                 if is_def(e) {
-                    say("Error: unsupported: a name for a part of a definition, such as "); say_name(s); say("!P\n"); say_place(n); ch(10);
+                    mem.message(1000, 1); say("unsupported: a name for a part of a definition, such as "); say_name(s); say("!P\n"); say_place(n); ch(10);
                     quit(75);
                 }
                 if e == 0 || ld(e) != E_INSTANCE { semantic(n, "Unknown operator: `", s, "'."); }
                 let args: i64 = item(nb(n), 3 * i + 1);
                 let c: i64 = item(nb(n), 3 * i + 2);
                 if c != ld(e + 16) { count_error(n, s, ld(e + 16)); }
-                let list: i64 = arguments(args, c, ld(e + 24));
+                let list: i64 = arguments(args, c, ld(e + 24), false);
                 let mut j: i64 = 0;
                 while j < c { add(from, item(list, j)); add(kinds, item(ld(e + 24), 2 * j + 1)); j = j + 1; }
                 i = i + 1;
@@ -974,6 +1012,8 @@ pub fn resolve(n: i64) -> i64 {
 fn let_in(n: i64) -> i64 {
     @unsafe {
         let m: i64 = depth();
+        let here: i64 = UNRESOLVED_HERE;
+        UNRESOLVED_HERE = 0;
         let c: i64 = nn(n);
         let list: i64 = arr(0);
         let mut i: i64 = 0;
@@ -983,6 +1023,7 @@ fn let_in(n: i64) -> i64 {
             if u == parse.U_REC {
                 let d: i64 = new_def(x, made_up_params(item(nb(n), 3 * i + 2)), item(nb(n), 3 * i + 2));
                 st(d + F_RECURSIVE, 1);
+                begins_recursion(d);
                 enter(x, meaning(E_LETDEF, d, 0), n);
                 add(list, d);
             } else {
@@ -1020,10 +1061,11 @@ fn let_in(n: i64) -> i64 {
             i = i + 1;
         }
         i = 0;
-        while i < cnt(list) { if ld(at(list, i) + F_INSIDE) == 0 { check_defined(at(list, i), n); } i = i + 1; }
+        while i < cnt(list) { if ld(at(list, i) + F_INSIDE) == 0 { check_defined(at(list, i), n); } st(at(list, i) + F_LET, 1); i = i + 1; }
+        UNRESOLVED_HERE = here;
         let e: i64 = resolve(na(n));
         leave(m);
-        new_node(N_LET, n, e, ld(list), 0, cnt(list))
+        new_node(N_LET, n, e, ld(list), if ALONE != 0 && ROOT == 0 { instances_in(list) } else { 0 }, cnt(list))
     }
 }
 
@@ -1066,17 +1108,20 @@ fn define(d: i64, src: i64, known: bool) {
         while i < 2 * outer { st(ps + i * 8, at(OUTER, i)); i = i + 1; }
         i = 0;
         while i < own {
-            st(ps + (outer + i) * 16, item(ld(src + parse.D_PARAMS), 2 * i));
+            // SANY knows a parameter by its node. By their names those of two operators would be mixed up in levels.blood.
+            st(ps + (outer + i) * 16, if ALONE != 0 && ROOT == 0 { lex.fresh(item(ld(src + parse.D_PARAMS), 2 * i)) } else { item(ld(src + parse.D_PARAMS), 2 * i) });
             st(ps + (outer + i) * 16 + 8, item(ld(src + parse.D_PARAMS), 2 * i + 1));
             i = i + 1;
         }
         st(d + F_PARAMS, ps); st(d + F_COUNT, own + outer); st(d + F_OUTER, outer);
+        st(d + F_PLACE, place);
         let m: i64 = depth();
         i = 0;
         while i < outer { add(LOCALS, at(OUTER, 2 * i)); add(LOCALS, meaning(E_BOUND, 0, at(OUTER, 2 * i + 1))); i = i + 1; }
         i = 0;
         while i < own {
-            enter(item(ps, 2 * (outer + i)), meaning(E_BOUND, 0, item(ps, 2 * (outer + i) + 1)), place);
+            enter(item(ld(src + parse.D_PARAMS), 2 * i), meaning(E_BOUND, 0, item(ps, 2 * (outer + i) + 1)), place);
+            if ALONE != 0 && ROOT == 0 { st(at(LOCALS, cnt(LOCALS) - 1) + 24, item(ps, 2 * (outer + i))); }
             i = i + 1;
         }
         st(d + F_USED, 0);
@@ -1090,14 +1135,14 @@ fn define(d: i64, src: i64, known: bool) {
         leave(m);
         if is_function(src) && ld(d + F_USED) == 1 { st(e + 24, 2); }
         st(d + F_BODY, e);
+        in_recursion(d, known && ld(d + F_RECURSIVE) == 1);
     }
 }
 
 // ---------- modules ----------
 
 // How many arguments a CONSTANT or VARIABLE of a module or one it extends takes, or -1 when there is none.
-fn declared_arity(m: i64, s: i64) -> i64 {
-    let r: i64 = module_of(m);
+fn declared_arity(r: i64, s: i64) -> i64 {
     if r <= 0 { return -1; }
     let mut i: i64 = 0;
     while i < ld(r + parse.M_COUNT) {
@@ -1107,11 +1152,23 @@ fn declared_arity(m: i64, s: i64) -> i64 {
     }
     i = 0;
     while i < ld(r + parse.M_EXTS) {
-        let k: i64 = declared_arity(item(ld(r + parse.M_EXT), i), s);
+        let k: i64 = declared_arity(module_of(item(ld(r + parse.M_EXT), i)), s);
         if k >= 0 { return k; }
         i = i + 1;
     }
     -1
+}
+
+// Whether the inner module m only repeats a declaration of the module around it. TLC's parser takes both for the outer one, so m has no
+// such name of its own that an instance could put something in for. What m gets from a module that it extends is its own.
+fn repeats(m: i64, r: i64, s: i64) -> bool {
+    @unsafe {
+        let inner: i64 = inner_seen(SCOPE, m);
+        if inner < 0 || r <= 0 { return false; }
+        let mut i: i64 = 0;
+        while i < ld(r + parse.M_EXTS) { if declared_arity(module_of(item(ld(r + parse.M_EXT), i)), s) >= 0 { return false; } i = i + 1; }
+        find(at(INNERS, inner + 3), s) != 0
+    }
 }
 
 // What an instance puts in the place of a declared name: an expression or an operator.
@@ -1129,6 +1186,7 @@ fn substitute(n: i64, s: i64, k: i64) -> i64 {
 fn instantiate(inst: i64, params: i64, count: i64) -> i64 {
     @unsafe {
         let place: i64 = ld(inst + 24);
+        let x: i64 = module_seen(SCOPE, ld(inst));
         let subs: i64 = arr(0);
         let outer: i64 = arr(0);
         let mut i: i64 = 0;
@@ -1144,25 +1202,44 @@ fn instantiate(inst: i64, params: i64, count: i64) -> i64 {
             add(outer, s); add(outer, k);
             i = i + 1;
         }
+        // A label in the WITH does not have them.
+        let labels_from: i64 = BOUND_FROM;
+        if BOUND_FROM >= 0 { BOUND_FROM = depth(); }
         // A substitution by a plain name passes on what that name means, operators included.
+        let mut subs_defs: i64 = 0;
         i = 0;
         while i < ld(inst + 16) {
             let s: i64 = item(ld(inst + 8), 2 * i);
-            let k: i64 = declared_arity(ld(inst), s);
-            if module_of(ld(inst)) == -1 { semantic(place, "Cannot find the module ", ld(inst), "."); }
-            if k < 0 { semantic(place, "Identifier '", s, "' is not a legal target of a substitution."); }
+            let k: i64 = declared_arity(x, s);
+            if x == -1 { semantic(place, "Cannot find the module ", ld(inst), "."); }
+            if k < 0 || repeats(ld(inst), x, s) { semantic(place, "Identifier '", s, "' is not a legal target of a substitution."); }
             let mut j: i64 = 0;
             while j < cnt(subs) {
                 if at(subs, j) == s { semantic(place, "Multiple substitutions for symbol '", s, "' in substitution."); }
                 j = j + 2;
             }
-            let x: i64 = substitute(item(ld(inst + 8), 2 * i + 1), s, k);
-            add(subs, s); add(subs, as_meaning(s, x, outer));
+            let sub_m: i64 = as_meaning(s, substitute(item(ld(inst + 8), 2 * i + 1), s, k), outer);
+            if is_def(sub_m) {
+                let sd: i64 = ld(sub_m + 8);
+                // One that is there already was put in for an instance around this one, which works it out.
+                if ld(sd + F_FRESH) == 1 && ld(sd + F_SUB) == 0 && ld(sd + F_COUNT) == ld(sd + F_OUTER) && !trivial_sub(ld(sd + F_BODY)) {
+                    st(sd + F_SUB, 1);
+                    if subs_defs == 0 { subs_defs = arr(0); }
+                    add(subs_defs, sd);
+                }
+            }
+            add(subs, s); add(subs, sub_m);
             i = i + 1;
         }
+        BOUND_FROM = labels_from;
         // Every declared name without a substitution means the same name outside.
-        let root: i64 = grab(9);        // the last word is 1 when something is put in
+        let root: i64 = grab(16);       // word 15: its module; 8: has declarations; 9: subs_defs; 10: outer param count; 11: has_subs; 12: those parameters; 13: all that is given; 14: for levels.blood
         st(root + 56, ROOT); st(root + 64, 0);
+        st(root + 72, subs_defs);
+        st(root + 80, cnt(outer) / 2);
+        st(root + 96, ld(outer)); st(root + 104, arr(0));
+        if ALONE != 0 && ROOT == 0 { let l: i64 = ld(ALONE + A_INSTANCES); add(l, root); add(l, HOLDER); add(l, LOCAL_ONE); add(l, MOD); }
+        st(root + 88, if subs_defs != 0 || (ROOT != 0 && ld(ROOT + 88) == 1) { 1 } else { 0 });
         st(root, subs); st(root + 8, SCOPE); st(root + 16, arr(0)); st(root + 24, place);
         let around: i64 = arr(0);
         i = 0;
@@ -1174,7 +1251,8 @@ fn instantiate(inst: i64, params: i64, count: i64) -> i64 {
         st(root + 40, ld(inst));
         if INSTANTIATED == 0 { INSTANTIATED = arr(0); }
         if !listed(INSTANTIATED, ld(inst)) { add(INSTANTIATED, ld(inst)); }
-        let scope: i64 = module_scope(ld(inst), place);
+        st(root + 120, x);
+        let scope: i64 = module_scope(ld(inst), SCOPE, place);
         st(root + 48, scope);
         ROOT = old_root; SCOPE = old_scope; MOD = old_mod; OUTER = old_outer; LOCALS = old_locals; BOUND_FROM = old_from; HIDDEN = old_hidden;
         leave(m);
@@ -1182,7 +1260,23 @@ fn instantiate(inst: i64, params: i64, count: i64) -> i64 {
     }
 }
 
-fn listed(list: i64, s: i64) -> bool {
+fn trivial_sub(b: i64) -> bool {
+    let k: i64 = kind(b);
+    k == N_INT || k == N_STR || k == R_VAR || k == R_LOCAL || k == R_MODEL
+        || k == R_PRIM && nn(b) == 0 || (k == N_TUP || k == N_ENUM) && nn(b) == 0
+}
+pub fn root_parent(r: i64) -> i64 { ld(r + 56) }
+pub fn root_subs(r: i64) -> i64 { ld(r + 72) }
+pub fn root_outer(r: i64) -> i64 { ld(r + 80) }
+pub fn root_names(r: i64) -> i64 { ld(r + 96) }        // [name, how many arguments], as in F_PARAMS
+pub fn root_has_subs(r: i64) -> bool { ld(r + 88) == 1 }
+pub fn root_place(r: i64) -> i64 { ld(r + 24) }
+pub fn root_module(r: i64) -> i64 { ld(r + 120) }
+pub fn root_given(r: i64) -> i64 { ld(r + 104) }
+pub fn root_data(r: i64) -> i64 { ld(r + 112) }
+pub fn set_root_data(r: i64, x: i64) { st(r + 112, x); }
+
+pub fn listed(list: i64, s: i64) -> bool {
     let n: i64 = cnt(list);
     let mut i: i64 = 0;
     while i < n {
@@ -1248,12 +1342,12 @@ fn named_instance(src: i64, exported: bool) -> i64 {
 }
 
 // What a CONSTANT or VARIABLE of an instantiated module stands for.
-static mut PUT_IN: i64 = 0;         // [meaning, highest level when the module is not constant, its instance]
+pub const GIVEN_WORDS: i64 = 4;     // [name, meaning, highest level that the module declares it with, what levels.blood knows about it]
 fn substituted(s: i64, k: i64, highest: i64) -> i64 {
     let e: i64 = stands_for(s);
     let has: i64 = if ld(e) == E_BOUND { ld(e + 16) } else if ld(e) == E_VAR { 0 } else { arity_of(e) };
     if has != k { semantic(@unsafe { ld(ROOT + 24) }, "An operator must be substituted for symbol '", s, "', with the number of arguments of its declaration."); }
-    @unsafe { add(PUT_IN, e); add(PUT_IN, highest); add(PUT_IN, ROOT); }
+    @unsafe { let l: i64 = ld(ROOT + 104); add(l, s); add(l, e); add(l, highest); add(l, 0); }
     e
 }
 
@@ -1317,6 +1411,7 @@ pub fn has_put_in(d: i64) -> bool {
 // 14. So a node that stands for one keeps a chain of [name, instance, the chain of what was put in for it, its place or 0].
 static mut OWN_NAMES: i64 = 0;          // the names of those variables that are none of the spec
 pub static mut ANY_OWN: bool = false;
+pub static mut PRINTING: bool = false;  // whether a Print or PrintT stands anywhere
 fn of_its_own(s: i64, e: i64) -> i64 {
     @unsafe {
         if ld(e) != E_VAR && !is_def(e) { return e; }
@@ -1357,6 +1452,9 @@ pub fn own_place(n: i64, mark: i64) -> i64 {
     }
 }
 const MOST_OWN: i64 = 200;
+// A line such as I!Act <- Alt of the config makes a definition called I!Act. In its own module it is Act, with the parameters of that.
+pub fn replaced(d: i64) -> i64 { if ld(d + F_SWAP) == 3 && is_def(ld(d + F_PLAIN)) { ld(ld(d + F_PLAIN) + 8) } else { d } }
+pub fn own_name(d: i64) -> i64 { ld(replaced(d) + F_NAME) }
 // How many places a row needs.
 pub fn places() -> i64 { @unsafe { cnt(VARS) + (if ANY_OWN { MOST_OWN } else { 0 }) } }
 pub fn place_name(i: i64) -> i64 { @unsafe { if i < cnt(VARS) { at(VARS, i) } else { at(OWN_NAMES, i - cnt(VARS)) } } }
@@ -1391,37 +1489,68 @@ pub fn module_of(s: i64) -> i64 {
 }
 
 // The scope of a module inside the current instance; modules reached twice share one.
-fn module_scope(s: i64, place: i64) -> i64 {
+fn module_scope(s: i64, from: i64, place: i64) -> i64 {
     @unsafe {
         let seen: i64 = if ROOT == 0 { ROOT_SEEN } else { ld(ROOT + 16) };
+        let m: i64 = module_seen(from, s);
+        let key: i64 = if m > 0 { m } else { s };
         let mut i: i64 = 0;
         while i < cnt(seen) {
-            if at(seen, i) == s { return at(seen, i + 1); }
+            if at(seen, i) == key { return at(seen, i + 1); }
             i = i + 2;
         }
-        let m: i64 = module_of(s);
         if m == -1 { semantic(place, "Cannot find the module ", s, "."); }
         let scope: i64 = new_scope();
         if m == 0 || s == name("Bags") { standard(s, scope); }
         if m != 0 {
             // A module inside another one sees what the outer one defined before it.
-            i = cnt(INNERS) - 2;
-            while i >= 0 && at(INNERS, i) != s { i = i - 2; }
-            if i >= 0 { see_all(at(INNERS, i + 1), scope); }
+            i = inner_seen(from, s);
+            if i >= 0 { see_all(at(INNERS, i + 3), scope); }
             units(m, scope);
         }
-        add(seen, s); add(seen, scope);
+        add(seen, key); add(seen, scope);
         scope
     }
 }
 static mut ROOT_SEEN: i64 = 0;
 static mut NO_BODY: i64 = 0;    // the uses of operators of TLA+ itself that an instance puts in for a constant
-static mut INNERS: i64 = 0;     // [name of an inner module, scope with what is defined before it]
+// Modules inside others: [scope from which it is seen, its name, the module, the scope with what is defined before it]. Two modules may each
+// have one with the same name.
+static mut INNERS: i64 = 0;
+fn inner_seen(scope: i64, s: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = cnt(INNERS) - 4;
+        while i >= 0 && !(at(INNERS, i) == scope && at(INNERS, i + 1) == s) { i = i - 4; }
+        i
+    }
+}
+fn see_inner(from: i64, to: i64) {
+    @unsafe {
+        let n: i64 = cnt(INNERS);
+        let mut i: i64 = 0;
+        while i < n {
+            if at(INNERS, i) == from { let s: i64 = at(INNERS, i + 1); let x: i64 = at(INNERS, i + 2); let b: i64 = at(INNERS, i + 3); add(INNERS, to); add(INNERS, s); add(INNERS, x); add(INNERS, b); }
+            i = i + 4;
+        }
+    }
+}
+// The module that the name s stands for in a scope: one inside a module, or one with a file of its own. -1 when there is none.
+static mut LOADED: i64 = 0;     // how many words of MODULES are those with files
+fn module_seen(scope: i64, s: i64) -> i64 {
+    @unsafe {
+        let i: i64 = inner_seen(scope, s);
+        if i >= 0 { return at(INNERS, i + 2); }
+        let mut j: i64 = 0;
+        while j < LOADED { if at(MODULES, j) == s { return at(MODULES, j + 1); } j = j + 2; }
+    }
+    -1
+}
 
 fn see_all(from: i64, to: i64) {
     let list: i64 = @unsafe { at(LISTS, from) };
     let mut i: i64 = 0;
     while i < cnt(list) { bind(to, at(list, i), find(from, at(list, i)), S_LOCAL); i = i + 1; }
+    see_inner(from, to);
 }
 
 fn units(m: i64, scope: i64) {
@@ -1430,7 +1559,9 @@ fn units(m: i64, scope: i64) {
         let old_mod: i64 = MOD;
         let mut i: i64 = 0;
         while i < ld(m + parse.M_EXTS) {
-            copy_scope(module_scope(item(ld(m + parse.M_EXT), i), 0), scope, false, false);
+            let e: i64 = module_scope(item(ld(m + parse.M_EXT), i), scope, 0);
+            copy_scope(e, scope, false, false);
+            see_inner(e, scope);
             i = i + 1;
         }
         SCOPE = scope;
@@ -1479,13 +1610,94 @@ fn check_inner(x: i64, before: i64) {
         see_all(before, scope);
         units(x, scope);
         i = 0;
-        while i < cnt(ASSUMES) { add(CHECKED_ASSUMES, at(ASSUMES, i)); i = i + 1; }
         VARS = vars; CONSTS = consts; ASSUMES = assumes; CONSTANTS = constants; ROOT = root; OUTER = outer; LOCALS = locals; HOLDER = holder;
         ROOT_SEEN = seen; CHECKING = checking;
     }
 }
 static mut CHECKED: i64 = 0;
-static mut CHECKED_ASSUMES: i64 = 0;
+
+// ---------- a module by itself ----------
+
+// What levels.blood needs: a module as TLC's parser sees it, without the config and with nothing put in.
+static mut ALONE: i64 = 0;      // the record that is being filled, or 0
+const A_DEFINITIONS: i64 = 0;
+pub const INSTANCE_WORDS: i64 = 4;
+const A_INSTANCES: i64 = 8;     // [instance, the definitions of the LET that it stands in or 0, 1 when it is LOCAL, the name of the module it is written in]
+const A_THEOREMS: i64 = 16;
+const A_ASSUMES: i64 = 24;
+const A_CONSTANTS: i64 = 32;
+const A_SECTIONS: i64 = 40;     // [number of the RECURSIVE section, definition in it]
+const A_INNER: i64 = 48;        // [module inside this one, its record]
+const A_MODULE: i64 = 56;
+pub fn alone_definitions(a: i64) -> i64 { ld(a + A_DEFINITIONS) }
+pub fn alone_instances(a: i64) -> i64 { ld(a + A_INSTANCES) }
+pub fn alone_theorems(a: i64) -> i64 { ld(a + A_THEOREMS) }
+pub fn alone_assumes(a: i64) -> i64 { ld(a + A_ASSUMES) }
+pub fn alone_constants(a: i64) -> i64 { ld(a + A_CONSTANTS) }
+pub fn alone_sections(a: i64) -> i64 { ld(a + A_SECTIONS) }
+pub fn alone_inner(a: i64) -> i64 { ld(a + A_INNER) }
+pub fn alone_module(a: i64) -> i64 { ld(a + A_MODULE) }
+static mut ALL_VARS: i64 = 0;   // the variables of all of them, so that a number means one name everywhere
+pub fn alone_variable(i: i64) -> i64 { at(@unsafe { ALL_VARS }, i) }
+static mut LOCAL_ONE: i64 = 0;  // 1 while a LOCAL instance is resolved
+static mut SECTIONS_MET: i64 = 0; static mut UNRESOLVED: i64 = 0;   // RECURSIVE operators without a definition so far
+static mut UNRESOLVED_HERE: i64 = 0;                                // the same, of this LET only
+
+// x is a module, and before the scope with what the module around it has defined, or 0.
+pub fn alone(x: i64, before: i64) -> i64 {
+    @unsafe {
+        if ALL_VARS == 0 { ALL_VARS = arr(0); }
+        let vars: i64 = VARS; let consts: i64 = CONSTS; let assumes: i64 = ASSUMES; let constants: i64 = CONSTANTS; let defs: i64 = DEFS;
+        let root: i64 = ROOT; let outer: i64 = OUTER; let locals: i64 = LOCALS; let holder: i64 = HOLDER; let labels: i64 = LABELS;
+        let seen: i64 = ROOT_SEEN; let checking: i64 = CHECKING; let old: i64 = ALONE;
+        let modules: i64 = cnt(MODULES); let inners: i64 = cnt(INNERS);
+        let unresolved: i64 = UNRESOLVED; let here: i64 = UNRESOLVED_HERE;
+        let a: i64 = grab(8);
+        VARS = ALL_VARS; CONSTS = arr(0); ASSUMES = arr(0); CONSTANTS = arr(0); DEFS = arr(0); OUTER = arr(0); LOCALS = arr(0); LABELS = arr(0); ROOT_SEEN = arr(0);
+        ROOT = 0; HOLDER = 0; CHECKING = 1; UNRESOLVED = 0; UNRESOLVED_HERE = 0;
+        st(a + A_DEFINITIONS, DEFS); st(a + A_INSTANCES, arr(0)); st(a + A_THEOREMS, arr(0)); st(a + A_ASSUMES, ASSUMES); st(a + A_CONSTANTS, CONSTS);
+        st(a + A_SECTIONS, arr(0)); st(a + A_INNER, arr(0)); st(a + A_MODULE, x);
+        ALONE = a;
+        let mut i: i64 = 0;
+        while before != 0 && i < cnt(seen) { add(ROOT_SEEN, at(seen, i)); i = i + 1; }
+        let scope: i64 = new_scope();
+        if before != 0 { see_all(before, scope); }
+        units(x, scope);
+        VARS = vars; CONSTS = consts; ASSUMES = assumes; CONSTANTS = constants; DEFS = defs; ROOT = root; OUTER = outer; LOCALS = locals; HOLDER = holder;
+        LABELS = labels; ROOT_SEEN = seen; CHECKING = checking; ALONE = old; UNRESOLVED = unresolved; UNRESOLVED_HERE = here;
+        // The modules inside it are known already, with the scope that the search needs.
+        if old == 0 { cut(MODULES, modules); cut(INNERS, inners); }
+        a
+    }
+}
+// The instances that stand in the LET with these definitions, for the level check: some of them give no definition.
+fn instances_in(list: i64) -> i64 {
+    @unsafe {
+        let r: i64 = arr(0);
+        let l: i64 = ld(ALONE + A_INSTANCES);
+        let mut i: i64 = 0;
+        while i < cnt(l) { if at(l, i + 1) == list { add(r, at(l, i)); } i = i + INSTANCE_WORDS; }
+        r
+    }
+}
+fn begins_recursion(d: i64) {
+    @unsafe {
+        if ALONE == 0 || ROOT != 0 { return; }
+        if UNRESOLVED == 0 { SECTIONS_MET = SECTIONS_MET + 1; }
+        UNRESOLVED = UNRESOLVED + 1; UNRESOLVED_HERE = UNRESOLVED_HERE + 1;
+        st(d + F_SECTION, 1);
+        add(ld(ALONE + A_SECTIONS), SECTIONS_MET); add(ld(ALONE + A_SECTIONS), d);
+    }
+}
+fn in_recursion(d: i64, declared: bool) {
+    @unsafe {
+        if ALONE == 0 || ROOT != 0 { return; }
+        if declared { UNRESOLVED = UNRESOLVED - 1; UNRESOLVED_HERE = UNRESOLVED_HERE - 1; return; }
+        if UNRESOLVED == 0 { return; }
+        if UNRESOLVED_HERE > 0 { st(d + F_SECTION, 1); }
+        add(ld(ALONE + A_SECTIONS), SECTIONS_MET); add(ld(ALONE + A_SECTIONS), d);
+    }
+}
 
 fn unit(k: i64, x: i64, y: i64, scope: i64) {
     @unsafe {
@@ -1525,6 +1737,7 @@ fn unit(k: i64, x: i64, y: i64, scope: i64) {
             while i < 2 * outer { st(ps + i * 8, at(OUTER, i)); i = i + 1; }
             let d: i64 = new_def(x, ps, y + outer);
             st(d + F_OUTER, outer); st(d + F_RECURSIVE, 1);
+            begins_recursion(d);
             bind_def(scope, x, d, 1);
         } else if k == parse.U_DEF {
             let s: i64 = ld(x + parse.D_NAME);
@@ -1534,7 +1747,7 @@ fn unit(k: i64, x: i64, y: i64, scope: i64) {
             let first: i64 = plain(old);
             let declared: bool = is_def(first) && ld(ld(first + 8) + F_BODY) == 0 && ld(ld(first + 8) + F_DECLARED) == 0 && ld(ld(first + 8) + F_MODULE) == MOD;
             if (old != 0 && !declared) || find(BASE, s) != 0 { semantic(place, "Operator ", s, " already defined or declared."); }
-            if ld(x + parse.D_INST) != 0 { bind(scope, s, named_instance(x, exported == 1), exported); return; }
+            if ld(x + parse.D_INST) != 0 { LOCAL_ONE = 1 - exported; bind(scope, s, named_instance(x, exported == 1), exported); LOCAL_ONE = 0; return; }
             let mut d: i64 = 0;
             let mut itself: bool = true;
             if declared {
@@ -1549,19 +1762,26 @@ fn unit(k: i64, x: i64, y: i64, scope: i64) {
                     itself = bind_def(scope, s, d, exported);
                 }
             }
+            st(d + F_LOCAL, ld(x + parse.D_LOCAL));
             define(d, x, declared);
+            let java: i64 = overrides.find(MOD, s, ld(x + parse.D_COUNT));
+            if java != 0 && CHECKING == 0 { add(JAVA, d); add(JAVA, java); }
             if !declared && !is_function(x) { itself = bind_def(scope, s, d, exported); }
             let r: i64 = body_line(s, MOD, exported == 1);
             if r != 0 { st(d + F_SWAP, if ld(r + 24) != 0 { 1 } else { 2 }); fill(d, r); }
             if ld(d + F_COUNT) == 0 && itself && HOLDER == 0 { add(CONSTANTS, d); }
         } else if k == parse.U_INSTANCE {
-            copy_scope(instantiate(x, 0, 0), scope, true, y == 1);
+            LOCAL_ONE = y;
+            let e: i64 = instantiate(x, 0, 0);
+            LOCAL_ONE = 0;
+            copy_scope(e, scope, true, y == 1);
         } else if k == parse.U_ASSUME || (k == parse.U_THEOREM && x != 0) {
             BOUND_FROM = if y != 0 { depth() } else { -1 };
             let e: i64 = resolve(x);
             BOUND_FROM = -1;
             cut(LABELS, 0);
             if ROOT == 0 && k == parse.U_ASSUME { add(ASSUMES, e); }
+            if ROOT == 0 && ALONE != 0 && k == parse.U_THEOREM { add(ld(ALONE + A_THEOREMS), e); }
             if y != 0 && find(scope, y) == 0 {
                 let d: i64 = new_def(y, outer_params(), cnt(OUTER) / 2);
                 st(d + F_OUTER, cnt(OUTER) / 2); st(d + F_BODY, e); st(d + F_FACT, 1);
@@ -1571,8 +1791,11 @@ fn unit(k: i64, x: i64, y: i64, scope: i64) {
             add(MODULES, ld(x + parse.M_NAME)); add(MODULES, x);
             let before: i64 = new_scope();
             see_all(scope, before);
-            add(INNERS, ld(x + parse.M_NAME)); add(INNERS, before);
-            check_inner(x, before);
+            add(INNERS, scope); add(INNERS, ld(x + parse.M_NAME)); add(INNERS, x); add(INNERS, before);
+            // TLC's parser begins to count anew here, and fails at the definition of the operator that is still missing.
+            if ALONE != 0 && ROOT == 0 && UNRESOLVED > 0 { semantic(0, "The module ", ld(x + parse.M_NAME), " stands between a RECURSIVE statement and the definition of its operator."); }
+            if ALONE == 0 { check_inner(x, before); }
+            else if ROOT == 0 { let a: i64 = alone(x, before); add(ld(ALONE + A_INNER), x); add(ld(ALONE + A_INNER), a); }
         }
     }
 }
@@ -1718,10 +1941,15 @@ const BAGS: &str = "---- MODULE Bags ----\nLOCAL INSTANCE Naturals\nSubBag(B) ==
 
 pub fn add_dir(p: i64, n: i64) { @unsafe { if DIRS == 0 { DIRS = arr(0); } add(DIRS, p); add(DIRS, n); } }
 
+// The folder of the checked module. When it is written with one, the module is not looked for in the folder TLC was started in.
+pub static mut BESIDE: i64 = 0;
+pub static mut BESIDE_LEN: i64 = 0;
+
 fn read_file(s: i64) -> i64 {
     @unsafe {
         let mut i: i64 = 0;
         while i < cnt(DIRS) {
+            if cnt(MODULES) == 0 && at(DIRS, i) == BESIDE && at(DIRS, i + 1) != BESIDE_LEN { i = i + 2; continue; }
             let m: i64 = mem.hold();
             let p: i64 = at(DIRS, i);
             let n: i64 = at(DIRS, i + 1);
@@ -1793,6 +2021,7 @@ fn load(s: i64, from: i64) {
     @unsafe {
         if module_of(s) != -1 { return; }
         if is_standard(s) {
+            if lists_files() { say("Parsing file "); say_name(s); say(".tla (built in)\n"); }
             if s == name("Bags") {
                 let t: i64 = lex.lex(keep(BAGS), str_len(BAGS), s, 0);
                 add(MODULES, s); add(MODULES, parse.read_module(t, s));
@@ -1801,14 +2030,16 @@ fn load(s: i64, from: i64) {
             return;
         }
         let mut text: i64 = read_file(s);
+        if text == 0 && cnt(MODULES) > 0 { text = mem.built_in_file(lex.name_text(s), lex.name_len(s)); }
         if text == 0 && cnt(MODULES) > 0 { text = in_main_file(s); }
+        if text == 0 && (s == name("RealTime") || s == name("Toolbox")) { mem.message(1000, 1); say("unsupported: TLC's module "); say_name(s); ch(10); quit(75); }
         if text == 0 {
             say("\nCannot find source file for module "); say_name(s);
             if from != 0 { say(" imported in module "); say_name(from); }
             say(".\n");
             bad_module();
         }
-        say("Parsing module "); say_name(s); ch(10);
+        if lists_files() { say("Parsing file "); say_name(s); say(".tla\n"); } else { say("Parsing module "); say_name(s); ch(10); }
         if cnt(MODULES) == 0 { MAIN_TEXT = text; }
         lex.MEETING = 1;
         let t: i64 = lex.lex(ld(text), ld(text + 8), s, 0);
@@ -1935,8 +2166,8 @@ pub fn setup() {
     @unsafe {
         VARS = arr(0); ASSUMES = arr(0); CONSTS = arr(0); FILLS = arr(0); MODULES = arr(0); LISTS = arr(0);
         LOCALS = arr(0); OUTER = arr(0); ROOT_SEEN = arr(0); PRIMS = arr(0); STARTED = arr(0);
-        OPEN = arr(0); INNERS = arr(0); CONSTANTS = arr(0); DEFS = arr(0); ORDER = arr(0); PATHS = arr(0);
-        PASSING = arr(0); NO_BODY = arr(0); PUT_IN = arr(0); LABELS = arr(0); CHECKED = arr(0); CHECKED_ASSUMES = arr(0);
+        OPEN = arr(0); INNERS = arr(0); JAVA = arr(0); CONSTANTS = arr(0); DEFS = arr(0); ORDER = arr(0); PATHS = arr(0);
+        NO_BODY = arr(0); LABELS = arr(0); CHECKED = arr(0);
         add(LISTS, 0);
         TAB = mem.pages(1024 * 32);
         MASK = 1023;
@@ -1953,30 +2184,97 @@ pub fn setup() {
     }
 }
 
+fn lists_files() -> bool { @unsafe { mem.TOOL || mem.CLASS == mem.SANY } }
+// The modules in the order in which TLC's parser looks at them.
+fn say_processed() {
+    @unsafe {
+        if !lists_files() { return; }
+        let mut i: i64 = 0;
+        while i < cnt(ORDER) { say("Semantic processing of module "); say_name(at(ORDER, i)); ch(10); i = i + 1; }
+        i = 0;
+        while i < cnt(ORDER) { if !is_standard(at(ORDER, i)) { say("Linting of module "); say_name(at(ORDER, i)); ch(10); } i = i + 1; }
+    }
+}
+
+pub static mut LEVELS: fn() -> i64 = no_levels;     // levels.check
+fn no_levels() -> i64 { 0 }
 // Reads the checked module and everything it needs, and resolves every name.
-pub fn run(s: i64) {
+pub fn parse_all(s: i64) {
     @unsafe {
         load_all(s);
         load_needs(s);
         MAIN_NAME = s;
-        MAIN = module_scope(s, 0);
-        check_levels();
-        if parse.TOO_BIG != 0 { say("Error: TLC can't handle a number this big.\n"); say_name(parse.TOO_BIG); ch(10); quit(255); }
-        if parse.REAL != 0 { say("Error: TLC can't handle real numbers.\n"); say_place(parse.REAL); ch(10); quit(151); }
+        LOADED = cnt(MODULES);
+        MAIN = module_scope(s, 0, 0);
+        let f: fn() -> i64 = LEVELS;
+        f();
+        say_processed();
+    }
+}
+pub fn run(s: i64) {
+    @unsafe {
+        parse_all(s);
+        parse.parsed();
+        if parse.TOO_BIG != 0 { mem.message(1000, 1); say("TLC can't handle a number this big.\n"); say_name(parse.TOO_BIG); ch(10); quit(255); }
+        if parse.REAL != 0 { mem.message(1000, 1); say("TLC can't handle real numbers.\n"); say_place(parse.REAL); ch(10); quit(151); }
         check_replacements();
         connect();
+        put_java_in();
         if cnt(CONSTS) > 0 {
-            say("Error: The constant parameter "); say_name(ld(at(CONSTS, 0) + F_NAME));
+            mem.message(2222, 1); say("The constant parameter "); say_name(ld(at(CONSTS, 0) + F_NAME));
             say(" is not assigned a value by the configuration file.\n");
             quit(151);
         }
     }
 }
 
+// TLC's parser looks at the definitions as they are written, and everything after it at what TLC has in Java. So the new bodies come last.
+static mut JAVA: i64 = 0;       // [definition, its operator in overrides.blood]
+fn put_java_in() {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(JAVA) {
+            let d: i64 = at(JAVA, i);
+            let p: i64 = at(JAVA, i + 1);
+            i = i + 2;
+            // A line of the config for the body goes before.
+            if ld(d + F_SWAP) != 0 { continue; }
+            let old: i64 = ld(d + F_BODY);
+            let outer: i64 = ld(d + F_OUTER);
+            let n: i64 = ld(d + F_COUNT) - outer;
+            let args: i64 = grab(n + 1);
+            let mut j: i64 = 0;
+            while j < n { st(args + j * 8, passed(old, ld(d + F_PARAMS), outer + j)); j = j + 1; }
+            let mut b: i64 = if p == overrides.J_REFUSED { new_node(R_PRIM, old, P_UNSUPPORTED, 0, ld(d + F_NAME), 0) } else { new_node(R_PRIM, old, p, args, ld(d + F_NAME), n) };
+            if p == overrides.J_REPLACE || p == overrides.J_REPLACEALL { b = new_node(N_IF, old, new_node(R_PRIM, old, overrides.J_STRINGS, args, ld(d + F_NAME), n), b, old, 0); }
+            st(d + F_BODY, b); st(d + F_BOUND, 0); st(d + F_RECURSIVE, 0);
+        }
+    }
+}
+
+// What the checked module and those it extends declare and define: [name, number of the variable or -1, definition or 0].
+pub fn declared_and_defined() -> i64 {
+    @unsafe {
+        let r: i64 = arr(0);
+        let list: i64 = at(LISTS, MAIN);
+        let mut i: i64 = 0;
+        while i < cnt(list) {
+            let e: i64 = find(MAIN, at(list, i));
+            // SubBag has a body here too, but it belongs to TLC. The name of an ASSUME or a THEOREM is no operator.
+            let own: bool = ld(e) == E_VAR || ld(e) == E_DEF && !is_standard(ld(ld(e + 8) + F_MODULE)) && ld(ld(e + 8) + F_FACT) == 0;
+            if own && (ld(e) == E_VAR || ld(ld(e + 8) + F_BODY) != 0 || ld(ld(e + 8) + F_DECLARED) == 1) {
+                add(r, at(list, i)); add(r, if ld(e) == E_VAR { ld(e + 8) } else { -1 }); add(r, if ld(e) == E_VAR { 0 } else { ld(e + 8) });
+            }
+            i = i + 1;
+        }
+        r
+    }
+}
+
 // The names that others see of a module which this program has itself, or 0 for any other module.
 pub fn standard_names(m: i64) -> i64 {
     if module_of(m) != 0 && m != name("Bags") { return 0; }
-    let scope: i64 = module_scope(m, 0);
+    let scope: i64 = module_scope(m, 0, 0);
     let list: i64 = at(@unsafe { LISTS }, scope);
     let r: i64 = arr(0);
     let mut i: i64 = 0;
@@ -2013,13 +2311,73 @@ pub fn with_body(d: i64, body: i64) -> i64 {
     let r: i64 = grab(F_WORDS);
     let mut i: i64 = 0;
     while i < F_WORDS { st(r + i * 8, ld(d + i * 8)); i = i + 1; }
-    st(r + F_BODY, body); st(r + F_CACHED, 0); st(r + F_LEVEL, 0); st(r + F_BOUND, 0); st(r + F_MEMO, 0); st(r + F_OWN, 0);
+    st(r + F_BODY, body); st(r + F_CACHED, 0); st(r + F_LEVEL, 0); st(r + F_BOUND, 0); st(r + F_DATA, 0); st(r + F_OWN, 0); st(r + F_SUB, 0);
     r
 }
 
 // ---------- levels ----------
 
 // The i-th direct part of an expression, 0 when it is left out, or -1 after the last one.
+// What the specification makes functions with, added together: 1 records, 2 functions whose arguments may be strings, 4 functions
+// on a set of numbers that is not written as a..b, 8 tuples and functions on a..b. A value does not show how it was made, but TLC goes by that, see eval.stays.
+pub const MAKES_RECORDS: i64 = 1; pub const MAKES_ON_STRINGS: i64 = 2; pub const MAKES_ON_SETS: i64 = 4; pub const MAKES_TUPLES: i64 = 8;
+static mut MAKES: i64 = -1;
+pub fn makes() -> i64 {
+    @unsafe {
+        if MAKES < 0 {
+            MAKES = 0;
+            // Only what the config or an assumption comes to is ever worked out for more than a value that nobody uses.
+            let met: i64 = arr(0);
+            let one: i64 = arr(0);
+            add(one, config.SPEC); add(one, config.INIT); add(one, config.NEXT); add(one, config.VIEW); add(one, config.ALIAS); add(one, config.SYMMETRY);
+            let mut i: i64 = 0;
+            while i < cnt(one) { MAKES = MAKES | made_by(at(one, i), met); i = i + 1; }
+            i = 0;
+            while i < cnt(config.INVARIANTS) { MAKES = MAKES | made_by(at(config.INVARIANTS, i), met); i = i + 1; }
+            i = 0;
+            while i < cnt(config.PROPERTIES) { MAKES = MAKES | made_by(at(config.PROPERTIES, i), met); i = i + 1; }
+            i = 0;
+            while i < cnt(config.CONSTRAINTS) { MAKES = MAKES | made_by(at(config.CONSTRAINTS, i), met); i = i + 1; }
+            i = 0;
+            while i < cnt(config.ACTION_CONSTRAINTS) { MAKES = MAKES | made_by(at(config.ACTION_CONSTRAINTS, i), met); i = i + 1; }
+            i = 0;
+            while i < cnt(ASSUMES) { MAKES = MAKES | made_in(at(ASSUMES, i), met); i = i + 1; }
+        }
+        MAKES
+    }
+}
+fn made_by(s: i64, met: i64) -> i64 {
+    let d: i64 = if s == 0 { 0 } else { named(s) };
+    if d <= 0 || listed(met, d) { return 0; }
+    add(met, d);
+    if ld(d + F_BODY) == 0 { 0 } else { made_in(ld(d + F_BODY), met) }
+}
+fn made_in(n: i64, met: i64) -> i64 {
+    let k: i64 = kind(n);
+    let mut r: i64 = 0;
+    let d: i64 = if k == R_CALL || k == R_LETREF { na(n) } else if k == R_OPER && (na(n) == R_CALL || na(n) == R_LETREF) { nb(n) } else { 0 };
+    if d != 0 && ld(d + F_BODY) != 0 && !listed(met, d) { add(met, d); r = made_in(ld(d + F_BODY), met); }
+    if k == N_REC || k == N_RSET { r = r | 1; }
+    if k == N_TUP || k == N_PROD || k == R_PRIM && (na(n) >= P_SEQ && na(n) <= P_SELECTSEQ || na(n) == P_SORTSEQ) { r = r | 8; }
+    // The arguments of a function with several bounds are tuples.
+    if k == N_FCN && nn(n) == 1 { let s: i64 = ld(item(nb(n), 0) + 8); r = r | (if s == 0 { 14 } else { made_on(s) }); }
+    if k == N_FSET { r = r | made_on(na(n)); }
+    if k == R_PRIM && (na(n) == P_MAPSTO || na(n) == P_MERGE || na(n) >= P_ISABAG && na(n) <= P_EMPTYBAG) { r = r | 6; }
+    if k == R_PRIM && na(n) > P_UNSUPPORTED { r = r | 15; }
+    let mut i: i64 = 0;
+    while part(n, i) != -1 { if part(n, i) != 0 { r = r | made_in(part(n, i), met); } i = i + 1; }
+    r
+}
+fn made_on(s: i64) -> i64 {
+    if kind(s) == R_PRIM && na(s) == P_RANGE { return 8; }
+    // DOMAIN of a sequence is a range too.
+    if kind(s) != N_ENUM { return 14; }
+    let mut r: i64 = 0;
+    let mut i: i64 = 0;
+    while i < nn(s) { let k: i64 = kind(item(nb(s), i)); r = r | (if k == N_INT { 4 } else if k == N_STR { 2 } else if k == R_MODEL || k == N_TUP || k == N_ENUM { 0 } else { 6 }); i = i + 1; }
+    r
+}
+
 pub fn part(n: i64, i: i64) -> i64 {
     let k: i64 = kind(n);
     if k == N_CONJ || k == N_DISJ || k == N_ENUM || k == N_TUP || k == N_PROD || k == R_CALL || k == R_LETREF || k == R_PRIM || k == R_PARAM {
@@ -2081,10 +2439,20 @@ fn level_def(d: i64) -> i64 {
 }
 
 // Some operators have a level of their own, whatever their arguments are.
-fn own_level(k: i64, p: i64) -> i64 {
+pub fn own_level(k: i64, p: i64) -> i64 {
     if k == N_PRIME || k == N_SQUARE || k == N_ANGLE || p == P_UNCHANGED || p == P_CDOT { 2 }
     else if k == N_BOX || k == N_DIAMOND || k == N_FAIR || k == N_TEMPORAL || p == P_LEADSTO || p == P_WHILE { 3 }
     else if p == P_ENABLED { 1 } else { 0 }
+}
+
+// TLC goes by the name here, so a parameter or a LET of another module that is called like a variable counts as that variable. A name that was
+// made anew for an instance has the text of the old one.
+fn reads_like_variable(s: i64) -> bool {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(VARS) { if at(VARS, i) == s || lex.name_text(at(VARS, i)) == lex.name_text(s) && lex.name_len(at(VARS, i)) == lex.name_len(s) { return true; } i = i + 1; }
+    }
+    false
 }
 
 fn level_of(n: i64) -> i64 {
@@ -2092,12 +2460,16 @@ fn level_of(n: i64) -> i64 {
     let p: i64 = if k == R_PRIM { na(n) } else { 0 };
     let tlc: bool = @unsafe { RULES == F_BOUND };
     if k == R_VAR { return 1; }
+    if tlc && (k == R_LOCAL || k == R_PARAM) && reads_like_variable(na(n)) { return 1; }
+    if tlc && (k == R_CALL || k == R_LETREF) && reads_like_variable(ld(na(n) + F_NAME)) { return 1; }
+    // Nor into the definition of an operator that it has in Java for strings only.
+    if tlc && k == N_IF && kind(na(n)) == R_PRIM && na(na(n)) == overrides.J_STRINGS { return level_of(na(n)); }
     // TLC does not look into an operator that is passed as an argument.
     if tlc && (k == R_OPER || k == N_LAMBDA) { return 0; }
     if k == R_OPER { return if na(n) == R_CALL || na(n) == R_LETREF { level_def(nb(n)) } else { 0 }; }
     let own: i64 = own_level(k, p);
     if tlc && p > 0 && p < P_ADD && listed(@unsafe { NO_BODY }, n) {
-        say("Error: TLC threw an unexpected exception: it looks for the definition of an operator of TLA+ that an instance uses for a constant.\n");
+        mem.message(1000, 1); say("TLC threw an unexpected exception: it looks for the definition of an operator of TLA+ that an instance uses for a constant.\n");
         say_place(n); ch(10);
         quit(255);
     }
@@ -2111,37 +2483,19 @@ fn level_of(n: i64) -> i64 {
         while i < nn(n) { r = most(r, level_def(item(nb(n), i))); i = i + 1; }
         i = 0;
     }
-    let mut action: bool = false;
-    let mut temporal: bool = false;
-    let mut through: bool = false;
     while part(n, i) != -1 {
         let x: i64 = part(n, i);
         if x != 0 {
             let l: i64 = level_of(x);
-            if l > 1 && !tlc { check_part(n, k, p, x, i, l); }
-            if call && !tlc && (l > 1 || l == 1 && @unsafe { LIMITED } == 1 || kind(x) == R_OPER || kind(x) == N_LAMBDA) { through = true; }
-            if l == 2 { action = true; }
-            if l == 3 { temporal = true; }
             if l > r && (tlc || !call || nc(n) == 3 || uses(na(n), i)) { r = l; }
         }
         i = i + 1;
-    }
-    if through { let rules: i64 = @unsafe { RULES }; level_in(n, 0); @unsafe { RULES = rules; } }
-    if !tlc && temporal && (k == N_ALL || k == N_EX) && level_of(na(n)) == 3 {
-        i = 1;
-        while i <= nn(n) {
-            if part(n, i) != 0 && level_of(part(n, i)) == 2 { semantic(n, "Action-level bound of quantified temporal formula.", 0, ""); }
-            i = i + 1;
-        }
-    }
-    if action && temporal && !tlc && (k == N_CONJ || k == N_DISJ || p == P_IMPLIES || p == P_EQUIV) {
-        semantic(n, "An operator has both temporal formula and action as arguments.", 0, "");
     }
     if own > 0 { own } else { r }
 }
 
 // The highest level that the i-th part of an expression may have.
-fn limit(k: i64, p: i64, i: i64) -> i64 {
+pub fn limit(k: i64, p: i64, i: i64) -> i64 {
     if k == N_PRIME || p == P_UNCHANGED { return 1; }
     if k == N_SQUARE || k == N_ANGLE || k == N_FAIR { return if i == 0 { 2 } else { 1 }; }
     if k == N_ALL || k == N_EX || k == N_FCN || k == N_TEMPORAL { return if i == 0 { 3 } else { 2 }; }
@@ -2152,127 +2506,12 @@ fn limit(k: i64, p: i64, i: i64) -> i64 {
     2
 }
 
-fn too_high(n: i64) { semantic(n, "Level error: the level of an argument exceeds the maximum level allowed by the operator.", 0, ""); }
-
-// What TLC's parser refuses because the i-th part x of n is an action or a temporal formula.
-fn check_part(n: i64, k: i64, p: i64, x: i64, i: i64, l: i64) {
-    if (kind(x) == R_OPER || kind(x) == N_LAMBDA) && k != R_PRIM { return; }
-    if l > limit(k, p, i) { too_high(n); }
-    if l != 2 || kind(x) == N_LET { return; }
-    if k == N_BOX && kind(x) != N_SQUARE { semantic(n, "[] followed by action not of form [A]_v.", 0, ""); }
-    if k == N_DIAMOND && kind(x) != N_ANGLE { semantic(n, "<> followed by action not of form <<A>>_v.", 0, ""); }
-    if p == P_LEADSTO || p == P_WHILE { semantic(n, "Action used where only temporal formula or state predicate allowed.", 0, ""); }
+// The parser goes by the definitions in TLC's own modules, which only stand for the operators. In Naturals a*b is TRUE, and in
+// TLC PrintT(out) is. So it does not see what such an argument depends on. level_of does count it, because the search asks that one
+// whether something is an action.
+pub fn ignored(k: i64, p: i64, i: i64) -> bool {
+    k == R_PRIM && (p == P_MUL || p == P_PRINTT || p == P_GET || p == P_SET || p == P_PRINT && i == 0 || p == P_ASSERT && i == 1)
 }
-
-// The level of an expression in the body of an operator, whose arguments env gives as
-// [name, level or -1 for an operator, operator, its env, next]. An argument with too high a level is refused.
-fn level_in(n: i64, env: i64) -> i64 {
-    @unsafe {
-        let k: i64 = kind(n);
-        let p: i64 = if k == R_PRIM { na(n) } else { 0 };
-        if k == R_VAR { return 1; }
-        if k == R_LOCAL { let a: i64 = argument(env, na(n)); return if a == 0 { 0 } else { most(ld(a + 8), 0) }; }
-        if k == R_OPER { return level_of(n); }
-        if k == N_LAMBDA { return level_in(na(n), env); }
-        let mut r: i64 = 0;
-        let mut i: i64 = 0;
-        if k == R_CALL || k == R_LETREF {
-            // The parser does not know what the config puts in the place of an operator.
-            let d: i64 = if ld(na(n) + F_BODY) == 0 && is_def(ld(na(n) + F_PLAIN)) { ld(ld(na(n) + F_PLAIN) + 8) } else { na(n) };
-            let mut inside: i64 = if k == R_CALL { 0 } else { env };
-            let mut high: bool = false;
-            let mut operators: bool = false;
-            let mut mask: i64 = 0;
-            while i < nn(n) {
-                let x: i64 = item(nb(n), i);
-                let s: i64 = item(ld(d + F_PARAMS), 2 * i);
-                if kind(x) == R_OPER || kind(x) == N_LAMBDA {
-                    operators = true;
-                    let a: i64 = if kind(x) == R_OPER && na(x) == R_PARAM { argument(env, nb(x)) } else { 0 };
-                    inside = if a != 0 { given(s, -1, ld(a + 16), ld(a + 24), inside) } else { given(s, -1, x, env, inside) };
-                } else {
-                    let l: i64 = level_in(x, env);
-                    if l > 1 { high = true; }
-                    r = most(r, l);
-                    mask = mask * 4 + l;
-                    inside = given(s, l, 0, 0, inside);
-                }
-                i = i + 1;
-            }
-            if ld(d + F_BODY) == 0 || listed(PASSING, d) { return most(level_def(d), r); }
-            let memo: bool = !operators && k == R_CALL && nn(n) < 32;
-            if ld(d + F_MEMO) == 0 { st(d + F_MEMO, arr(0)); }
-            i = 0;
-            while memo && i < cnt(ld(d + F_MEMO)) {
-                if at(ld(d + F_MEMO), i) == mask { return if nc(n) == 3 { most(r, at(ld(d + F_MEMO), i + 1)) } else { at(ld(d + F_MEMO), i + 1) }; }
-                i = i + 2;
-            }
-            add(PASSING, d);
-            // Inside its module a constant operator is as high as any of its arguments.
-            let highest: i64 = if nc(n) == 3 { r } else { 0 };
-            r = level_in(ld(d + F_BODY), inside);
-            if ld(d + F_LIMIT) > 0 {
-                // The limit is for the operator that was put in, not for the arguments it gets.
-                let mut own: i64 = if k == R_LETREF { env } else { 0 };
-                i = 0;
-                while i < ld(d + F_OUTER) { let a: i64 = argument(inside, item(ld(d + F_PARAMS), 2 * i)); own = given(ld(a), ld(a + 8), ld(a + 16), ld(a + 24), own); i = i + 1; }
-                if level_in(ld(d + F_BODY), own) > ld(d + F_LIMIT) - 1 { too_high(n); }
-            }
-            cut(PASSING, cnt(PASSING) - 1);
-            if memo { add(ld(d + F_MEMO), mask); add(ld(d + F_MEMO), r); }
-            return most(r, highest);
-        }
-        if k == R_PARAM {
-            let a: i64 = argument(env, na(n));
-            let o: i64 = if a == 0 { 0 } else { ld(a + 16) };
-            if o != 0 && kind(o) == N_LAMBDA {
-                let mut inside: i64 = ld(a + 24);
-                while i < nn(n) { inside = given(item(nb(o), 2 * i), level_in(item(nb(n), i), env), 0, 0, inside); i = i + 1; }
-                return level_in(na(o), inside);
-            }
-            if o != 0 && na(o) != R_PARAM {
-                // The same as a call written here, but the operator's own names mean what they mean where it was passed.
-                let list: i64 = grab(nn(n));
-                let mut around: i64 = ld(a + 24);
-                while i < nn(n) {
-                    let s: i64 = lex.fresh(name("a"));
-                    around = given(s, level_in(item(nb(n), i), env), 0, 0, around);
-                    st(list + i * 8, new_node(R_LOCAL, n, s, 0, 0, 0));
-                    i = i + 1;
-                }
-                return level_in(new_node(na(o), n, nb(o), list, 0, nn(n)), around);
-            }
-            while i < nn(n) { r = most(r, level_in(item(nb(n), i), env)); i = i + 1; }
-            return r;
-        }
-        if k == N_LET {
-            while i < nn(n) {
-                let d: i64 = item(nb(n), i);
-                let l: i64 = if ld(d + F_BODY) != 0 { level_in(ld(d + F_BODY), env) } else { 0 };
-                if ld(d + F_LIMIT) > 0 && l > ld(d + F_LIMIT) - 1 && ld(d + F_COUNT) == 0 { too_high(n); }
-                i = i + 1;
-            }
-            i = 0;
-        }
-        while part(n, i) != -1 {
-            let x: i64 = part(n, i);
-            if x != 0 {
-                let l: i64 = level_in(x, env);
-                // The parser forgets this limit for a parameter that is itself the set of a quantifier.
-                let free: bool = i > 0 && (k == N_ALL || k == N_EX || k == N_CHOOSE || k == N_FILTER || k == N_MAP || k == N_FCN);
-                if l > limit(k, p, i) && !free { too_high(n); }
-                r = most(r, l);
-            }
-            i = i + 1;
-        }
-        let own: i64 = own_level(k, p);
-        if own > 0 { own } else { r }
-    }
-}
-static mut LIMITED: i64 = 0;        // 1 when an instance puts something in the place of a constant
-static mut PASSING: i64 = 0;        // the definitions that level_in is inside
-fn given(s: i64, l: i64, x: i64, e: i64, next: i64) -> i64 { let a: i64 = grab(5); st(a, s); st(a + 8, l); st(a + 16, x); st(a + 24, e); st(a + 32, next); a }
-fn argument(env: i64, s: i64) -> i64 { let mut a: i64 = env; while a != 0 && ld(a) != s { a = ld(a + 32); } a }
 
 // Whether the body of a definition mentions its i-th parameter.
 fn uses(d: i64, i: i64) -> bool { ld(d + F_BODY) == 0 || mentions(ld(d + F_BODY), item(ld(d + F_PARAMS), 2 * i)) }
@@ -2297,183 +2536,13 @@ pub fn level(n: i64) -> i64 { @unsafe { RULES = F_LEVEL; LOWEST = 0; } level_of(
 // By TLC's own rules, which decide what it works out before the search and how it splits a specification.
 pub fn bound(n: i64) -> i64 { @unsafe { RULES = F_BOUND; LOWEST = 0; } level_of(n) }
 
-// Whether a formula of an instantiated module has a level of its own, whatever stands for its constants.
-fn moves(n: i64, m: i64) -> bool {
-    @unsafe {
-        let k: i64 = kind(n);
-        if own_level(k, if k == R_PRIM { na(n) } else { 0 }) > 0 { return true; }
-        let d: i64 = if k == R_CALL || k == R_LETREF { na(n) } else if k == R_OPER && (na(n) == R_CALL || na(n) == R_LETREF) { nb(n) } else { 0 };
-        if d != 0 && ld(d + F_BODY) != 0 && ld(d + F_LIMIT) == 0 && includes(m, ld(d + F_MODULE)) && !listed(PASSING, d) {
-            add(PASSING, d);
-            if moves(ld(d + F_BODY), m) { cut(PASSING, 0); return true; }
-        }
-        let mut i: i64 = 0;
-        if k == N_LET { while i < nn(n) { if ld(item(nb(n), i) + F_BODY) != 0 && moves(ld(item(nb(n), i) + F_BODY), m) { return true; } i = i + 1; } i = 0; }
-        while part(n, i) != -1 { if part(n, i) != 0 && moves(part(n, i), m) { return true; } i = i + 1; }
-    }
-    false
-}
-
-fn includes(m: i64, x: i64) -> bool {
-    if m == x { return true; }
-    let r: i64 = module_of(m);
-    if r <= 0 { return false; }
-    let mut i: i64 = 0;
-    while i < ld(r + parse.M_EXTS) { if includes(item(ld(r + parse.M_EXT), i), x) { return true; } i = i + 1; }
-    false
-}
-
-fn has_variable(m: i64) -> bool {
-    let r: i64 = module_of(m);
+// Whether a module declares or extends a variable.
+pub fn has_variable(r: i64) -> bool {
     if r <= 0 { return false; }
     let mut i: i64 = 0;
     while i < ld(r + parse.M_COUNT) { if item(ld(r + parse.M_UNITS), 3 * i) == parse.U_VAR { return true; } i = i + 1; }
     i = 0;
-    while i < ld(r + parse.M_EXTS) { if has_variable(item(ld(r + parse.M_EXT), i)) { return true; } i = i + 1; }
+    while i < ld(r + parse.M_EXTS) { if has_variable(module_of(item(ld(r + parse.M_EXT), i))) { return true; } i = i + 1; }
     false
 }
 
-// Whether the module of an instance has no variable, and no operator with a level of its own.
-fn constant_module(root: i64) -> bool {
-    @unsafe {
-        let m: i64 = ld(root + 40);
-        if has_variable(m) { return false; }
-        let list: i64 = at(LISTS, ld(root + 48));
-        let mut i: i64 = 0;
-        while i < cnt(list) {
-            let e: i64 = find(ld(root + 48), at(list, i));
-            let found: bool = is_def(e) && ld(ld(e + 8) + F_BODY) != 0 && ld(ld(e + 8) + F_LIMIT) == 0 && includes(m, ld(ld(e + 8) + F_MODULE)) && moves(ld(ld(e + 8) + F_BODY), m);
-            cut(PASSING, 0);
-            if found { return false; }
-            i = i + 1;
-        }
-    }
-    true
-}
-
-// Whether a name that env marks with level 1 stands in n under an operator with a level of its own, such as
-// ' or ENABLED. below is true inside such an operator.
-fn swallows(n: i64, env: i64, below: bool) -> bool {
-    @unsafe {
-        let k: i64 = kind(n);
-        if k == R_LOCAL { let a: i64 = argument(env, na(n)); return below && a != 0 && ld(a + 8) == 1; }
-        let mut i: i64 = 0;
-        let mut inside: i64 = 0;
-        let mut body: i64 = 0;
-        if k == R_CALL || k == R_LETREF {
-            let d: i64 = na(n);
-            inside = if k == R_CALL { 0 } else { env };
-            while i < nn(n) {
-                let x: i64 = item(nb(n), i);
-                let s: i64 = item(ld(d + F_PARAMS), 2 * i);
-                if kind(x) == R_OPER || kind(x) == N_LAMBDA {
-                    let a: i64 = if kind(x) == R_OPER && na(x) == R_PARAM { argument(env, nb(x)) } else { 0 };
-                    inside = if a != 0 { given(s, -1, ld(a + 16), ld(a + 24), inside) } else { given(s, -1, x, env, inside) };
-                } else { inside = given(s, if swallows(x, env, true) { 1 } else { 0 }, 0, 0, inside); }
-                i = i + 1;
-            }
-            if ld(d + F_BODY) != 0 && !listed(PASSING, d) {
-                add(PASSING, d);
-                let found: bool = swallows(ld(d + F_BODY), inside, false);
-                cut(PASSING, cnt(PASSING) - 1);
-                if found { return true; }
-            }
-        }
-        if k == R_PARAM {
-            let a: i64 = argument(env, na(n));
-            let o: i64 = if a == 0 { 0 } else { ld(a + 16) };
-            let ps: i64 = if o == 0 || (kind(o) == R_OPER && na(o) != R_CALL && na(o) != R_LETREF) { 0 } else if kind(o) == N_LAMBDA { nb(o) } else { ld(nb(o) + F_PARAMS) };
-            if ps != 0 {
-                inside = ld(a + 24);
-                while i < nn(n) { inside = given(item(ps, 2 * i), if swallows(item(nb(n), i), env, true) { 1 } else { 0 }, 0, 0, inside); i = i + 1; }
-                body = if kind(o) == N_LAMBDA { na(o) } else { ld(nb(o) + F_BODY) };
-                if body != 0 && !listed(PASSING, body) {
-                    add(PASSING, body);
-                    let found: bool = swallows(body, inside, false);
-                    cut(PASSING, cnt(PASSING) - 1);
-                    if found { return true; }
-                }
-            }
-        }
-        // The parser forgets about everything in a LET.
-        if k == N_LET { return false; }
-        i = 0;
-        let under: bool = below || own_level(k, if k == R_PRIM { na(n) } else { 0 }) > 0;
-        while part(n, i) != -1 { if part(n, i) != 0 && swallows(part(n, i), env, under) { return true; } i = i + 1; }
-    }
-    false
-}
-
-// Whether an operator may stand for a constant one: F(a) has to equal F(b) when a = b.
-fn substitutable(e: i64) -> bool {
-    if ld(e) == E_PRIM { return own_level(R_PRIM, ld(e + 8)) == 0; }
-    if !is_def(e) || ld(ld(e + 8) + F_BODY) == 0 { return true; }
-    let d: i64 = ld(e + 8);
-    let mut env: i64 = 0;
-    let mut i: i64 = ld(d + F_OUTER);
-    while i < ld(d + F_COUNT) { env = given(item(ld(d + F_PARAMS), 2 * i), 1, 0, 0, env); i = i + 1; }
-    env == 0 || !swallows(ld(d + F_BODY), env, false)
-}
-
-// Only a constant may stand for a constant and no action for a variable, unless the module is constant.
-fn check_instances() {
-    @unsafe {
-        // First mark them, so that nobody takes them for a part of the module.
-        let mut i: i64 = 0;
-        while i < cnt(PUT_IN) { let e: i64 = at(PUT_IN, i); if is_def(e) && ld(ld(e + 8) + F_FRESH) == 1 { st(ld(e + 8) + F_LIMIT, 4); } i = i + 3; }
-        i = 0;
-        let mut known: i64 = 0;
-        let mut constant: bool = false;
-        while i < cnt(PUT_IN) {
-            let e: i64 = at(PUT_IN, i);
-            let root: i64 = at(PUT_IN, i + 2);
-            if !substitutable(e) { semantic(ld(root + 24), "Error in instantiating a module: a non-Leibniz operator substituted for a constant operator.", 0, ""); }
-            if root != known { known = root; constant = constant_module(root); }
-            if is_def(e) && constant && ld(ld(e + 8) + F_FRESH) == 1 { st(ld(e + 8) + F_LIMIT, 4); }
-            if !constant {
-                let highest: i64 = at(PUT_IN, i + 1);
-                let mut l: i64 = if ld(e) == E_VAR { 1 } else { 0 };
-                if is_def(e) {
-                    RULES = F_LEVEL; LOWEST = 0;
-                    l = level_def(ld(e + 8));
-                    if ld(ld(e + 8) + F_FRESH) == 1 { st(ld(e + 8) + F_LIMIT, 1 + highest); LIMITED = 1; }
-                }
-                if l > highest { too_high(ld(root + 24)); }
-            }
-            i = i + 3;
-        }
-    }
-}
-
-// Works out the level of every definition, which finds what the parser refuses.
-fn check_levels() {
-    @unsafe {
-        check_instances();
-        let mut i: i64 = 0;
-        while i < cnt(DEFS) {
-            let d: i64 = at(DEFS, i);
-            level_known(d);
-            if ld(d + F_RECURSIVE) == 1 && ld(d + F_BODY) != 0 {
-                // The arguments of a recursive operator may all be actions.
-                let mut env: i64 = 0;
-                let mut j: i64 = ld(d + F_OUTER);
-                while j < ld(d + F_COUNT) { if item(ld(d + F_PARAMS), 2 * j + 1) == 0 { env = given(item(ld(d + F_PARAMS), 2 * j), 2, 0, 0, env); } j = j + 1; }
-                add(PASSING, d);
-                if env != 0 { level_in(ld(d + F_BODY), env); }
-                cut(PASSING, 0);
-            }
-            i = i + 1;
-        }
-        i = 0;
-        while i < cnt(ASSUMES) {
-            if level(at(ASSUMES, i)) > 0 { semantic(at(ASSUMES, i), "Level error: assumptions must be level 0 (Constant).", 0, ""); }
-            i = i + 1;
-        }
-        i = 0;
-        while i < cnt(CHECKED_ASSUMES) {
-            if level(at(CHECKED_ASSUMES, i)) > 0 { semantic(at(CHECKED_ASSUMES, i), "Level error: assumptions must be level 0 (Constant).", 0, ""); }
-            i = i + 1;
-        }
-    }
-}
-fn level_known(d: i64) { @unsafe { RULES = F_LEVEL; LOWEST = 0; } level_def(d); }

@@ -1,0 +1,4 @@
+refused CSVWrite("%1$s", <<1>>, "f")
+refused CSVWriteRecord([a |-> 1], ",", TRUE, "f")
+refused CSVRead(<<"a">>, ",", "f")
+refused CSVRecords("f")

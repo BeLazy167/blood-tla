@@ -1,0 +1,13 @@
+<<Zero, One, IsDyadicRational([num |-> 1, den |-> 4]), IsDyadicRational([num |-> 1, den |-> 3])>>
+Add([num |-> 1, den |-> 4], [num |-> 1, den |-> 4])
+Add(Zero, [num |-> 1, den |-> 4])
+Add([num |-> 1, den |-> 2], Zero)
+Add([num |-> -1, den |-> 2], [num |-> 1, den |-> 2])
+Half(One)
+Half([num |-> 6, den |-> 4])
+Half([num |-> 0, den |-> 4])
+<<PrettyPrint(Zero), PrettyPrint(One), PrettyPrint(Half(One))>>
+fails Half([num |-> "a", den |-> 4])
+fails Half([num |-> 1])
+fails Half(3)
+fails Half([num |-> 0, den |-> 0])

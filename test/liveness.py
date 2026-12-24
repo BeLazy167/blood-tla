@@ -53,6 +53,8 @@ class Maker:
         return ("in", frozenset(some)), f"({text})"
 
     def action(self):
+        if "Joint" in self.actions and self.r.random() < 0.4:
+            return "Joint"
         return self.r.choice(sorted(self.actions))
 
     def temporal(self, depth, acts, bound=None):
@@ -200,6 +202,8 @@ class Module(Maker):
         self.names, self.sizes, self.values = names, sizes, list(range(max(sizes)))
         self.inside, self.defs, self.with_parameter = None, [], set()
         self.wraps, self.count = random.Random(f"wraps {r.random()}"), 0
+        # Operators that use themselves come from numbers of their own, so that a seed keeps its meaning.
+        self.deep, self.passes = random.Random(f"deep {self.wraps.getstate()[1][:4]}"), set()
 
     def of(self, s): return s if isinstance(s, tuple) else (s,)
 
@@ -233,11 +237,21 @@ class Module(Maker):
         """A formula of the module inside, by a name that it gets there."""
         there, r = self.inside, self.r
         name = f"F{len(there.module.defs)}"
-        there.module.defs.append(f"{name} == {text}")
+        v0 = there.module.names[0]
+        kind = r.random()
+        if kind < 0.15:
+            there.module.defs.append(f"{name}(qa) == LET qg(qb) == qa = qb /\\ {v0} >= 0 /\\ ({text}) IN qg(1)")
+            call = f"{name}(1)"
+        elif kind < 0.25:
+            there.module.defs.append(f"{name}(qa) == LET qap(qH(_), qu) == qH(qu) /\\ {v0} >= 0 qg(qb) == qa = qb /\\ {v0} >= 0 /\\ ({text}) IN qap(qg, 1)")
+            call = f"{name}(1)"
+        else:
+            there.module.defs.append(f"{name} == {text}")
+            call = name
         if there.parameter and bound and r.random() < 0.7:
-            return ("pick", tuple((i, lift(f, there.means(i), self.states)) for i in self.values)), f"{there.name}({bound})!{name}"
+            return ("pick", tuple((i, lift(f, there.means(i), self.states)) for i in self.values)), f"{there.name}({bound})!{call}"
         i = r.choice(self.values)
-        return lift(f, there.means(i), self.states), (f"{there.name}({i})" if there.parameter else there.name) + f"!{name}"
+        return lift(f, there.means(i), self.states), (f"{there.name}({i})" if there.parameter else there.name) + f"!{call}"
 
     def temporal(self, depth, acts, bound=None):
         if self.inside and self.r.random() < 0.4:
@@ -249,14 +263,18 @@ class Module(Maker):
     def wrapped(self, text):
         """The same formula, said in another way: through a LET, a condition that needs no state, or an operator that is passed."""
         w, x = self.wraps, self.names[0]
-        if w.random() > 0.25: return text
+        if w.random() > 0.35: return text
         self.count += 1
         h = f"h{self.count}"
         return w.choice([f"(LET {h}(q{h}) == {text} IN {h}({x}))", f"(LET {h}(q{h}, p{h}) == q{h} IN {h}({text}, 1 \\div 0))",
                          f"(IF 1 = 1 \\/ {x} = 0 THEN {text} ELSE FALSE)", f"(IF 1 = 1 => {x} # {x} /\\ FALSE THEN TRUE ELSE {text})",
                          f"(IF LET k{h} == 1 IN k{h} = 2 /\\ {x} = 0 THEN FALSE ELSE {text})",
                          f"(LET {h}(q{h}) == IF q{h} \\in {{1, 2}} THEN {text} ELSE FALSE IN {h}(2))",
-                         f"(LET {h}(Op{h}(_)) == Op{h}(0) IN {h}(LAMBDA q{h} : {text}))"])
+                         f"(LET {h}(Op{h}(_)) == Op{h}(0) IN {h}(LAMBDA q{h} : {text}))",
+                         f"(\\E a{h} \\in {{0, 1}} : LET g{h} == a{h} = 0 /\\ {x} >= 0 /\\ ({text}) IN g{h})",
+                         f"(\\E a{h} \\in {{0, 1}} : LET g{h}(b{h}) == a{h} = b{h} /\\ {x} >= 0 /\\ ({text}) IN g{h}(0))",
+                         f"(\\E a{h} \\in {{0, 1}} : LET ap{h}(H{h}(_), u{h}) == H{h}(u{h}) /\\ {x} >= 0 g{h}(b{h}) == a{h} = b{h} /\\ {x} >= 0 /\\ ({text}) IN ap{h}(g{h}, 0))",
+                         f"(LET RECURSIVE r{h}(_) r{h}(a{h}) == LET g{h}(b{h}) == a{h} * 10 + b{h} + ({x} - {x}) IN IF a{h} = 0 THEN g{h}(1) ELSE g{h}(r{h}(a{h} - 1) % 10) IN r{h}(2) = 21 /\\ ({text}))"])
 
     def steps(self, k):
         a, (text, changes) = self.action(), self.subscript()
@@ -294,18 +312,35 @@ class Module(Maker):
         """The text of a step. What comes later may use the next value of what came before."""
         r, s, t = self.r, self.of(s), self.of(t)
         parts, order = [f"{n} = {v}" for n, v in zip(self.names, s)], list(range(len(s)))
+        if s == t and len(s) > 1 and r.random() < 0.5:
+            return "(" + " /\\ ".join(parts + [r.choice(["UNCHANGED v", f"UNCHANGED <<{', '.join(self.names)}>>"])]) + ")"
         r.shuffle(order)
         for i, j in enumerate(order):
             n, m = self.names[j], self.sizes[j]
             some = [f"{n}' = {t[j]}"] * 2 + [f"{n}' = ({self.names[k]} + {(t[j] - s[k]) % m}) % {m}" for k in order]
             some += [f"{n}' = ({self.names[k]}' + {(t[j] - t[k]) % m}) % {m}" for k in order[:i]] * 2
-            if s[j] == t[j]: some += [f"UNCHANGED {n}"] * 2
-            parts.append(r.choice(some))
+            if s[j] == t[j]: some += [f"UNCHANGED {n}"] * 6
+            parts.append(self.passed(r.choice(some), order[:i], t))
         return "(" + " /\\ ".join(parts) + ")"
+
+    def passed(self, text, known, t):
+        """The same part of a step, with its value from an operator that uses itself as often as the state says."""
+        w, often = self.deep, self.deep.choice(self.names)
+        if w.random() > 0.3: return text
+        if known and w.random() < 0.6:
+            # It reads the next value of a variable that has one by now, which inside an ENABLED is a variable of its own.
+            k = w.choice(known)
+            self.passes.add(k)
+            return f"{text} /\\ Later{k}({often}) = {t[k]}"
+        if " = " not in text: return text
+        self.passes.add("Pass")
+        n, e = text.split(" = ", 1)
+        return f"{n} = Pass({often}, {e})"
 
     def text(self, name, first, next_, last=()):
         lines = [f"---- MODULE {name} ----", "EXTENDS Integers", "VARIABLE" + ("S " if len(self.names) > 1 else " ") + ", ".join(self.names)]
         if len(self.names) > 1: lines.append(f"v == <<{', '.join(self.names)}>>")
+        operators = len(lines)
         one = lambda s: "(" + " /\\ ".join(f"{n} = {v}" for n, v in zip(self.names, self.of(s))) + ")"
         lines.append("Init == " + " \\/ ".join(one(s) for s in first))
         if self.inside: lines.append(self.inside.text)
@@ -314,6 +349,9 @@ class Module(Maker):
             elif a != "Next": lines.append(f"{a} == " + " \\/ ".join(self.one_step(s, t) for s, t in steps))
         lines.append("Next == " + " \\/ ".join(next_))
         lines += [f"{a}Not(q) == {a} /\\ {self.names[0]}' # q" for a in sorted(self.with_parameter)]
+        if "Pass" in self.passes: lines[operators:operators] = ["RECURSIVE Pass(_, _)", "Pass(n0, z0) == IF n0 <= 0 THEN z0 ELSE Pass(n0 - 1, z0)"]
+        for k in sorted(self.passes - {"Pass"}):
+            lines[operators:operators] = [f"RECURSIVE Later{k}(_)", f"Later{k}(n0) == IF n0 <= 0 THEN {self.names[k]}' ELSE Later{k}(n0 - 1)"]
         return "\n".join([*lines, *self.defs, *last, "====", ""])
 
 
@@ -321,7 +359,7 @@ class Instance:
     """name == INSTANCE of a module, with an expression for each of its variables."""
     def __init__(self, r, name, file, outer, module):
         self.name, self.module, self.outer, self.parts, given = name, module, outer, [], []
-        self.parameter = r.random() < 0.3
+        self.parameter = r.random() < (0.75 if name == "L" else 0.3)
         for n, m in zip(module.names, module.sizes):
             text, f = self.expression(r, m)
             self.parts.append(f)
@@ -363,11 +401,14 @@ def module_inside(r, outer, name, file, names, first):
     for a in ["N", "M"][:r.randint(1, 2)]:
         some = {(means[s], means[t]) for s, t in outer.actions[r.choice(sorted(outer.actions))]} if like else set()
         if not some or r.random() < 0.4: some |= {(r.choice(states), r.choice(states)) for _ in range(r.randint(1, 3))}
+        if r.random() < 0.6:
+            st_self = r.choice(states)
+            some.add((st_self, st_self))
         module.actions[a] = sorted(some)
     module.actions["Next"] = sorted(set().union(*module.actions.values()))
     module.first = sorted({means[s] for s in first}) if like or r.random() < 0.5 else sorted(r.sample(states, 1))
     # An action out here and one of the instance at once: that one is entered inside an ENABLED.
-    if r.random() < 0.6:
+    if r.random() < 0.8:
         a, b, p = r.choice([a for a in outer.actions if a != "Next"]), r.choice(sorted(module.actions)), r.choice(outer.values)
         now = there.means(p)
         outer.joint = f"{a} /\\ {name}{f'({p})' if there.parameter else ''}!{b}"
@@ -388,14 +429,14 @@ def make_instance(seed):
         t = Module(r, ("x",), (n,), states, actions)
         abs_ = module_inside(r, t, "I", "Abs", r.choice([("a",), ("a",), ("x",), ("a", "b"), ("a", "b"), ("x", "a"), ("b", "x")]), start)
         low = None
-        if r.random() < 0.35:
+        if r.random() < 0.65:
             low = module_inside(r, abs_, "L", "Low", r.choice([("c",), ("x",), ("a",), ("c", "a")]), abs_.first)
         fair = [t.fair(r.choice(["wf", "wf", "sf"])) for _ in range(r.choice([0, 1, 1, 2]))]
         if r.random() < 0.15:
             fair.append(t.temporal(0, True))
         k = r.random()
-        if k < 0.45: prop, text = t.use(*abs_.whole(abs_.first))
-        elif k < 0.55 and low: prop, text = t.use(*abs_.use(*low.whole(low.first)))
+        if k < 0.55: prop, text = t.use(*abs_.whole(abs_.first))
+        elif k < 0.75 and low: prop, text = t.use(*abs_.use(*low.whole(low.first)))
         else: prop, text = t.temporal(r.choice([0, 1, 1, 2]), True)
         wanted = neg(prop)
         for f, _ in fair: wanted = ("and", f, wanted)

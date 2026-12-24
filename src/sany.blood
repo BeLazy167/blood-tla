@@ -1,0 +1,50 @@
+// What the parser finds out about a module, for those who call TLC's parser as tla2sany.xml.XMLExporter. The XML has the elements of
+// the original, but only for what the checked module and those it extends declare and define: names, kinds, numbers of arguments and
+// levels. It has no expressions, no places and nothing of TLC's own modules, and says so in a comment.
+
+mod mem;
+mod lex;
+mod resolve;
+mod levels;
+use mem.{ld, cnt, at, say, num, ch};
+
+fn text(s: i64) {
+    let mut i: i64 = 0;
+    while i < lex.name_len(s) {
+        let c: i64 = mem.ldb(lex.name_text(s) + i);
+        if c == 38 { say("&amp;"); } else if c == 60 { say("&lt;"); } else if c == 62 { say("&gt;"); } else { ch(c); }
+        i = i + 1;
+    }
+}
+
+pub fn write() {
+    // [name, number of the variable or -1, definition or 0]
+    let all: i64 = resolve.declared_and_defined();
+    let n: i64 = cnt(all) / 3;
+    let root: i64 = n + 1;
+    say("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n<!-- Written by blood-tla: names, kinds and levels only, without expressions, places and TLC's own modules. -->\n<modules>\n  <RootModule>");
+    text(@unsafe { resolve.MAIN_NAME });
+    say("</RootModule>\n  <context>\n");
+    let mut i: i64 = 0;
+    while i < n {
+        let d: i64 = at(all, 3 * i + 2);
+        let declared: bool = d == 0 || ld(d + resolve.F_DECLARED) == 1;
+        let tag: &str = if declared { "OpDeclNode" } else { "UserDefinedOpKind" };
+        say("    <entry>\n      <UID>"); num(i + 1); say("</UID>\n      <"); say(tag);
+        say(">\n        <level>"); num(if d == 0 { 1 } else if declared { 0 } else { levels.level(d) });
+        say("</level>\n        <uniquename>"); text(at(all, 3 * i));
+        say("</uniquename>\n        <arity>"); num(if d == 0 { 0 } else { ld(d + resolve.F_COUNT) }); say("</arity>\n");
+        if declared { say("        <kind>"); num(if d == 0 { 3 } else { 2 }); say("</kind>\n"); }
+        say("      </"); say(tag); say(">\n    </entry>\n");
+        i = i + 1;
+    }
+    say("    <entry>\n      <UID>"); num(root); say("</UID>\n      <ModuleNode>\n        <uniquename>"); text(@unsafe { resolve.MAIN_NAME }); say("</uniquename>\n");
+    i = 0;
+    while i < n {
+        let d: i64 = at(all, 3 * i + 2);
+        let tag: &str = if d == 0 || ld(d + resolve.F_DECLARED) == 1 { "OpDeclNodeRef" } else { "UserDefinedOpKindRef" };
+        say("        <"); say(tag); say(">\n          <UID>"); num(i + 1); say("</UID>\n        </"); say(tag); say(">\n");
+        i = i + 1;
+    }
+    say("      </ModuleNode>\n    </entry>\n  </context>\n  <ModuleNodeRef>\n    <UID>"); num(root); say("</UID>\n  </ModuleNodeRef>\n</modules>\n");
+}

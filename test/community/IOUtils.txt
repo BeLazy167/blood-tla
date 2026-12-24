@@ -1,0 +1,15 @@
+<<atoi("42"), atoi("-17"), atoi("+5"), atoi("-2147483648"), atoi("007")>>
+<<zeroPadN(42, 5), zeroPadN(123, 3), zeroPadN(0, 4)>>
+fails atoi("")
+fails atoi("4x")
+fails atoi("2147483648")
+fails atoi(4)
+refused IOSerialize(1, "f", FALSE)
+refused IODeserialize("f", FALSE)
+refused Serialize(1, "f", [format |-> "TXT"])
+refused Deserialize("f", [format |-> "TXT"])
+refused IOExec(<<"true">>)
+refused IOEnvExec([a |-> "b"], <<"true">>)
+refused IOExecTemplate(<<"true">>, <<>>)
+refused IOEnvExecTemplate([a |-> "b"], <<"true">>, <<>>)
+refused IOEnv

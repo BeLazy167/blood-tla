@@ -173,9 +173,11 @@ static mut WORDS: i64 = 0;      // operators that start with a backslash and a l
 static mut SAME: i64 = 0;       // [spelling, the name we use, 1 when TLC itself uses this spelling]
 static mut FILE: i64 = 0;       // the module, or 0 for the configuration file
 
+fn nothing() -> i64 { 0 }
+pub static mut BAD_MODULE: fn() -> i64 = nothing;      // set by parse.blood
 pub fn lex_error(line: i64, col: i64) {
     if @unsafe { FILE } == 0 {
-        say("Error: TLC found an error in the configuration file:\nLexical error at line ");
+        mem.message(5007, 1); say("TLC found an error in the configuration file:\nLexical error at line ");
         num(line);
         say(", column ");
         num(col);
@@ -188,8 +190,8 @@ pub fn lex_error(line: i64, col: i64) {
     num(col);
     say(" of ");
     say_name(@unsafe { FILE });
-    say("\nError: Parsing or semantic analysis failed.\n");
-    quit(150);
+    ch(10);
+    @unsafe { let f: fn() -> i64 = BAD_MODULE; f(); }
 }
 
 fn letter(c: i64) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }

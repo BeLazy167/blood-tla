@@ -71,15 +71,15 @@ const W_CONSTANT: i64 = 7;  // a definition, to see whether it has a value witho
 pub static mut WORK: i64 = 0;
 static mut WHICH: i64 = 0;  // the assumption or the name of the invariant
 
-fn config_error(a: &str, s: i64, b: &str) {
-    say("Error: "); say(a); if s != 0 { say_name(s); } say(b); ch(10);
+fn config_error(code: i64, a: &str, s: i64, b: &str) {
+    mem.message(code, 1); say(a); if s != 0 { say_name(s); } say(b); ch(10);
     quit(151);
 }
 
 fn named(s: i64, what: &str) -> i64 {
     let d: i64 = resolve.named(s);
     if d == 0 {
-        say("Error: The "); say(what); ch(32); say_name(s);
+        mem.message(2229, 1); say("The "); say(what); ch(32); say_name(s);
         say(" specified in the configuration file\nis not defined in the specification.\n");
         quit(151);
     }
@@ -91,7 +91,7 @@ fn is_constant(d: i64) -> bool { ld(d + resolve.F_CACHED) == 1 }
 // Something that has to depend on the state.
 fn varying(s: i64, what: &str) -> i64 {
     let d: i64 = named(s, what);
-    if is_constant(d) { say("Error: The "); say(what); ch(32); say_name(s); say(" cannot be a constant.\n"); quit(151); }
+    if is_constant(d) { mem.message(2233, 1); say("The "); say(what); ch(32); say_name(s); say(" cannot be a constant.\n"); quit(151); }
     resolve.use_of(d)
 }
 
@@ -103,7 +103,7 @@ fn conditions(names: i64, what: &str, list: i64, named_too: bool) {
         let d: i64 = named(s, what);
         if is_constant(d) {
             if ld(d + resolve.F_VALUE) != TRUE {
-                say("Error: The "); say(what); say(" of "); say_name(s); say(" is equal to "); show(ld(d + resolve.F_VALUE)); ch(10);
+                mem.message(2236, 1); say("The "); say(what); say(" of "); say_name(s); say(" is equal to "); show(ld(d + resolve.F_VALUE)); ch(10);
                 quit(151);
             }
         } else {
@@ -115,7 +115,7 @@ fn conditions(names: i64, what: &str, list: i64, named_too: bool) {
 }
 
 fn refuse(what: &str, s: i64) {
-    say("Error: unsupported: "); say(what); if s != 0 { ch(32); say_name(s); } ch(10);
+    mem.message(1000, 1); say("unsupported: "); say(what); if s != 0 { ch(32); say_name(s); } ch(10);
     quit(75);
 }
 
@@ -138,8 +138,8 @@ fn check_subscript(n: i64) {
     @unsafe {
         let mut v: i64 = 0;
         while v < VARS {
-            if !in_subscript(n, v) {
-                say("Warning: The subscript of the next-state relation specified by the specification\ndoes not seem to contain the state variable ");
+            if !in_subscript(n, v) && !mem.QUIET {
+                mem.message(2239, 3); say("The subscript of the next-state relation specified by the specification\ndoes not seem to contain the state variable ");
                 say_name(at(resolve.VARS, v)); ch(10);
             }
             v = v + 1;
@@ -172,7 +172,7 @@ fn split(given_part: i64) {
             let d: i64 = na(n);
             if live.has_value(d) {
                 if ld(d + resolve.F_VALUE) == TRUE { return; }
-                config_error("The spec is trivially false because ", ld(d + resolve.F_NAME), " is false.");
+                config_error(2237, "The spec is trivially false because ", ld(d + resolve.F_NAME), " is false.");
             }
             if resolve.bound(n) == 1 { add(INITS, live.with_lets(n)); return; }
             let old: bool = live.enter_body(d);
@@ -181,19 +181,19 @@ fn split(given_part: i64) {
             return;
         }
         if k == parse.R_PRIM && na(n) == resolve.P_TRUE { return; }
-        if k == parse.R_PRIM && na(n) == resolve.P_FALSE { config_error("The spec is trivially false because FALSE is false.", 0, ""); }
+        if k == parse.R_PRIM && na(n) == resolve.P_FALSE { config_error(2237, "The spec is trivially false because FALSE is false.", 0, ""); }
         if k == parse.N_TEMPORAL {
-            say("Error: TLC does not support temporal existential, nor universal, quantification over state variables.\n");
+            mem.message(1000, 1); say("TLC does not support temporal existential, nor universal, quantification over state variables.\n");
             quit(255);
         }
         if k == parse.N_BOX {
             let a: i64 = na(n);
             if kind(a) == parse.N_SQUARE {
-                if ACTION != 0 { config_error("The specification contains more than one conjunct of the form [][Next]_v.", 0, ""); }
+                if ACTION != 0 { config_error(1000, "The specification contains more than one conjunct of the form [][Next]_v.", 0, ""); }
                 ACTION = live.with_lets(na(a));
                 check_subscript(nb(a));
             } else if kind(a) != parse.N_LET && resolve.level(a) <= 1 {
-                say("Error: TLC cannot handle the temporal formula "); resolve.say_place(a); ch(10);
+                mem.message(2213, 1); say("TLC cannot handle the temporal formula "); resolve.say_place(a); ch(10);
                 quit(255);
             } else { live.assumed(n); }
             return;
@@ -208,7 +208,7 @@ fn split(given_part: i64) {
             return;
         }
         if l <= 1 { add(INITS, live.with_lets(n)); return; }
-        if l == 2 { say("Error: TLC cannot handle this conjunct of the spec:\n"); resolve.say_place(n); ch(10); quit(151); }
+        if l == 2 { mem.message(1000, 1); say("TLC cannot handle this conjunct of the spec:\n"); resolve.say_place(n); ch(10); quit(151); }
         live.assumed(n);
     }
 }
@@ -221,13 +221,13 @@ fn read_config() {
         let mut i: i64 = 1;
         while i < cnt(INVARIANTS) {
             if resolve.level(at(INVARIANTS, i)) > 1 {
-                say("Error: The invariant "); say_name(at(INVARIANTS, i - 1)); say(" is not a state predicate (one with no primes or temporal operators).\n");
+                mem.message(2146, 1); say("The invariant "); say_name(at(INVARIANTS, i - 1)); say(" is not a state predicate (one with no primes or temporal operators).\n");
                 quit(76);
             }
             i = i + 2;
         }
         if config.SPEC != 0 {
-            if config.INIT != 0 || config.NEXT != 0 { config_error("The configuration file has both SPECIFICATION and INIT or NEXT.", 0, ""); }
+            if config.INIT != 0 || config.NEXT != 0 { config_error(2227, "The configuration file has both SPECIFICATION and INIT or NEXT.", 0, ""); }
             let spec: i64 = named(config.SPEC, "name");
             live.begin(spec, INVARIANTS, UNSET);
             split(resolve.use_of(spec));
@@ -240,20 +240,23 @@ fn read_config() {
         while i < cnt(config.PROPERTIES) {
             let s: i64 = at(config.PROPERTIES, i);
             let d: i64 = named(s, "property");
-            if resolve.level(resolve.use_of(d)) == 1 {
-                say("Warning: The formula "); say_name(s); say(" is a state-level formula, but it was used as a PROPERTY. It is only checked in the initial states. Use INVARIANT ");
-                say_name(s); say(" to check it in all states.\n");
+            if resolve.level(resolve.use_of(d)) == 1 && !mem.QUIET {
+                mem.message(2255, 3); say("The formula "); say_name(s); say(" is a state-level formula, but it was used as a PROPERTY (or PROPERTIES), where a temporal formula is typically expected. State-level formulas used as PROPERTY or PROPERTIES are only checked in the initial state. To verify that the formula ");
+                say_name(s); say(" holds in all states of every behavior, use INVARIANT "); say_name(s);
+                say(" instead. Alternatively, applying the \"always\" temporal operator ([]) to the state-level formula "); say_name(s);
+                say(" changes it into a temporal formula, asserting that "); say_name(s);
+                say(" holds in all states of every behavior. See https://explain.tlapl.us/invariants-and-properties for additional details.\n");
             }
             if !is_constant(d) { live.property(s, d); }
-            else if ld(d + resolve.F_VALUE) != TRUE { say("Error: The property of "); say_name(s); say(" is equal to "); show(ld(d + resolve.F_VALUE)); ch(10); quit(151); }
+            else if ld(d + resolve.F_VALUE) != TRUE { mem.message(2236, 1); say("The property of "); say_name(s); say(" is equal to "); show(ld(d + resolve.F_VALUE)); ch(10); quit(151); }
             i = i + 1;
         }
-        if live.ON && config.SYMMETRY != 0 {
-            say("Warning: Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.\n");
+        if live.ON && config.SYMMETRY != 0 && !mem.QUIET {
+            mem.message(2279, 3); say("Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.\n");
         }
         if cnt(resolve.VARS) == 0 && cnt(INITS) == 0 && ACTION == 0 { return; }
-        if cnt(INITS) == 0 { config_error("The configuration file did not specify the initial state predicate.", 0, ""); }
-        if ACTION == 0 && (cnt(INVARIANTS) > 0 || live.ON || live.many(live.STEPS) > 0) { config_error("The configuration file did not specify the next state predicate.", 0, ""); }
+        if cnt(INITS) == 0 { config_error(2231, "The configuration file did not specify the initial state predicate.", 0, ""); }
+        if ACTION == 0 && (cnt(INVARIANTS) > 0 || live.ON || live.many(live.STEPS) > 0) { config_error(2232, "The configuration file did not specify the next state predicate.", 0, ""); }
         conditions(config.CONSTRAINTS, "constraint", CONSTRAINTS, false);
         conditions(config.ACTION_CONSTRAINTS, "action constraint", ACTION_CONSTRAINTS, false);
         if config.VIEW != 0 { VIEW = varying(config.VIEW, "view function"); }
@@ -270,7 +273,7 @@ fn read_config() {
 
 // ---------- symmetry ----------
 
-fn no_symmetry(text: &str) { say("Error: "); say(text); ch(10); quit(255); }
+fn no_symmetry(text: &str) { mem.message(1000, 1); say(text); ch(10); quit(255); }
 
 // How many arguments TLC sees at the top of a definition.
 fn arguments_of(n: i64) -> i64 {
@@ -286,10 +289,11 @@ fn say_argument(n: i64) {
 }
 // TLC warns about these arguments of a definition: all, or each Permutations(S) for a constant S of which nothing is moved.
 fn warn_about(body: i64, all: bool) {
+    if @unsafe { mem.QUIET } { return; }
     let mut many: i64 = 0;
     let mut round: i64 = 0;
     while round < 2 {
-        if round == 1 { if many == 0 { return; } say(if many > 1 { "Warning: The sets " } else { "Warning: The set " }); many = 0; }
+        if round == 1 { if many == 0 { return; } mem.message(2300, 3); say(if many > 1 { "The sets " } else { "The set " }); many = 0; }
         let mut i: i64 = 0;
         while i < arguments_of(body) {
             let x: i64 = resolve.part(body, i);
@@ -319,7 +323,7 @@ fn read_symmetry(s: i64) {
     let d: i64 = named(s, "symmetry function");
     let body: i64 = ld(d + resolve.F_BODY);
     if body == 0 || resolve.level(body) > 0 {
-        say("Error: In evaluation, an identifier is either undefined or not an operator.\n"); say_name(s); ch(10);
+        mem.message(1000, 1); say("In evaluation, an identifier is either undefined or not an operator.\n"); say_name(s); ch(10);
         quit(151);
     }
     @unsafe { live.EARLY = true; }
@@ -348,14 +352,15 @@ fn read_symmetry(s: i64) {
 // What TLC takes the fingerprint of, as one value: the VIEW, or the lowest image of the state, or the VIEW of that one. The
 // evaluator looks at the state afterwards. plain_row is the state in plain values, and row the same for the evaluator.
 static mut LOWEST: i64 = 0;
-static mut ORDER: i64 = 0;      // the variables in TLC's order
+static mut ORDER: i64 = 0;      // the variables in TLC's order, once it is asked for
+fn in_order() -> i64 { @unsafe { if ORDER == 0 { ORDER = names.order(); } ORDER } }
 pub fn key(plain_row: i64, row: i64) -> i64 {
     @unsafe {
         eval.look_at(row, UNSET, 0);
         if sym.ON {
-            if LOWEST == 0 { LOWEST = grab(VARS + 1); ORDER = names.order(); }
+            if LOWEST == 0 { LOWEST = grab(VARS + 1); }
             // The VIEW still tells an empty function from <<>>.
-            let other: bool = sym.smallest(if VIEW == 0 { plain_row } else { row }, LOWEST, ORDER);
+            let other: bool = sym.smallest(if VIEW == 0 { plain_row } else { row }, LOWEST, in_order());
             if VIEW == 0 {
                 let t: i64 = value.top();
                 let mut i: i64 = 0;
@@ -497,7 +502,7 @@ fn say_unset() {
 fn power_of_two(x: i64) -> bool { x >= 2 && (x & (x - 1)) == 0 }
 
 // TLC says how many initial states there are before the one that follows 2, 4, 8 and so on.
-fn say_computed(n: i64) { if power_of_two(n) { say("Computed "); num(n); say(" initial states...\n"); } }
+fn say_computed(n: i64) { if power_of_two(n) { mem.message(2269, 0); say("Computed "); num(n); say(" initial states...\n"); mem.end_message(); } }
 
 // Counts a state that the evaluator has just made.
 pub fn counted() {
@@ -516,13 +521,15 @@ pub fn accepted() -> bool {
     @unsafe {
         if unfinished() {
             if LEVEL == 0 {
-                say("Error: current state is not a legal state\nWhile working on the initial state:\n");
+                mem.message(2102, 1); say("current state is not a legal state\nWhile working on the initial state:\n");
                 show_row(ROW);
+                if mem.TOOL { ch(10); }
                 quit(255);
             }
-            say("Error: Successor state is not completely specified by the next-state action. ");
+            mem.message(2109, 1); say("Successor state is not completely specified by the next-state action. ");
             say_unset();
-            say("Error: The behavior up to this point is:\n");
+            if mem.TOOL { ch(10); }
+            up_to_here();
             end_with_trace(true, 75, false);
         }
         let made: i64 = if LEVEL == 0 { ROW } else { NEXT };
@@ -613,6 +620,100 @@ pub fn check_steps(kept: bool) {
     }
 }
 
+// ---------- the graph for -dump dot,actionlabels ----------
+
+// The file has what TLC's DotStateWriter writes, except that a state is named by its number here and by its fingerprint there. A step
+// comes when it is found, and a state after the first step to it.
+pub static mut DUMP: bool = false;
+static mut SOURCES: i64 = 0;        // [level, state] for those with a line in the graph
+static mut FORMS: i64 = 0;          // each state as the spec wrote it
+fn quoted(from: i64) {
+    let n: i64 = mem.out_len() - from;
+    let t: i64 = grab(n / 8 + 1);
+    let mut i: i64 = 0;
+    while i < n { mem.stb(t + i, mem.out_byte(from + i)); i = i + 1; }
+    mem.out_cut(from);
+    let mut last: i64 = n;
+    while last > 0 && mem.ldb(t + last - 1) <= 32 { last = last - 1; }
+    i = 0;
+    while i < last {
+        let c: i64 = mem.ldb(t + i);
+        if c == 10 { say("\\n"); } else { if c == 34 || c == 92 { ch(92); } ch(c); }
+        i = i + 1;
+    }
+}
+fn label_of(row: i64) { let m: i64 = mem.out_len(); show_row(row); quoted(m); }
+fn start_dump() {
+    if config.ALIAS != 0 { refuse("-dump with an ALIAS", 0); }
+    @unsafe { mem.AT_FILE_END = end_dump; SOURCES = arr(0); FORMS = arr(0); }
+    let m: i64 = mem.hold();
+    say("strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n");
+    mem.put_aside(m);
+}
+// The state in PLACE has just been found, from the one in HEAD or as an initial one.
+fn dump_step(fresh: bool) {
+    @unsafe {
+        if fresh {
+            let w: i64 = grab(VARS + 1);
+            let made: i64 = if LEVEL == 0 { ROW } else { NEXT };
+            let mut i: i64 = 0;
+            while i < VARS { st(w + i * 8, value.in_full(ld(made + i * 8))); i = i + 1; }
+            add(FORMS, w);
+        }
+        let m: i64 = mem.hold();
+        if LEVEL == 0 {
+            if fresh { add(SOURCES, 1); add(SOURCES, PLACE); num(PLACE + 1); say(" [label=\""); label_of(ROW); say("\",style = filled]\n"); }
+        } else {
+            // An initial state has its line already.
+            if LEVEL > 1 && at(SOURCES, cnt(SOURCES) - 1) != HEAD { add(SOURCES, LEVEL); add(SOURCES, HEAD); }
+            num(HEAD + 1); say(" -> "); num(PLACE + 1); say(" [label=\"");
+            let q: i64 = mem.out_len(); eval.show_part_name(); quoted(q);
+            say("\",color=\"black\",fontcolor=\"black\"];\n");
+            if fresh { num(PLACE + 1); say(" [label=\""); label_of(NEXT); say("\",tooltip=\""); label_of(NEXT); say("\"];\n"); }
+        }
+        mem.put_aside(m);
+    }
+}
+fn end_dump() -> i64 {
+    @unsafe {
+        if SOURCES == 0 { return 0; }
+        let m: i64 = mem.hold();
+        let mut i: i64 = 0;
+        while i < cnt(SOURCES) {
+            say("{rank = same; ");
+            let l: i64 = at(SOURCES, i);
+            while i < cnt(SOURCES) && at(SOURCES, i) == l { num(at(SOURCES, i + 1) + 1); ch(59); i = i + 2; }
+            say("}\n");
+        }
+        say("}\n}");
+        mem.put_aside(m);
+    }
+    0
+}
+
+// How many states there are, for TLCGet("distinct"). TLC knows it from the first initial state on.
+// The engine counts elsewhere, so while it runs there is none.
+static mut BY_ENGINE: bool = false;
+fn distinct() -> i64 { @unsafe { if BY_ENGINE || WORK == W_CONSTANT || WORK == W_SETUP || WORK == W_ASSUME { NONE } else { value.int(COUNT) } } }
+// Whether the specification can come to a TLCGet.
+fn asks_tlc() -> bool {
+    @unsafe {
+        let met: i64 = arr(0);
+        let lists: i64 = arr(0);
+        add(lists, INITS); add(lists, 1); add(lists, INVARIANTS); add(lists, 2); add(lists, CONSTRAINTS); add(lists, 1); add(lists, ACTION_CONSTRAINTS); add(lists, 1);
+        add(lists, live.STARTS); add(lists, 2); add(lists, live.STEPS); add(lists, 2);
+        let mut i: i64 = 0;
+        while i < cnt(lists) {
+            let l: i64 = at(lists, i);
+            let step: i64 = at(lists, i + 1);
+            let mut j: i64 = step - 1;
+            while l != 0 && j < cnt(l) { if uses(at(l, j), parse.R_PRIM, resolve.P_GET, met) { return true; } j = j + step; }
+            i = i + 2;
+        }
+        uses(ACTION, parse.R_PRIM, resolve.P_GET, met) || uses(VIEW, parse.R_PRIM, resolve.P_GET, met)
+    }
+}
+
 // Called by the evaluator for every initial state and every successor.
 fn arrived() -> i64 {
     @unsafe {
@@ -625,6 +726,7 @@ fn arrived() -> i64 {
         if inside {
             WORK = W_VIEW;
             fresh = insert(if KEYED { key(PLAIN, SHAPED) } else { 0 });
+            if DUMP { dump_step(fresh); }
             if fresh { FRESH = FRESH + 1; show_shapes.state(PLAIN); }
         }
         if inside && live.ON {
@@ -652,15 +754,18 @@ fn stop_before() { @unsafe { let f: fn() -> i64 = EXPANDED; if live.ON && LEVEL 
 
 pub fn deadlocked() {
     stop_before();
-    say("Error: Deadlock reached.\nError: The behavior up to this point is:\n");
+    mem.message(2114, 1); say("Deadlock reached.\n");
+    up_to_here();
     end_with_trace(false, 11, false);
 }
+
+fn up_to_here() { mem.message(2121, 1); say("The behavior up to this point is:\n"); }
 
 fn violated(s: i64, new_state: bool) {
     stop_before();
     before_report();
     @unsafe {
-        say("Error: Invariant "); say_name(s);
+        mem.message(if LEVEL == 0 { 2107 } else { 2110 }, 1); say("Invariant "); say_name(s);
         if LEVEL == 0 {
             say(" is violated by the initial state:\n");
             WORK = W_TRACE;
@@ -669,7 +774,8 @@ fn violated(s: i64, new_state: bool) {
             ch(10);
             quit(12);
         }
-        say(" is violated.\nError: The behavior up to this point is:\n");
+        say(" is violated.\n");
+        up_to_here();
         end_with_trace(true, 12, false);
     }
 }
@@ -679,14 +785,15 @@ fn property_violated(s: i64) {
     before_report();
     @unsafe {
         if LEVEL == 0 {
-            say("Error: Property "); say_name(s); say(" is violated by the initial state:\n");
+            mem.message(2108, 1); say("Property "); say_name(s); say(" is violated by the initial state:\n");
             WORK = W_TRACE;
             copy(ROW, NEXT);
             show_state(NEXT, NEXT);
             ch(10);
             quit(13);
         }
-        say("Error: Action property "); say_name(s); say(" is violated.\nError: The behavior up to this point is:\n");
+        mem.message(2112, 1); say("Action property "); say_name(s); say(" is violated.\n");
+        up_to_here();
         end_with_trace(true, 13, false);
     }
 }
@@ -710,7 +817,7 @@ fn report_loop() {
         STATES = states; SHAPES = shapes; PARENT = parents;
         HEAD = n - 1;
         LOOPING = true;
-        say("Error: The following behavior constitutes a counter-example:\n\n");
+        mem.message(2264, 1); say("The following behavior constitutes a counter-example:\n\n");
         end_with_trace(false, if live.STOPPED < 0 { 13 } else { 12 }, false);
     }
 }
@@ -752,11 +859,18 @@ fn show_loop() {
     @unsafe {
         if live.STOPPED >= 0 { return; }
         if live.BACK < 0 {
-            say("State "); num(SHOWN + 1); say(": Stuttering\n");
-            if live.needs_fairness() {
-                say("Warning: The stuttering counterexample above may be caused by the absence of ");
-                if config.SPEC == 0 { say("a behavior specification (SPECIFICATION). With only INIT and NEXT every behaviour may stop at any time.\n"); }
-                else { say("a fairness constraint in the behavior specification "); say_name(config.SPEC); say(". Without one every behaviour may stop at any time.\n"); }
+            mem.message(2218, 4);
+            if !mem.TOOL { say("State "); }
+            num(SHOWN + 1); say(": Stuttering\n");
+            if live.needs_fairness() && !mem.QUIET {
+                mem.message(if config.SPEC == 0 { 2257 } else { 2259 }, 3); say("The stuttering counterexample above may be caused by the absence of ");
+                if config.SPEC == 0 { say("a behavior specification (SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a"); }
+                else {
+                    say("a fairness constraint in the behavior specification "); say_name(config.SPEC); say(" defined at ");
+                    resolve.say_place(ld(resolve.named(config.SPEC) + resolve.F_PLACE)); say(". To rule out such counterexamples, conjoin a");
+                }
+                say(" suitable fairness constraint "); if config.SPEC != 0 { say("to "); say_name(config.SPEC); ch(32); }
+                say("(compare Chapter 8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).\n");
             }
             return;
         }
@@ -770,7 +884,8 @@ fn show_loop() {
         clear(NEXT);
         eval.look_at(ROW, NEXT, 0);
         eval.run_parts(ACTION, 0);
-        say("Back to state "); num(live.BACK + 1); say(": "); eval.show_part(); say("\n\n");
+        mem.message(2122, 4);
+        if mem.TOOL { num(live.BACK + 1); say(": Back to state: "); } else { say("Back to state "); num(live.BACK + 1); say(": "); } eval.show_part(); say("\n\n");
     }
 }
 
@@ -778,16 +893,19 @@ fn show_loop() {
 
 fn show_row(p: i64) {
     @unsafe {
-        let mut i: i64 = 0;
-        while i < VARS {
+        let order: i64 = in_order();
+        let mut j: i64 = 0;
+        while j < VARS {
+            let i: i64 = at(order, j);
             if VARS > 1 { say("/\\ "); }
             say_name(at(resolve.VARS, i)); say(" = ");
             // An error while an initial state is made may come from the very value that is shown.
             let v: i64 = ld(p + i * 8);
+            if mem.TERSE && v != NONE && value.holds_rule(v, 0) { refuse("-terse for a state with a set that TLC does not list", 0); }
             value.as_written(FAILING > 0 && WORK == W_ARRIVE);
             value.show_wide(if FAILING > 0 && (WORK == W_STATE || WORK == W_ARRIVE && i == ARRIVING) { v } else { value.in_full(v) });
             ch(10);
-            i = i + 1;
+            j = j + 1;
         }
     }
 }
@@ -854,7 +972,7 @@ fn has_key(made: i64) -> bool {
     }
 }
 fn lost_state(which: i64) {
-    say("Error: Failed to recover the initial state from its fingerprint.\nError: This is probably a TLC bug("); num(which); say(").\n");
+    mem.message(2123, 1); say("Failed to recover the initial state from its fingerprint.\nError: This is probably a TLC bug("); num(which); say(").\n");
     quit(1);
 }
 
@@ -910,18 +1028,20 @@ fn has_empty(p: i64) -> bool {
     false
 }
 // Whether an expression, or a definition that it uses, has an EXCEPT.
-fn uses_except(n: i64, met: i64) -> bool {
+fn uses_except(n: i64, met: i64) -> bool { uses(n, parse.N_EXCEPT, 0, met) }
+// The same for a node of any kind, or for a built-in operator.
+fn uses(n: i64, what: i64, operator: i64, met: i64) -> bool {
     if n == 0 { return false; }
     let k: i64 = parse.kind(n);
-    if k == parse.N_EXCEPT { return true; }
+    if k == what && (operator == 0 || parse.na(n) == operator) { return true; }
     let d: i64 = if k == parse.R_CALL || k == parse.R_LETREF { parse.na(n) } else if k == parse.R_OPER && (parse.na(n) == parse.R_CALL || parse.na(n) == parse.R_LETREF) { parse.nb(n) } else { 0 };
     let mut i: i64 = 0;
     if d != 0 {
         while i < cnt(met) && at(met, i) != d { i = i + 1; }
-        if i == cnt(met) { add(met, d); if uses_except(ld(d + resolve.F_BODY), met) { return true; } }
+        if i == cnt(met) { add(met, d); if uses(ld(d + resolve.F_BODY), what, operator, met) { return true; } }
     }
     i = 0;
-    while resolve.part(n, i) != -1 { if uses_except(resolve.part(n, i), met) { return true; } i = i + 1; }
+    while resolve.part(n, i) != -1 { if uses(resolve.part(n, i), what, operator, met) { return true; } i = i + 1; }
     false
 }
 // Before the search starts again although a report had begun.
@@ -996,6 +1116,14 @@ fn end_with_trace(more: bool, code: i64, degrees: bool) {
 fn on_path_shaped(i: i64) -> i64 { @unsafe { if i < cnt(PATH) { working_row(at(PATH, cnt(PATH) - 1 - i)) } else { EXTRA_SHAPED } } }
 fn on_path(i: i64) -> i64 { @unsafe { if i < cnt(PATH) { stored(at(PATH, cnt(PATH) - 1 - i)) } else { EXTRA } } }
 
+// What a step passes on keeps the form it had, such as 1..3. before is the state in ROW as the spec wrote it, or with unsure one that
+// may differ.
+fn keep_form(before: i64, unsure: bool) {
+    @unsafe {
+        let mut j: i64 = 0;
+        while j < VARS { if !value.lazy(ld(ROW + j * 8)) && (!unsure || plain(ld(before + j * 8)) == ld(ROW + j * 8)) { st(ROW + j * 8, ld(before + j * 8)); } j = j + 1; }
+    }
+}
 static mut FINDING: bool = false;       // the states of the trace are found by their keys
 // Runs the step to the i-th state of the trace again. PLAIN is then the state as the spec writes it, if it was found.
 fn run_step(i: i64) {
@@ -1022,10 +1150,7 @@ fn run_step(i: i64) {
             LEVEL = 1;
             copy(if BY_KEY { at(FOUND, i - 1) } else { working_row(at(PATH, cnt(PATH) - i)) }, ROW);
             if cnt(WRITTEN) >= i {
-                // What the step passes on keeps the form it had, such as 1..3.
-                let before: i64 = at(WRITTEN, i - 1);
-                let mut j: i64 = 0;
-                while j < VARS { if !value.lazy(ld(ROW + j * 8)) && (!FINDING || plain(ld(before + j * 8)) == ld(ROW + j * 8)) { st(ROW + j * 8, ld(before + j * 8)); } j = j + 1; }
+                keep_form(at(WRITTEN, i - 1), FINDING);
             }
             clear(NEXT);
             eval.look_at(ROW, NEXT, 0);
@@ -1062,12 +1187,12 @@ fn show_steps() {
             ch(10);
         }
         // TLC makes the trace a second time for its counterexample, which shows only what the specification prints.
-        if AGAIN < (if ALIAS == 0 { 1 } else { 2 }) && eval.PRINTED == 1 && (CODE == 11 || CODE == 12) {
+        if AGAIN < (if ALIAS == 0 { 1 } else { 2 }) && eval.PRINTED == 1 && (CODE == 11 || CODE == 12 || CODE == 13 && !LOOPING && FAILED == 0) {
             AGAIN = AGAIN + 1;
             SHOWN = 0;
             show_steps();
         }
-        if LOOPING { show_loop(); }
+        if LOOPING { show_loop(); say_live_end(); }
         show_counts();
         if WITH_DEGREES == 1 { count_degree(); show_degrees(); }
         quit(CODE);
@@ -1079,7 +1204,9 @@ static mut AGAIN: i64 = 0;      // 1 while the steps, 2 while the ALIAS of every
 fn say_step() {
     @unsafe {
         if PATH == 0 { return; }
-        say("State "); num(SHOWN); say(": ");
+        mem.message(2217, 4);
+        if !mem.TOOL { say("State "); }
+        num(SHOWN); say(": ");
         if SHOWN == 1 { say("<Initial predicate>"); } else { eval.show_part(); }
         ch(10);
     }
@@ -1097,7 +1224,7 @@ fn show_failed_alias(a: &str, s: i64, b: &str) {
 // The same for an error, which ends here through error_end. Then the output goes on where it was.
 fn alias_failed() {
     @unsafe {
-        let from: i64 = OUT_BEFORE + 7;     // after "Error: "
+        let from: i64 = TEXT_AT;
         let n: i64 = mem.out_len() - from;
         let text: i64 = grab(n / 8 + 1);
         let mut i: i64 = 0;
@@ -1118,13 +1245,26 @@ fn alias_failed() {
 
 // ---------- results ----------
 
+// TLC says how far it is once a minute and at the end. With -tool the last of these lines is written.
+fn say_progress() {
+    if !@unsafe { mem.TOOL } { return; }
+    mem.message(2200, 0);
+    @unsafe {
+        say("Progress("); num(DEPTH); say(") at "); mem.say_now(); say(": "); num(GENERATED); say(" states generated, "); num(COUNT);
+        say(" distinct states found, "); num(COUNT - KEPT_BACK - TAKEN); say(" states left on queue.\n");
+    }
+}
 fn show_counts() {
     show_shapes.end();
+    say_progress();
+    mem.message(2199, 0);
     @unsafe {
         num(GENERATED); say(" states generated, ");
         num(COUNT); say(" distinct states found, ");
-        num(COUNT - KEPT_BACK - TAKEN); say(" states left on queue.\nThe depth of the complete state graph search is ");
+        num(COUNT - KEPT_BACK - TAKEN); say(" states left on queue.\n");
+        mem.message(2194, 0); say("The depth of the complete state graph search is ");
         num(DEPTH); say(".\n");
+        mem.end_message();
     }
 }
 
@@ -1162,8 +1302,9 @@ fn show_degrees() {
         let mut p95: i64 = 0;
         i = 0;
         while i < n && seen * 100 < states * 95 { seen = seen + at(DEGREES, i); p95 = i; i = i + 1; }
-        say("The average outdegree of the complete state graph is "); num((total * 2 + states) / (states * 2));
+        mem.message(2268, 0); say("The average outdegree of the complete state graph is "); num((total * 2 + states) / (states * 2));
         say(" (minimum is "); num(low); say(", the maximum "); num(high); say(" and the 95th percentile is "); num(p95); say(").\n");
+        mem.end_message();
     }
 }
 
@@ -1173,15 +1314,18 @@ static mut ERROR_MORE: bool = false;    // whether the state that is being made 
 static mut ERROR_CODE: i64 = 0;         // while the properties of whole behaviours are tried after an error
 static mut ARRIVING: i64 = 0;       // the variable whose value is listed
 static mut FAILING: i64 = 0;
-static mut OUT_BEFORE: i64 = 0;     // where the message starts
+static mut OUT_BEFORE: i64 = 0;     // where the message starts, and where its text does
+static mut TEXT_AT: i64 = 0;
 
 fn error_start() -> i64 {
     @unsafe {
         FAILING = FAILING + 1;
         if FAILING == 1 { OUT_BEFORE = mem.out_len(); }
         if FAILING > 1 { ch(10); }
-        say("Error: ");
-        if WORK == W_ASSUME { say("Evaluating assumption "); resolve.say_place(WHICH); say(" failed.\n"); }
+        mem.message(if value.ASSERTING { 2132 } else if WORK == W_ASSUME { 2105 } else if WORK == W_INVARIANT && LEVEL > 0 { 2111 } else if WORK == W_STEP { 2113 } else { 1000 }, 1);
+        value.ASSERTING = false;
+        TEXT_AT = mem.out_len();
+        if WORK == W_ASSUME && WHICH != 0 { say("Evaluating assumption "); resolve.say_place(WHICH); say(" failed.\n"); }
         if WORK == W_INVARIANT && LEVEL > 0 { say("Evaluating invariant "); say_name(WHICH); say(" failed.\n"); }
         if WORK == W_STEP { say("Evaluating action property "); say_name(WHICH); say(" failed.\n"); }
     }
@@ -1200,7 +1344,7 @@ fn error_end() -> i64 {
         if work == W_SHOWN { mem.out_cut(OUT_BEFORE); FAILING = 0; eval.abandon(STACK_BEFORE); end_with_trace(false, CODE, WITH_DEGREES == 1); }
         if work == W_ARRIVE && VIEW != 0 && !sym.ON && value.UNORDERED == 0 {
             mem.out_cut(OUT_BEFORE);
-            say("Error: unsupported: a VIEW with a state that holds a value which cannot be listed\n");
+            mem.message(1000, 1); say("unsupported: a VIEW with a state that holds a value which cannot be listed\n");
             quit(75);
         }
         if work == W_RECOUNT {
@@ -1240,7 +1384,7 @@ fn error_end() -> i64 {
             if made_here && (work == W_CHECK || work == W_INVARIANT || work == W_VIEW && eval.CRASHED == 1) { recount(); }
             finish(75);
         }
-        say("Error: The behavior up to this point is:\n");
+        up_to_here();
         // TLC adds the outdegree line to an error in an invariant, and only there.
         let wrong_invariant: bool = work == W_INVARIANT && class != value.E_DEEP;
         let wrong_behaviour: bool = work == W_LIVE;
@@ -1309,7 +1453,7 @@ fn arrived_again() -> i64 {
         let mut i: i64 = 0;
         while i < cnt(INVARIANTS) {
             if check(at(INVARIANTS, i + 1)) == FALSE {
-                say("Error: Invariant "); say_name(at(INVARIANTS, i)); say(" is violated by the initial state:\n");
+                mem.message(2107, 1); say("Invariant "); say_name(at(INVARIANTS, i)); say(" is violated by the initial state:\n");
                 show_row(ROW); ch(10);
                 finish(255);
             }
@@ -1318,7 +1462,7 @@ fn arrived_again() -> i64 {
         i = 0;
         while i < live.many(live.STARTS) {
             if check(at(live.STARTS, i + 1)) == FALSE {
-                say("Error: Property "); say_name(at(live.STARTS, i)); say(" is violated by the initial state:\n");
+                mem.message(2108, 1); say("Property "); say_name(at(live.STARTS, i)); say(" is violated by the initial state:\n");
                 show_row(ROW); ch(10);
                 finish(255);
             }
@@ -1366,6 +1510,7 @@ pub fn setup() {
         value.FAIL_HOOK = error_end;
         BEFORE_REPORT = nothing;
         ENGINE = nothing;
+        eval.DISTINCT = distinct;
         EXPANDED = expanded_here;
         live.EXPAND = successors_of;
         live.LOAD = load_state; live.IS_DISABLED = live.work_out_disabled; live.IS_TAKEN = live.work_out_taken;
@@ -1403,7 +1548,7 @@ fn go_through_constants() {
         while TRIED < cnt(resolve.CONSTANTS) {
             let d: i64 = at(resolve.CONSTANTS, TRIED);
             TRIED = TRIED + 1;
-            if ld(d + resolve.F_BODY) != 0 && tried(d, ld(d + resolve.F_BODY)) { eval.keep_constant(d); }
+            if ld(d + resolve.F_BODY) != 0 && tried(d, ld(d + resolve.F_BODY)) { if ld(d + resolve.F_SUB) == 1 { eval.keep_put_in(d); } else { eval.keep_constant(d); } }
         }
         WORK = W_SETUP;
     }
@@ -1419,32 +1564,37 @@ fn tried(d: i64, b: i64) -> bool {
 
 fn no_value(d: i64) {
     if ld(d + resolve.F_DECLARED) == 1 && resolve.bound(ld(d + resolve.F_BODY)) > 0 {
-        config_error("The configuration file substitutes something that is not constant for the constant ", ld(d + resolve.F_NAME), "");
+        config_error(2281, "The configuration file substitutes something that is not constant for the constant ", ld(d + resolve.F_NAME), "");
     }
 }
 
 fn search() {
     @unsafe {
+        if DUMP { start_dump(); }
         read_config();
         WORK = W_ASSUME;
         let mut i: i64 = 0;
         while i < cnt(resolve.ASSUMES) {
             WHICH = at(resolve.ASSUMES, i);
             if check(WHICH) == FALSE {
-                say("Error: Assumption "); resolve.say_place(WHICH); say(" is false.\n");
+                mem.message(2104, 1); say("Assumption "); resolve.say_place(WHICH); say(" is false.\n");
                 quit(10);
             }
             i = i + 1;
         }
+        WORK = W_SETUP; WHICH = 0;
         show_shapes.start(INITS, ACTION, INVARIANTS, CONSTRAINTS);
         no_states();
-        say("Computing initial states...\n");
+        if live.ON && mem.TOOL { mem.message(2212, 0); say("Implied-temporal checking--satisfiability problem has "); num(live.solutions()); say(" branches.\n"); }
+        mem.message(2189, 0); say("Computing initial states...\n");
+        mem.end_message();
         eval.FIRST = INITS;
         // The one place that chooses between the engine and the path below. The engine comes back only when
         // it cannot run here.
         let f: fn() -> i64 = ENGINE;
         // For a property of whole behaviours a state is not enough when states have keys, see live.blood.
-        if !(live.ON && (KEYED || config.SYMMETRY != 0)) { f(); }
+        // The engine does not know which part made a step, nor how many states there are while it works one out.
+        if !DUMP && !(resolve.ASKS_TLC && asks_tlc()) && !(live.ON && (KEYED || config.SYMMETRY != 0)) { BY_ENGINE = true; f(); BY_ENGINE = false; }
         eval.EMIT = arrived;
         let start: i64 = eval.area();
         if cnt(INITS) > 0 {
@@ -1459,6 +1609,7 @@ fn search() {
         while HEAD < COUNT {
             if HEAD == edge { LEVEL = LEVEL + 1; edge = COUNT; }
             copy(working_row(HEAD), ROW);
+            if DUMP { keep_form(at(FORMS, HEAD), true); }
             clear(NEXT);
             eval.look_at(ROW, NEXT, 0);
             eval.area_back(start);
@@ -1466,7 +1617,7 @@ fn search() {
             FOLLOWERS = 0;
             FRESH = 0;
             if live.ON { live.begin_source(); }
-            eval.run(ACTION, 0);
+            if DUMP { eval.no_part(); eval.run_parts(ACTION, 0); } else { eval.run(ACTION, 0); }
             if FOLLOWERS == 0 && DEADLOCK == 1 { deadlocked(); }
             if live.ON { WORK = W_LIVE; live.close(ROW, label); live.end_edges(label); WORK = W_STATE; }
             count_degree();
@@ -1493,20 +1644,67 @@ static mut INITIALLY_MADE: i64 = 0; // the same with those that came up again
 pub fn initial_done() {
     @unsafe {
         INITIALS = COUNT; INITIALLY_MADE = GENERATED;
-        say("Finished computing initial states: "); num(GENERATED);
-        if GENERATED != COUNT { say(" states generated, with "); num(COUNT); say(" of them distinct.\n"); }
-        else { say(if COUNT == 1 { " distinct state generated.\n" } else { " distinct states generated.\n" }); }
+        mem.message(if GENERATED != COUNT { 2191 } else { 2190 }, 0); say("Finished computing initial states: "); num(GENERATED);
+        if GENERATED != COUNT { say(" states generated, with "); num(COUNT); say(" of them distinct"); }
+        else { say(if COUNT == 1 { " distinct state generated" } else { " distinct states generated" }); }
+        mem.at_now(); say(".\n");
+        mem.end_message();
         if cnt(INITS) > 0 && ACTION == 0 {
-            say("Error: No next state actions defined to generate successor states from.\n");
+            mem.message(2115, 1); say("No next state actions defined to generate successor states from.\n");
             quit(75);
         }
     }
 }
 
+static mut LIVE_FROM: i64 = 0;      // when the check of the temporal properties began
+fn say_live_end() {
+    @unsafe {
+        if !(live.ON && mem.TOOL) { return; }
+        let s: i64 = (mem.now() - LIVE_FROM) / 1000000000;
+        mem.message(2267, 0); say("Finished checking temporal properties in ");
+        if s > 59 { if s < 600 { ch(48); } num(s / 60); say("min "); }
+        if s % 60 < 10 { ch(48); }
+        num(s % 60); say("s at "); mem.say_now(); ch(10);
+    }
+}
+
+// How likely it is that two states had one fingerprint in TLC: distinct * (generated - distinct) / 2^64, with two digits. This program compares
+// whole states. The line is there because others read it.
+fn say_estimate() {
+    say("  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = ");
+    @unsafe {
+        // The part after the point, as two halves of 32 bits. Each step gives one more digit.
+        let n: i64 = COUNT * (GENERATED - COUNT);
+        let mut hi: i64 = n >> 32; let mut lo: i64 = n & 4294967295;
+        if n == 0 { say("0.0\n"); return; }
+        let mut digits: i64 = 0; let mut e: i64 = 0; let mut left: i64 = 3;
+        while left > 0 {
+            let l: i64 = lo * 10; let h: i64 = hi * 10 + (l >> 32);
+            lo = l & 4294967295; hi = h & 4294967295;
+            digits = digits * 10 + (h >> 32);
+            if digits > 0 { left = left - 1; } else { e = e + 1; }
+        }
+        // Three digits, of which the last one is rounded away.
+        let mut two: i64 = (digits + 5) / 10;
+        if two == 100 { two = 10; e = e - 1; }
+        num(two / 10); ch(46); num(two % 10); say("E-"); num(e + 1); ch(10);
+    }
+}
+
 pub fn completed() {
     @unsafe {
+        if live.ON && mem.TOOL {
+            say_progress();
+            LIVE_FROM = mem.now();
+            mem.message(2192, 0); say("Checking ");
+            if live.solutions() > 1 { num(live.solutions()); say(" branches of "); }
+            say("temporal properties for the complete state space with "); num(live.solutions() * COUNT); say(" total distinct states at ("); mem.say_now(); say(")\n");
+            mem.end_message();
+        }
         if live.ON && live.check(COUNT, INITIALS) { report_loop(); }
-        say("Model checking completed. No error has been found.\n");
+        say_live_end();
+        mem.message(2193, 0); say("Model checking completed. No error has been found.\n");
+        if mem.TOOL { say_estimate(); }
         show_counts();
         show_degrees();
     }

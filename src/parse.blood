@@ -154,6 +154,7 @@ fn word(s: &str) -> i64 {
 
 pub fn setup() {
     @unsafe {
+        lex.BAD_MODULE = from_hook;
         INFIX = arr(1024); PREFIX = arr(1024); POSTFIX = arr(1024); LIST = arr(0); DEPS = arr(0); WORDS = arr(0);
         O_AND = name("/\\"); O_OR = name("\\/"); O_IN = name("\\in"); O_LP = name("("); O_RP = name(")");
         O_LB = name("["); O_RB = name("]"); O_LC = name("{"); O_RC = name("}"); O_LT = name("<<"); O_GT = name(">>");
@@ -250,10 +251,24 @@ fn say_token(t: i64) {
     else { say_name(ld(t + 8)); }
 }
 
+// What TLC says with -tool when its parser has ended, also after an error.
+pub fn parsed() {
+    if !@unsafe { mem.TOOL } { return; }
+    mem.message(2219, 0); say("SANY finished.\n");
+    mem.message(2185, 0); say("Starting... ("); mem.say_now(); say(")\n");
+    mem.end_message();
+}
+pub static mut MEANING: bool = false;       // the error is one of meaning, not of the grammar
 pub fn bad_module() {
-    say("\nError: Parsing or semantic analysis failed.\n");
+    ch(10);
+    // The parser by itself ends with 0 after an error of meaning. For the XML the error output gets the message, and nothing else is written.
+    if mem.CLASS == mem.SANY { quit(if @unsafe { MEANING } { 0 } else { 255 }); }
+    if mem.CLASS == mem.XML { @unsafe { mem.OUTPUT = 2; } say("ERROR: Failed to parse module.\n\n"); quit(2); }
+    parsed();
+    mem.message(3002, 1); say("Parsing or semantic analysis failed.\n");
     quit(150);
 }
+fn from_hook() -> i64 { bad_module(); 0 }
 
 fn wrong(expected: &str) -> i64 {
     @unsafe {
@@ -696,7 +711,7 @@ fn primary(high: i64, by: i64) -> i64 {
             else {
                 if tk() != T_NUM && !is(O_LT) && !is(O_GT) && !is(O_COLON) && !is(O_AT) && !is(O_LP) { wrong("a part of a name"); }
                 if PROOF == 0 {
-                    say("Error: unsupported: a subexpression name such as F!1 at line ");
+                    mem.message(1000, 1); say("unsupported: a subexpression name such as F!1 at line ");
                     num(ld(P + 16));
                     say(" of module ");
                     say_name(MOD);

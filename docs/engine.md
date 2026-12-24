@@ -584,7 +584,7 @@ Letters choose the way, as in `-compare=ftp`: chunks of 1, a buffer of 3 entries
 
 **`python3 test/sets.py PROGRAM`** does the same as `compiled.py` with specs full of sets: filters, maps, `CHOOSE`, `UNION`, `SUBSET`, sets of sets, of records, of tuples, of sequences and of far numbers, ranges that start far away, errors that depend on the order of the members, `CHOOSE` of a single witness, and invariants on constant sets with a rule that may print. It has its own rules and planted faults.
 
-**The letter `c`** compiles the actions and invariants, as in `-engine=ic`. **The letter `q`** makes every sequence a held value, as in `-engine=iqc`. **The letter `u`** does the same for every set, as in `-engine=icu`, so that what is said about sets is also tested on stored ones. **The letter `k`** has a helper work out every key, as in `-engine=ick`. **`python3 test/compiled.py PROGRAM`** writes random specs that take many steps and compares them in the ways of `driver.py`. Among the variables are held ones with values of two kinds, records and tuples with sets that TLC does not list, numbers near 32 bits, and sets of more than 64 members. Some operands are no booleans, some sets cannot be put in order, operators get actions and conditions as arguments, and invariants read one or two variables. With `--properties` they also have fairness, properties of steps, eventualities and `ENABLED`. With `--rules` it runs the specs that hold the rules of section 4 and compares how many states asked with the number written there. A rule that only holds because the code always asks proves nothing.
+**The letter `c`** compiles the actions and invariants, as in `-engine=ic`. **The letter `q`** makes every sequence a held value, as in `-engine=iqc`. **The letter `u`** does the same for every set, as in `-engine=icu`, so that what is said about sets is also tested on stored ones. **The letter `k`** has a helper work out every key, as in `-engine=ick`. **The letter `a`** gives each question about a step a function of its own, as in `-engine=ica`, see section 14. **The letter `b`** leaves no room for the functions that the evaluator can replace. **`python3 test/compiled.py PROGRAM`** writes random specs that take many steps and compares them in the ways of `driver.py`. Among the variables are held ones with values of two kinds, records and tuples with sets that TLC does not list, numbers near 32 bits, and sets of more than 64 members. Some operands are no booleans, some sets cannot be put in order, operators get actions and conditions as arguments, and invariants read one or two variables. With `--properties` they also have fairness, properties of steps, eventualities and `ENABLED`. With `--rules` it runs the specs that hold the rules of section 4 and compares how many states asked with the number written there. A rule that only holds because the code always asks proves nothing.
 
 **`python3 test/sequences.py PROGRAM`** does the same for sequences and held values, with random specs and rules of its own. Among them are sequences in several words, sequences of sets and of records, and membership in functions on another domain. Each rule has a number for packed and one for held sequences. Its planted faults are all in one program: each has a copy of the one function that it changes, and the letter `z` with a number takes that copy. Each fault is caught by a spec of the rules, by its count or by its answer, because a random spec that catches it may be another one tomorrow. Specs that take the evaluator more than two seconds are left out, and `--all` runs them. So 45 faults need one build.
 
@@ -822,12 +822,18 @@ TLC works out the parts of a property when a state has all its successors: for e
 
 - The evaluator does all of it for each state that it expands (`live.close`, `live.first`). Each fact is worked out once, except when something in it prints. Then it is worked out as often as TLC does it.
 - **Generated code does only what can ask,** while it makes the successors, and only to ask. `look_at_behaviours` finds out which predicates and actions those are. Then the evaluator takes the source and finds the error in its place.
+- **Long copies of it stand apart.** Each entry in the code has a copy of what a step can be asked, where most of it is decided by what is known there. With many entries and many fair actions the copies pass the size limit, and then the evaluator did every state. So when the copies take more than 20,000 operations, the step is written again without them (`APART`), and each condition becomes a function that goes through all entries of the buffer. The driver runs them between expand and lookup, and before each drain (`first_asking`). That is early enough, because TLC works these conditions out when the state has all its successors. The rules:
+  - Each function has the size limit for itself, so one that is too large does not take the others with it. All of them together have a limit on their operations (`MOST_APART`) and on the room for code, half of the area. **At either limit nothing ends: the question is left to the evaluator.** A question about a state then asks at once for every state, and one about a step for every state that has a successor (`apart_too_much_together`). A function for an operator that uses itself has the same limit on room, and its call is remembered instead. So does the code for labels, and the evaluator then does them. The letter `b`, as in `-engine=icb`, leaves all of these no room, so that every spec goes this way.
+  - The first entry that asks is treated like one whose key asks: what stands before it is looked up, and the evaluator takes over its source.
+  - An entry outside the constraints is not asked about (`apart_outside_is_not_asked`), and a source without entries is passed by (`apart_error_in_third_successor`).
+  - After an ask fewer sources are expanded ahead, down to one, because those behind it are expanded again.
+  - The letter `a`, as in `-engine=ica`, does this for every spec.
 - The rest needs no order. After the search, code goes through the stored states and writes a **label** for each, with one bit for each predicate. Whether a step is one of an action is worked out only where the check needs it.
 - A whole `Next` as fairness condition is not even looked at for errors: making the successors has found all that there are. That is only right when any two values of a variable can be compared, so not with a `HELD` variable, and when `v` is nothing but variables. A branch can also give a variable a value of another kind and then be false, as in `f' = 1 /\ y < 0` where `f` holds sets. No state has such a value, but TLC compares it with the `f` of each step. So a step asks when it comes to such an assignment (`of_another_kind`, `code_other_kind_in_next`). Only the kind of the whole value is looked at, not that of its parts.
 
 ### `ENABLED`
 
-`go_possible` walks the action as `step` does, with an empty successor, and jumps to a label where `finish` would stand. Unset variables do not matter there, and the rest of a conjunction is not one condition, as in `eval.enabled`. Under a prime, and in `Init`, names mean the state that is being made. A variable of it without a value asks.
+An `ENABLED` that uses up more than half of the room for a function and still does not fit asks at once from then on (`LARGE_ENABLED`), also when the search starts again. `go_possible` walks the action as `step` does, with an empty successor, and jumps to a label where `finish` would stand. Unset variables do not matter there, and the rest of a conjunction is not one condition, as in `eval.enabled`. Under a prime, and in `Init`, names mean the state that is being made. A variable of it without a value asks.
 
 ### `ENABLED` in an instance
 
@@ -843,6 +849,10 @@ TLC keeps a chain of what was put in (`Context`), and `ENABLED`, `WF` and `SF` a
 6. A CONSTANT is always substituted, also by a variable and under a prime.
 
 Outside `ENABLED` everything is substituted, so steps, `[A]_v` and `<<A>>_v` need no rule.
+
+**What a table or a function of generated code may hold.** Neither knows the variables of its own. By rule 1 they only differ under a prime, so inside an `ENABLED` an expression is remembered unless it, a definition that it uses or a name in it reads such a variable under a prime (`own_in_bound_name`, `own_in_argument`). A function of generated code is refused in the same cases (`own_constant_in_recursive_operator`).
+
+**What an operator puts under a prime.** With `G(p) == p'` the call `G(x)` reads `x` in the next state, though no prime stands there. As soon as a name stands under a prime anywhere in what an expression reaches, all that is given to any operator in it counts as read in both states (`recall.text_of`). A mark too many costs time and never an answer. An expression that uses an operator that was passed on and primes a name is not remembered, and an operator that uses itself and reaches such a prime gets no function (`prime_by_operator_remembered`, `prime_by_passed_operator`). `test/primed.py` writes random specs of this kind.
 
 **How it is done.** `resolve.blood` puts `e` in at once. A node that stands for a variable of an instance also gets a chain of [name, instance, the same for what was put in]. `ENABLED`, `WF` and `SF` get the instance they stand in. The evaluator and `go_possible` keep that instance, the place where the mark is, and whether a name from before it is being worked out. A variable of its own has a place in the row of the successor behind the variables of the spec. A continuation remembers on which side of the mark it was made.
 
@@ -976,3 +986,101 @@ The old search does these alone, because each step has to be looked at by itself
 - TLC writes its warning about SYMMETRY and then goes on. The behaviour that it shows is made of real steps, but it closes only under the key. It can keep every property, and then the message names none (`view_hides_7`).
 
 For compiled code, the entries of each state would have to be made a second time after the search and kept as points. No model of the 25 needs that: ReplicatedLogLive has 37 states.
+
+## 16. The CommunityModules
+
+**The files are in the program as they are.** `build.sh` puts the folder `modules` behind the function `blood_tla_modules` (`tools/modules.S`), and `mem.built_in_file` finds one of them. Nothing of it is read before a specification needs a module that no folder has. The text must not be changed or shortened: TLC orders strings by when it first met them, and the words of a module count.
+
+**What TLC has in Java is in `overrides.blood`,** by module, operator and number of arguments, wherever the module was found. The operators are worked out by `community.blood`. TLC's parser looks at the definition as it is written, so `resolve.put_java_in` changes the body only after the levels have been checked. After that everything sees an ordinary definition whose body is a built-in operator from 100 on. `infer.blood` knows nothing about those, and generated code leaves them to the evaluator.
+
+The Java code and the definition of an operator are not the same:
+
+| Operator | What Java does |
+|---|---|
+| all | works out every argument first, also one that the definition never looks at |
+| `FoldSet`, `FoldFunction`, `FoldFunctionOnSet`, `FoldSeq` | begins with the first member, where the definition ends with it |
+| `AntiFunction` | takes the first argument for each value |
+| `IsPrefix`, `ReplaceFirstSubSeq`, `ReplaceAllSubSeqs`, `LongestCommonPrefix` | also take strings |
+| `factorial` | is a function in the module, so TLC does not put its Java operator in |
+| `choose` | takes the result from a table, at a place that it works out with 32 bits. For a large first argument it fails (75) |
+
+These end with "unsupported", although TLC gives an answer:
+
+- `FoldBag` when the order of the members can matter. Java goes through a bag in the order in which it was written, and a value here does not tell that. Up to 10 members every order is tried, and `+` and `*` need no test.
+- `CausalOrder`, whose order depends on the fingerprints of the values and so on the number after `-fp`, which TLC draws.
+- `kSubset` of an endless set, and every set of more than 1,000,000 members that one of these operators would have to list.
+- What needs a file, a program, a picture or real numbers.
+
+**A parameter that is called like a variable** counts as that variable when TLC decides what it can work out before the search (`getLevelBoundAppl`), because it goes by the name. That can only be a parameter of another module, as in `BagAdd(B, x)` in a specification with the variable `x`. `resolve.reads_like_variable` does the same.
+
+## 17. What other programs read
+
+**`-tool`** is one function: `mem.message(code, level)` begins a message. Without `-tool` it writes "Error: " or "Warning: " or nothing. A message ends when the next one begins, before the specification prints something (`eval.print`), and with the program. What is taken back from the output takes the message with it: `mem.end_message` writes nothing when the output is shorter than where the message began. So a new report needs only its code from TLC's `EC.java`.
+
+**`-dump dot,actionlabels`** always takes the search by the evaluator, because generated code does not know which part of the next-state action made a step. `eval.run_parts` goes through the parts in the same order as `eval.run`, and it is what prints the names in a trace. The file is written while states are found. `mem.put_aside` moves text from the output to the file. TLC names a state by its fingerprint and this program by its number.
+
+**The variables of a state** are printed in TLC's order, which `names.order` works out, everywhere.
+
+**`TLCGet("distinct")`** is the number of states in the store, so it needs the search by the evaluator too. `search.asks_tlc` looks whether the specification can come to it. An unused definition with a `TLCGet` does not matter, and while the engine runs `search.distinct` has no number, so a gap in that rule would end with "unsupported" and not with a wrong number.
+
+**The statechart skill** calls the program as `JAVA=blood-tla TLA2TOOLS=x`. `sany.blood` writes the part of SANY's XML that has names and levels. For 45 specs `chart.mmd` and `report.md` are the same as with Java TLC.
+
+### What is different from TLC
+
+- After an error in an assumption or an initial state TLC leaves its graph file unfinished. This program finishes it. After an evaluation error TLC makes the step again, and writes its lines a second time. When a finite behaviour breaks a property, TLC stops as soon as it has it, and the file here has the steps up to the end of the search.
+- With `-tool` the time is UTC. The lines "Parsing file" have no path. The message of a successful run does not say how close the fingerprints came to each other, because there are none.
+- After an evaluation error there is no message with the nested expressions (2103), and an error that TLC wraps twice is one message.
+
+## 18. The level check of TLC's parser
+
+TLC refuses a spec whose levels do not fit: 0 constant, 1 state, 2 action, 3 temporal. `levels.blood` follows the code of its parser (`tla2sany.semantic`, revision 7c00e6c), method by method. Before that, the check here was derived from examples, and each new one broke another: of 2,000 random modules, 34 were accepted that TLC refuses, and 32 the other way round.
+
+- **Every module is checked by itself**, before anything is put in. `resolve.alone` resolves it once more for that, without the config. So no body is looked at again with other things in it.
+- **For each expression** there is its level, the names it depends on, the highest level that each name may have, and the same for the arguments of operators that are parameters.
+- **An instance translates these through its WITH** (`put_in`, SANY's `Subst`). `K!S` has the data of `S`. A limit on a name of the module goes to everything that the expression in the WITH depends on, whatever that expression looks like. In a module with a level of its own, a `CONSTANT` that is an argument of anything may be a constant only, and a `VARIABLE` a state.
+- **Only what is an argument of something is limited.** `S == c` limits nothing, `S == c + 1` does.
+- **Operators of one RECURSIVE section** share the highest level among them, also with those between them that do not use themselves.
+- **A module has what its context has.** `LOCAL` definitions of a module that it extends are looked at, but they are no part of it. An instance has no `LOCAL` definition either. A module inside another one is found from where it can be seen, because two modules may each have one with the same name.
+- **The RECURSIVE sections of an inner module are looked at twice**, once for the module around it. The second time SANY knows the levels of the `RECURSIVE` operators in a `LET`, so it refuses more there than in a module of its own.
+- **SANY forgets in places which names stand below a prime or `ENABLED`:** in a `LET`, after a label, and for an operator that is an argument. That matters where an operator is put in for a constant one.
+- **The definitions in TLC's own modules count**, not what the operators do. In `Naturals`, `a*b` is `TRUE`, so the level of a product is 0. `resolve.ignored` lists such arguments.
+
+`K!S` and `S` are matched by their place in the source, and by the places of the instances between them. `resolve.level` is another function: it says what an expression is with everything put in, and the search uses it.
+
+An operator that takes an operator may not be an argument, but a WITH may put one in for `F(_)`. Then its parameter gets a value, and TLC takes that value for every call of the parameter, so `resolve.as_operator` makes a `LAMBDA` of it.
+
+**Not the same as in SANY:** it accepts a second instance of the same name when both have the same definitions, as in `Z == INSTANCE M WITH c <- 1` and `LET Z == INSTANCE M WITH c <- 2 IN Z!Op`, with a warning. This program refuses that as a name that is defined twice.
+
+`test/levels.py` compares this with TLC's parser, and `--faults` plants mistakes in it. The specs `inst_limit_*` and `level_*` in `test/semantics` hold single cases.
+
+## 19. Opened instances
+
+`I(p) == INSTANCE M WITH c <- e` makes a definition `c` with the parameter `p` and the body `e`, and every use of `c` in `M` calls it with the `p` around it. So **names alone are enough**: a body is right when each parameter of the instances around it is bound. Working out `e` at each use is right too, only slow, and TLC prints less often. So the evaluator keeps the value for as long as the instance is open. `enter_inst` binds the parameters, then one `H_SUB` for each WITH expression, which keeps its value, and then `H_INST`, the mark that this instance is open.
+
+The rule: **a missing mark costs time and never an answer.** Compiled code makes environments of its own, without marks. Nobody has to add them.
+
+- `names_for` in `eval.blood` gives every body of a definition its names, and `open_operator` those of an operator that was passed on. Nothing else opens an instance.
+- **Parameters come from arguments in one case only**, which `own_instance` decides: the definition has all parameters of the instance as its own first ones, and the call gives that many arguments. A definition of a `LET` inside an instance has none of them. It finds them among the names that the `LET` stands in.
+- **A kept value counts only while its names mean the same.** `nearest` finds a mark or a kept value, and gives up when it meets a nearer binding of one of the parameters, or another round of the same `LET`. Then the expression is worked out again.
+- An instance that is open already is used again only for a call that passes its parameters on.
+
+The `@` of the caller comes before the instance is opened, because a WITH in a `LET` may have an `@` too. A definition without parameters of an instance in a `LET` is worked out in the open instance when the call stands in it or in one inside it (`still_open`), and in the `LET` otherwise. There it opens the instance for itself, as in TLC, but only in a spec with a `Print` (`let_env`), because nothing else shows it.
+
+With `c <- c` the inner instance gets the definition that the outer one put in. It belongs to the outer one only, which keeps its value.
+
+Four mistakes came from the opposite rule, that every environment has to hold the marks: `LET` with parameters, the parameters in a trace, `UNCHANGED`, and the names from compiled code, where the arguments of a `LET` operator were read past their end.
+
+A `Print` in a WITH expression writes once for each opening, as in TLC. A constant one that writes nothing is worked out once for the whole run.
+
+**Not the same as in TLC:** the lines that constant definitions of an instance print before the search. TLC works these definitions out in an order of its own, and some of them more than once. The values are the same.
+
+`test/opened.py` builds the program with `CHECKED` on. That build looks at every body for the parameters of its instance, and works out every kept WITH value a second time without any mark, which is what version 0.1.0 did. When something differs it ends with status 99.
+
+### How a function was made
+
+A value here does not show how it was made. TLC goes by that in two places:
+
+- **EXCEPT with a model value that has no type as the argument.** TLC refuses it for a record, for a tuple and for a function on `a..b`, and leaves every other function as it is. `resolve.makes` looks at which of these can be made by what the config names or an assumption uses. Where it makes both kinds, the program says "unsupported" and ends with 75.
+- **A function on an empty range**, such as `[i \in 1..0 |-> i]`, takes numbers only. That is what `<<>>` does, so it is `EMPTY_TUP` here. The one on `{}` is `EMPTY_FCN`.
+
+**Not the same as in TLC:** what is printed for a range that TLC still has as one. `PrintT(DOMAIN [i \in 0..1 |-> i])` writes `{0, 1}`, where TLC writes `0..1`. Each function would have to remember its domain as it was written, and two equal functions would then be two values.

@@ -1,0 +1,445 @@
+// JSON: a reader for the log of conform.blood, whether a JSON value matches a value of the spec, and text as a JSON string.
+// docs/conform.md, section 2, says what matches.
+
+mod mem;
+mod lex;
+mod value;
+use mem.{ld, st, ldb, stb, grab, arr, cnt, cut, at, put, add, say, num, ch};
+use value.{kind_of, load, size, elem};
+
+// A value: [kind, a, b, line, start, end]. The places are addresses in the text.
+pub const NULL: i64 = 0;
+pub const BOOL: i64 = 1;    // a 0 or 1
+pub const NUMBER: i64 = 2;  // a the integer, b 1 when it is one that fits
+pub const STRING: i64 = 3;  // a its name
+pub const ARRAY: i64 = 4;   // a the values, b how many
+pub const OBJECT: i64 = 5;  // a triples [name, value, the integer the name spells or NO_INTEGER], b how many
+pub fn kind(j: i64) -> i64 { ld(j) }
+pub fn a(j: i64) -> i64 { ld(j + 8) }
+pub fn count(j: i64) -> i64 { ld(j + 16) }
+pub fn line(j: i64) -> i64 { ld(j + 24) }
+pub fn start(j: i64) -> i64 { ld(j + 32) }
+pub fn end(j: i64) -> i64 { ld(j + 40) }
+pub fn item(j: i64, i: i64) -> i64 { ld(a(j) + i * 8) }
+pub fn key(j: i64, i: i64) -> i64 { ld(a(j) + i * 24) }
+pub fn field(j: i64, i: i64) -> i64 { ld(a(j) + i * 24 + 8) }
+fn spelled(j: i64, i: i64) -> i64 { ld(a(j) + i * 24 + 16) }
+const NO_INTEGER: i64 = 4611686018427387904;
+const LARGEST: i64 = 1000000000000000;      // TLC's integers are far smaller
+
+static mut P: i64 = 0;          // where the reader is
+static mut END: i64 = 0;
+static mut LINE: i64 = 1;
+static mut ONE_LINE: bool = false;      // a value may not go on in the next line
+static mut DEPTH: i64 = 0;
+static mut PARTS: i64 = 0;      // a stack of the values of the arrays and objects that are being read
+static mut REST: i64 = 0;       // the name "..."
+pub static mut WRONG: i64 = 0;  // 0, or a number that say_wrong explains
+pub static mut WRONG_LINE: i64 = 0;
+
+fn wrong(what: i64) -> i64 { @unsafe { if WRONG == 0 { WRONG = what; WRONG_LINE = LINE; } } 0 }
+pub fn say_wrong() {
+    let w: i64 = @unsafe { WRONG };
+    say(if w == 1 { "unexpected end" } else if w == 2 { "unexpected character" } else if w == 3 { "a string is not closed" } else if w == 4 { "a bad escape in a string" }
+        else if w == 5 { "more text after the value" } else if w == 6 { "a bad number" }
+        else if w == 8 { "a control character in a string" } else if w == 9 { "a string that is not UTF-8" } else { "values inside values too deep" });
+}
+
+fn char() -> i64 { @unsafe { if P < END { ldb(P) } else { 0 } } }
+fn digit(c: i64) -> bool { c >= 48 && c <= 57 }
+
+pub fn begin(p: i64, n: i64) {
+    @unsafe {
+        P = p; END = p + n; LINE = 1; WRONG = 0; DEPTH = 0; ONE_LINE = false;
+        PARTS = arr(0);
+        REST = lex.name("...");
+        // A byte order mark
+        if n >= 3 && ldb(p) == 239 && ldb(p + 1) == 187 && ldb(p + 2) == 191 { P = p + 3; }
+    }
+}
+fn skip(lines: bool) {
+    @unsafe {
+        while P < END {
+            let c: i64 = ldb(P);
+            if c == 10 { if !lines { return; } LINE = LINE + 1; }
+            else if c != 32 && c != 9 && c != 13 { return; }
+            P = P + 1;
+        }
+    }
+}
+pub fn at_end() -> bool { skip(true); @unsafe { P >= END } }
+
+// The next value of a file with one value on each line, or 0.
+pub fn next_line() -> i64 {
+    @unsafe {
+        skip(true);
+        ONE_LINE = true;
+        let j: i64 = read();
+        if j == 0 { return 0; }
+        skip(false);
+        if P < END && ldb(P) != 10 { return wrong(5); }
+        j
+    }
+}
+// The array that is the whole file, or 0. begins_array says whether it is one.
+pub fn begins_array() -> bool { skip(true); char() == 91 }
+pub fn whole() -> i64 {
+    @unsafe {
+        skip(true);
+        let j: i64 = read();
+        if j != 0 && !at_end() { return wrong(5); }
+        j
+    }
+}
+
+fn node(k: i64, x: i64, y: i64, n_line: i64, from: i64) -> i64 {
+    let j: i64 = grab(6);
+    st(j, k); st(j + 8, x); st(j + 16, y); st(j + 24, n_line); st(j + 32, from); st(j + 40, @unsafe { P });
+    j
+}
+
+fn word(p: i64, n: i64, k: i64, x: i64) -> i64 {
+    @unsafe {
+        let from: i64 = P;
+        let mut i: i64 = 0;
+        while i < n { if char() != ldb(p + i) { return wrong(if P >= END { 1 } else { 2 }); } P = P + 1; i = i + 1; }
+        node(k, x, 0, LINE, from)
+    }
+}
+
+fn read() -> i64 {
+    @unsafe {
+        skip(!ONE_LINE);
+        let c: i64 = char();
+        if P >= END || c == 10 { return wrong(1); }
+        if c == 34 { let from: i64 = P; let s: i64 = string(); return if s == 0 { 0 } else { node(STRING, s, 0, LINE, from) }; }
+        if c == 45 || digit(c) { return number(); }
+        if c == 116 { return word(mem.keep("true"), 4, BOOL, 1); }
+        if c == 102 { return word(mem.keep("false"), 5, BOOL, 0); }
+        if c == 110 { return word(mem.keep("null"), 4, NULL, 0); }
+        if c != 91 && c != 123 { return wrong(2); }
+        DEPTH = DEPTH + 1;
+        if DEPTH > 1000 { return wrong(7); }
+        let j: i64 = parts(c == 123);
+        DEPTH = DEPTH - 1;
+        j
+    }
+}
+
+// An array or an object.
+fn parts(object: bool) -> i64 {
+    @unsafe {
+        let from: i64 = P;
+        let first_line: i64 = LINE;
+        let base: i64 = cnt(PARTS);
+        let close: i64 = if object { 125 } else { 93 };
+        P = P + 1;
+        skip(!ONE_LINE);
+        let mut n: i64 = 0;
+        if char() == close { P = P + 1; return node(if object { OBJECT } else { ARRAY }, 0, 0, first_line, from); }
+        loop {
+            if object {
+                skip(!ONE_LINE);
+                if char() != 34 { return wrong(if P >= END || char() == 10 { 1 } else { 2 }); }
+                let s: i64 = string();
+                if s == 0 { return 0; }
+                skip(!ONE_LINE);
+                if char() != 58 { return wrong(if P >= END || char() == 10 { 1 } else { 2 }); }
+                P = P + 1;
+                add(PARTS, s);
+            }
+            let v: i64 = read();
+            if v == 0 { return 0; }
+            add(PARTS, v);
+            if object { add(PARTS, integer_of(at(PARTS, cnt(PARTS) - 2))); }
+            n = n + 1;
+            skip(!ONE_LINE);
+            let c: i64 = char();
+            if c == close { P = P + 1; break; }
+            if c != 44 { return wrong(if P >= END || c == 10 { 1 } else { 2 }); }
+            P = P + 1;
+        }
+        let words: i64 = cnt(PARTS) - base;
+        let list: i64 = grab(words);
+        let mut i: i64 = 0;
+        while i < words { st(list + i * 8, at(PARTS, base + i)); i = i + 1; }
+        cut(PARTS, base);
+        node(if object { OBJECT } else { ARRAY }, list, n, first_line, from)
+    }
+}
+
+// The integer that a name spells as TLA+ writes it.
+fn integer_of(s: i64) -> i64 {
+    let p: i64 = lex.name_text(s);
+    let n: i64 = lex.name_len(s);
+    let from: i64 = if n > 0 && ldb(p) == 45 { 1 } else { 0 };
+    if n == from || n - from > 15 || ldb(p + from) == 48 && n > 1 { return NO_INTEGER; }
+    let mut x: i64 = 0;
+    let mut i: i64 = from;
+    while i < n { if !digit(ldb(p + i)) { return NO_INTEGER; } x = x * 10 + ldb(p + i) - 48; i = i + 1; }
+    if from == 1 { 0 - x } else { x }
+}
+
+fn number() -> i64 {
+    @unsafe {
+        let from: i64 = P;
+        let minus: bool = char() == 45;
+        if minus { P = P + 1; }
+        if !digit(char()) { return wrong(6); }
+        let mut x: i64 = 0;         // all digits up to the last one that is not 0
+        let mut zeros: i64 = 0;     // the zeros after it
+        let mut power: i64 = 0;     // minus the digits after the point
+        let mut whole_part: bool = true;
+        let mut large: bool = false;
+        let first: i64 = P;
+        loop {
+            let c: i64 = char();
+            if c == 46 && whole_part {
+                if P - first > 1 && ldb(first) == 48 { return wrong(6); }
+                whole_part = false;
+                P = P + 1;
+                if !digit(char()) { return wrong(6); }
+                continue;
+            }
+            if !digit(c) { break; }
+            if !whole_part { power = power - 1; }
+            if c == 48 { zeros = zeros + 1; }
+            else {
+                while zeros > 0 && !large { x = x * 10; zeros = zeros - 1; if x > LARGEST { large = true; } }
+                zeros = 0;
+                x = x * 10 + c - 48;
+                if x > LARGEST { large = true; x = LARGEST; }
+            }
+            P = P + 1;
+        }
+        if whole_part && P - first > 1 && ldb(first) == 48 { return wrong(6); }
+        if char() == 101 || char() == 69 {
+            P = P + 1;
+            let down: bool = char() == 45;
+            if down || char() == 43 { P = P + 1; }
+            if !digit(char()) { return wrong(6); }
+            let mut e: i64 = 0;
+            // An exponent beyond LARGEST outweighs all the digits that a file can hold.
+            while digit(char()) { if e < LARGEST { e = e * 10 + char() - 48; } P = P + 1; }
+            power = power + (if down { 0 - e } else { e });
+        }
+        power = power + zeros;
+        if x == 0 { power = 0; }
+        while power > 0 && !large { x = x * 10; power = power - 1; if x > LARGEST { large = true; } }
+        node(NUMBER, if minus { 0 - x } else { x }, if large || power < 0 { 0 } else { 1 }, LINE, from)
+    }
+}
+
+fn hex(p: i64) -> i64 {
+    let mut x: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 4 {
+        let c: i64 = if p + i < @unsafe { END } { ldb(p + i) } else { 0 };
+        let d: i64 = if digit(c) { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return -1; 0 };
+        x = x * 16 + d;
+        i = i + 1;
+    }
+    x
+}
+fn put_character(q: i64, c: i64) -> i64 {
+    if c < 128 { stb(q, c); return 1; }
+    if c < 2048 { stb(q, 192 + (c >> 6)); stb(q + 1, 128 + (c & 63)); return 2; }
+    if c < 65536 { stb(q, 224 + (c >> 12)); stb(q + 1, 128 + ((c >> 6) & 63)); stb(q + 2, 128 + (c & 63)); return 3; }
+    stb(q, 240 + (c >> 18)); stb(q + 1, 128 + ((c >> 12) & 63)); stb(q + 2, 128 + ((c >> 6) & 63)); stb(q + 3, 128 + (c & 63));
+    4
+}
+// The name of the string at P, or 0.
+fn string() -> i64 {
+    @unsafe {
+        P = P + 1;
+        let from: i64 = P;
+        let mut plain: bool = true;
+        while P < END && ldb(P) != 34 {
+            let c: i64 = ldb(P);
+            if c == 10 { return wrong(3); }
+            if c < 32 { return wrong(8); }
+            if c == 92 { plain = false; P = P + 1; }
+            // The bytes after the first one of a character in UTF-8
+            let mut more: i64 = if c < 128 { 0 } else if c >= 194 && c < 224 { 1 } else if c >= 224 && c < 240 { 2 } else if c >= 240 && c < 245 { 3 } else { return wrong(9); 0 };
+            // Not a longer form than needed, no half of a pair, and nothing beyond U+10FFFF
+            let second: i64 = if P + 1 < END { ldb(P + 1) } else { 0 };
+            if c == 224 && second < 160 || c == 237 && second >= 160 || c == 240 && second < 144 || c == 244 && second >= 144 { return wrong(9); }
+            while more > 0 { P = P + 1; if P >= END || ldb(P) & 192 != 128 { return wrong(9); } more = more - 1; }
+            P = P + 1;
+        }
+        if P >= END { return wrong(3); }
+        let n: i64 = P - from;
+        P = P + 1;
+        if plain { return lex.name_of(from, n); }
+        let q: i64 = grab(n / 8 + 1);
+        let mut k: i64 = 0;
+        let mut i: i64 = 0;
+        while i < n {
+            let mut c: i64 = ldb(from + i);
+            i = i + 1;
+            if c != 92 { stb(q + k, c); k = k + 1; continue; }
+            c = ldb(from + i);
+            i = i + 1;
+            if c == 117 {
+                c = hex(from + i);
+                if c < 0 { return wrong(4); }
+                i = i + 4;
+                // Two halves of a character beyond 16 bits
+                if c >= 55296 && c < 56320 && ldb(from + i) == 92 && ldb(from + i + 1) == 117 {
+                    let low: i64 = hex(from + i + 2);
+                    if low >= 56320 && low < 57344 { c = 65536 + (c - 55296) * 1024 + low - 56320; i = i + 6; }
+                }
+                if c >= 55296 && c < 57344 { c = 65533; }
+            }
+            else if c == 110 { c = 10; } else if c == 116 { c = 9; } else if c == 114 { c = 13; } else if c == 102 { c = 12; } else if c == 98 { c = 8; }
+            else if c != 34 && c != 92 && c != 47 { return wrong(4); }
+            k = k + put_character(q + k, c);
+        }
+        lex.name_of(q, k)
+    }
+}
+
+// The member of an object with this name, or 0.
+pub fn member(j: i64, s: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < count(j) { if key(j, i) == s { return field(j, i); } i = i + 1; }
+    0
+}
+
+// ---------- matching ----------
+
+// Whether j matches v, which is plain.
+pub fn matches(j: i64, v: i64) -> bool {
+    let k: i64 = kind(j);
+    let t: i64 = kind_of(v);
+    if k == STRING { return (t == value.STR || t == value.MODEL) && load(v) == a(j); }
+    if k == NUMBER { return t == value.INT && ld(j + 16) == 1 && load(v) == a(j); }
+    if k == BOOL { return v == value.bool_of(a(j) == 1); }
+    if k == NULL || value.lazy(v) { return false; }
+    if k == ARRAY {
+        if t != value.TUP && t != value.SET || size(v) != count(j) { return false; }
+        if t == value.TUP {
+            let mut i: i64 = 0;
+            while i < size(v) { if !matches(item(j, i), elem(v, i)) { return false; } i = i + 1; }
+            return true;
+        }
+        return paired(j, v, count(j));
+    }
+    if t != value.TUP && t != value.FCN { return false; }
+    let rest: bool = member(j, @unsafe { REST }) != 0;
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < count(j) { if key(j, i) != @unsafe { REST } { n = n + 1; } i = i + 1; }
+    if n > value.length(v) || !rest && n != value.length(v) { return false; }
+    paired(j, v, count(j))
+}
+
+// Whether every part of j can have a part of v of its own. Nearly always the first try fits; otherwise parts that have one
+// move to another, as in any matching of two sides.
+static mut OWNER: i64 = 0;      // a stack, because parts have parts: for each part of v the part of j that has it, + 1, and whether it was tried
+fn paired(j: i64, v: i64, n: i64) -> bool {
+    @unsafe {
+        if OWNER == 0 { OWNER = arr(0); }
+        let base: i64 = cnt(OWNER);
+        let m: i64 = if kind(j) == ARRAY { size(v) } else { value.length(v) };
+        let mut i: i64 = 0;
+        while i < 2 * m { add(OWNER, 0); i = i + 1; }
+        let mut last: i64 = 0;
+        let mut good: bool = true;
+        i = 0;
+        while i < n && good {
+            if kind(j) == OBJECT && key(j, i) == REST { i = i + 1; continue; }
+            // Logs mostly keep the order, so the search goes on behind the last one.
+            let mut t: i64 = 0;
+            let mut found: bool = false;
+            while t < m && !found {
+                let p: i64 = (last + t) % m;
+                if at(OWNER, base + p) == 0 && part_matches(j, i, v, p) { put(OWNER, base + p, i + 1); last = p + 1; found = true; }
+                t = t + 1;
+            }
+            if !found {
+                t = 0;
+                while t < m { put(OWNER, base + m + t, 0); t = t + 1; }
+                good = moved(j, v, i, base, m);
+            }
+            i = i + 1;
+        }
+        cut(OWNER, base);
+        good
+    }
+}
+fn moved(j: i64, v: i64, i: i64, base: i64, m: i64) -> bool {
+    @unsafe {
+        let mut p: i64 = 0;
+        while p < m {
+            if at(OWNER, base + m + p) == 0 && part_matches(j, i, v, p) {
+                put(OWNER, base + m + p, 1);
+                if at(OWNER, base + p) == 0 || moved(j, v, at(OWNER, base + p) - 1, base, m) { put(OWNER, base + p, i + 1); return true; }
+            }
+            p = p + 1;
+        }
+        false
+    }
+}
+fn part_matches(j: i64, i: i64, v: i64, p: i64) -> bool {
+    if kind(j) == ARRAY { return matches(item(j, i), elem(v, p)); }
+    key_matches(j, i, value.argument(v, p)) && matches(field(j, i), value.result(v, p))
+}
+fn in_word(c: i64) -> bool { digit(c) || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c >= 128 }
+fn key_matches(j: i64, i: i64, x: i64) -> bool {
+    let k: i64 = kind_of(x);
+    if k == value.STR || k == value.MODEL { return load(x) == key(j, i); }
+    if k == value.INT { return spelled(j, i) == load(x); }
+    let m: i64 = mem.hold();
+    value.show(x);
+    let p: i64 = lex.name_text(key(j, i));
+    let n: i64 = lex.name_len(key(j, i));
+    // Spaces do not count, but those in a string do, and one cannot part a name.
+    let mut q: i64 = m;
+    let mut t: i64 = 0;
+    let mut same: bool = true;
+    let mut in_string: bool = false;
+    let mut escaped: bool = false;
+    let mut last: i64 = 0;
+    while same {
+        let from: i64 = t;
+        while !in_string && q < mem.out_len() && mem.out_byte(q) == 32 { q = q + 1; }
+        while !in_string && t < n && ldb(p + t) == 32 { t = t + 1; }
+        if q >= mem.out_len() || t >= n { break; }
+        let c: i64 = mem.out_byte(q);
+        same = c == ldb(p + t) && !(t > from && in_word(last) && in_word(c));
+        if escaped { escaped = false; }
+        else if in_string && c == 92 { escaped = true; }
+        else if c == 34 { in_string = !in_string; }
+        last = c;
+        q = q + 1; t = t + 1;
+    }
+    same = same && q >= mem.out_len() && t >= n;
+    mem.out_cut(m);
+    mem.release();
+    same
+}
+
+// ---------- writing ----------
+
+// Turns the output from position m on into a JSON string.
+pub fn quote_from(m: i64) {
+    let n: i64 = mem.out_len() - m;
+    let p: i64 = grab(n / 8 + 1);
+    let mut i: i64 = 0;
+    while i < n { stb(p + i, mem.out_byte(m + i)); i = i + 1; }
+    mem.out_cut(m);
+    ch(34);
+    i = 0;
+    while i < n {
+        let c: i64 = ldb(p + i);
+        if c == 34 || c == 92 { ch(92); ch(c); }
+        else if c == 10 { say("\\n"); }
+        else if c == 9 { say("\\t"); }
+        else if c == 13 { say("\\r"); }
+        else if c < 32 { say("\\u00"); ch(48 + c / 16); ch(if c % 16 < 10 { 48 + c % 16 } else { 87 + c % 16 }); }
+        else { ch(c); }
+        i = i + 1;
+    }
+    ch(34);
+}

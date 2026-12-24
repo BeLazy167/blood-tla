@@ -1,0 +1,14 @@
+LET G == [node |-> S123, edge |-> {{1, 2}, {3}}] IN <<IsUndirectedGraph(G), IsLoopFreeUndirectedGraph(G), IsStronglyConnected(G), ConnectedComponents(G)>>
+UndirectedSubgraph([node |-> {1, 2}, edge |-> {{1, 2}}])
+SimplePath([node |-> S123, edge |-> {{1, 2}, {2, 3}, {3}}])
+SimplePath([node |-> {1, 2}, edge |-> {{1, 2}, {}, {1, 7}, {1, 2, 7}}])
+LET G == [node |-> S123, edge |-> {{1, 2}}] IN <<AreConnectedIn(2, 1, G), AreConnectedIn(1, 3, G), AreConnectedIn(3, 3, G), AreConnectedIn(8, 8, G)>>
+ConnectedComponents([node |-> 1..6, edge |-> {{1, 2}, {5, 2}, {3, 4}, {9, 6}, {6}}])
+ConnectedComponents([node |-> {}, edge |-> {}])
+ConnectedComponents([node |-> {"b", "a"}, edge |-> {}])
+IsStronglyConnected([node |-> S123, edge |-> {{1, 2}, {2, 3}}])
+Cardinality(UndirectedGraphs({1, 2}))
+fails ConnectedComponents(3)
+fails SimplePath([node |-> {1}, edge |-> 1])
+fails AreConnectedIn(1, 1, [edge |-> {}])
+fails Path([node |-> {1}, edge |-> {}])

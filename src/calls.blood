@@ -124,7 +124,7 @@ fn stands_alone(d: i64) -> bool {
 fn state_read(d: i64) -> i64 {
     @unsafe {
         let t: i64 = recall.text_of(ld(d + resolve.F_BODY));
-        if ld(t + 24) == 1 || ld(t + 16) != 0 { return -1; }
+        if (ld(t + 24) & 9) != 0 || ld(t + 16) != 0 || (ld(t + 24) & (if code.PRIMED { 6 } else { 4 })) != 0 && code.may_be_own() { return -1; }
         let mut which: i64 = -1;
         let mut v: i64 = 0;
         while v < search.VARS {
@@ -286,6 +286,7 @@ fn written(f: i64) -> bool {
         good
     }
 }
+fn no_state() -> i64 { let s: i64 = words(search.VARS + 1); let mut v: i64 = 0; while v <= search.VARS { st(s + v * 8, 0); v = v + 1; } s }
 // Writes the function into a list of its own. Only when it is kept does it become code.
 fn write_body(f: i64, keep: bool) {
     @unsafe {
@@ -293,6 +294,8 @@ fn write_body(f: i64, keep: bool) {
         let k: i64 = params(f);
         let outer: i64 = ACTIVE;
         let place: i64 = code.begin_other(ld(f + F_WHICH));
+        // state_read refuses what reads the next state. Should it miss something, the code asks, and nothing of the first caller gets into it.
+        code.NXT = no_state();
         // As in a test, also for a step: what the evaluator cannot work out is undecided, and the function asks. So one function does for both.
         let testing: bool = code.TESTING;
         code.TESTING = true;
@@ -325,7 +328,9 @@ fn write_body(f: i64, keep: bool) {
         if keep && !BROKEN && !GROWN {
             code.end_of_function(ask_label);
             st(f + F_READS, code.reads_of_other());
-            st(ld(f + F_CODE), x64.assemble());
+            // Without room for its code the call is remembered instead.
+            let start: i64 = x64.assemble_if_short();
+            if start == 0 { BROKEN = true; } else { st(ld(f + F_CODE), start); }
         }
         ACTIVE = outer;
         code.TESTING = testing;

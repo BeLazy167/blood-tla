@@ -121,13 +121,13 @@ fn enter(l: i64) { @unsafe { add(LETS, l); if cnt(LETS) > 200 { refuse(l); } } }
 fn leave() { @unsafe { cut(LETS, cnt(LETS) - 1); } }
 
 fn refuse(n: i64) {
-    say("Error: unsupported: names inside names more than 200 deep in a temporal formula:\n"); resolve.say_place(n); ch(10);
+    mem.message(1000, 1); say("unsupported: names inside names more than 200 deep in a temporal formula:\n"); resolve.say_place(n); ch(10);
     quit(75);
 }
 // TLC refuses it too.
-fn cannot(n: i64) { say("Error: TLC cannot handle the temporal formula "); resolve.say_place(n); ch(10); quit(255); }
-fn config_error(a: &str, s: i64, b: &str) { say("Error: "); say(a); if s != 0 { lex.say_name(s); } say(b); ch(10); quit(151); }
-fn tautology() { say("Error: Temporal formula is a tautology (its negation is unsatisfiable).\n"); quit(77); }
+fn cannot(n: i64) { mem.message(2213, 1); say("TLC cannot handle the temporal formula "); resolve.say_place(n); ch(10); quit(255); }
+fn config_error(a: &str, s: i64, b: &str) { mem.message(2241, 1); say(a); if s != 0 { lex.say_name(s); } say(b); ch(10); quit(151); }
+fn tautology() { mem.message(2253, 1); say("Temporal formula is a tautology (its negation is unsatisfiable).\n"); quit(77); }
 
 // TLC names a part without a name by its place.
 fn place_name(n: i64) -> i64 {
@@ -281,7 +281,7 @@ pub fn step_in(r: i64) { let mut i: i64 = 0; while i < cnt(r) { @unsafe { add(LE
 // A node whose value is known.
 fn constant(like: i64, d: i64, v: i64) -> i64 {
     let r: i64 = resolve.with_body(d, new_node(parse.R_PRIM, like, resolve.P_TRUE, 0, 0, 0));
-    st(r + resolve.F_CACHED, 1); st(r + resolve.F_VALUE, v); st(r + resolve.F_PARAMS, 0); st(r + resolve.F_COUNT, 0); st(r + resolve.F_OUTER, 0);
+    st(r + resolve.F_CACHED, 1); st(r + resolve.F_VALUE, v); st(r + resolve.F_PARAMS, 0); st(r + resolve.F_COUNT, 0); st(r + resolve.F_OUTER, 0); st(r + resolve.F_ROOT, 0); st(r + resolve.F_SUB, 0);
     new_node(parse.R_CALL, like, r, 0, 0, 0)
 }
 
@@ -437,7 +437,7 @@ fn part(given_part: i64, name: i64) {
         let l: i64 = level(n);
         if l == 3 { temporal(n); return; }
         if l == 2 {
-            say("Error: The formula "); lex.say_name(name); say(" at "); resolve.say_place(n);
+            mem.message(2213, 1); say("The formula "); lex.say_name(name); say(" at "); resolve.say_place(n);
             say(" is an action-level formula (i.e., it contains no temporal operators). Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES.\n");
             quit(151);
         }
@@ -712,7 +712,7 @@ const SOLUTION: i64 = 9;
 const FORMULA: i64 = 0; const FIRST_CASE: i64 = 1; const LAST_CASE: i64 = 2; const TABLEAU: i64 = 3; const LOOP: i64 = 4; const TESTS: i64 = 5; const FINITE: i64 = 6; const FOR_STEPS: i64 = 7; const FOR_STATES: i64 = 8;
 fn of_case(c: i64, x: i64) -> i64 { @unsafe { at(CASES, c * CASE + x) } }
 fn of_solution(s: i64, x: i64) -> i64 { @unsafe { at(SOLUTIONS, s * SOLUTION + x) } }
-fn solutions() -> i64 { @unsafe { cnt(SOLUTIONS) / SOLUTION } }
+pub fn solutions() -> i64 { @unsafe { cnt(SOLUTIONS) / SOLUTION } }
 
 static mut ASSUMED: i64 = 0;        // the fairness of the specification, as formulas
 static mut CLAIMED: i64 = 0;        // the properties: [place in NAMES, formula]
@@ -2139,10 +2139,10 @@ pub fn say_broken() {
             p = p + 1;
         }
         // With keys the behaviour of the graph need not be one of the spec, and then TLC names nothing.
-        if cnt(broken) == 0 && WITH_KEYS { say("Error: Temporal properties were violated.\n\n"); return; }
+        if cnt(broken) == 0 && WITH_KEYS { mem.message(2116, 1); say("Temporal properties were violated.\n\n"); return; }
         if cnt(broken) == 0 { DOUBTFUL = 1; add(broken, at(NAMES, 0)); }
         let n: i64 = cnt(broken);
-        say(if n == 1 { "Error: Temporal property " } else { "Error: Temporal properties " });
+        mem.message(2116, 1); say(if n == 1 { "Temporal property " } else { "Temporal properties " });
         p = 0;
         while p < n {
             if p > 0 { say(if p < n - 1 { ", " } else if n == 2 { " and " } else { ", and " }); }

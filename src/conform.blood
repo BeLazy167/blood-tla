@@ -1,0 +1,1187 @@
+// blood-tla conform: whether a logged run of a real program is a behaviour of the spec. docs/conform.md defines that, section by
+// section, and says how it is checked.
+
+mod mem;
+mod lex;
+mod parse;
+mod config;
+mod resolve;
+mod value;
+mod eval;
+mod search;
+mod json;
+mod link;
+use mem.{ld, st, grab, arr, cnt, cut, at, put, add, say, num, ch, quit};
+use lex.say_name;
+use value.{NONE, TRUE, FALSE, plain};
+
+// ---------- options ----------
+
+static mut TRACE: i64 = 0;
+static mut TRACE_LEN: i64 = 0;
+static mut HIDDEN: i64 = 0;
+static mut STUTTER: bool = false;
+static mut BEHAVIOR: bool = false;
+static mut MOST: i64 = 100000;
+static mut UNBOUNDED: bool = false;
+static mut JSON: bool = false;
+
+fn same(a: &str, b: &str) -> bool {
+    let n: i64 = str_len(a);
+    if n != str_len(b) { return false; }
+    let p: i64 = mem.keep(a);
+    let q: i64 = mem.keep(b);
+    let mut i: i64 = 0;
+    while i < n { if mem.ldb(p + i) != mem.ldb(q + i) { return false; } i = i + 1; }
+    true
+}
+
+pub fn usage(code: i64) {
+    say("usage: blood-tla conform -trace run.jsonl [-config file.cfg] [-hidden N] [-stutter] [-behavior] [-limit N] [-noconstraints] [-json] [-DTLA-Library=folder[:folder]] module.tla\n\n");
+    say("Checks that a logged run of a real program is a behaviour of the spec.\n\n");
+    say("  -trace FILE      the log: one JSON object on each line, or one JSON array of them\n");
+    say("  -config FILE     the configuration file (module.cfg by default)\n");
+    say("  -hidden N        up to N steps that were not logged may come before each observation (0 by default)\n");
+    say("  -stutter         an observation without an action may also be a second look at an unchanged state\n");
+    say("  -behavior        print one behaviour of the spec that fits the log\n");
+    say("  -limit N         stop without a verdict when the run may be in more than N states (100000 by default)\n");
+    say("  -noconstraints   leave out the CONSTRAINT and ACTION_CONSTRAINT of the configuration\n");
+    say("  -json            print one JSON object\n\n");
+    say("An observation is {\"action\": \"Handle\", \"params\": [1], \"state\": {\"charges\": 1}}. Each part may be left out. params are the\n");
+    say("arguments in order, or some of them by name, and state holds some of the variables after the step. The first observation\n");
+    say("describes the initial state unless it names an action. {\"k\": 1, \"...\": 0} matches a record or function that has at least the key k.\n\n");
+    say("Exit status: 0 conforms, 20 does not, 21 the trace cannot be read, 22 over the limit, 12 an invariant is violated, 10 assumption,\n");
+    say("150 parse error, 151 config error, 255 evaluation error, 75 unsupported.\n");
+    quit(code);
+}
+
+fn natural(v: &str) -> i64 {
+    let n: i64 = str_len(v);
+    let p: i64 = mem.keep(v);
+    let mut x: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n && i < 16 && mem.ldb(p + i) >= 48 && mem.ldb(p + i) <= 57 { x = x * 10 + mem.ldb(p + i) - 48; i = i + 1; }
+    if i < n || n == 0 { say("Error: "); say(v); say(" is not a number.\n"); usage(1); }
+    x
+}
+
+// Takes one argument of the command line, with v behind it. Returns how many it took.
+pub fn option(a: &str, v: &str) -> i64 {
+    @unsafe {
+        if same(a, "-stutter") { STUTTER = true; return 1; }
+        if same(a, "-behavior") { BEHAVIOR = true; return 1; }
+        if same(a, "-noconstraints") { UNBOUNDED = true; return 1; }
+        if same(a, "-json") { if !JSON { JSON = true; mem.hold(); mem.at_quit(as_json); } return 1; }
+        if same(a, "-help") || same(a, "--help") || same(a, "-h") { usage(0); }
+        if same(a, "-trace") { TRACE = mem.keep(v); TRACE_LEN = str_len(v); return 2; }
+        if same(a, "-hidden") { HIDDEN = natural(v); return 2; }
+        if same(a, "-limit") { MOST = natural(v); return 2; }
+        0
+    }
+}
+
+static mut UNUSED: i64 = 0;    // names in the config that only have to be defined
+static mut NOT_CHECKED: i64 = 0;    // the properties of the config
+// What the config says about keys, properties and what is printed has no part in this.
+pub fn prepare() {
+    @unsafe {
+        if TRACE_LEN == 0 { say("Error: there is no trace. Name it with -trace FILE.\n"); usage(1); }
+        NOT_CHECKED = config.PROPERTIES;
+        UNUSED = arr(0);
+        let mut i: i64 = 0;
+        while i < cnt(NOT_CHECKED) { add(UNUSED, at(NOT_CHECKED, i)); i = i + 1; }
+        if config.VIEW != 0 { add(UNUSED, config.VIEW); }
+        if config.SYMMETRY != 0 { add(UNUSED, config.SYMMETRY); }
+        if config.ALIAS != 0 { add(UNUSED, config.ALIAS); }
+        if config.POST != 0 { add(UNUSED, config.POST); }
+        config.VIEW = 0; config.SYMMETRY = 0; config.ALIAS = 0; config.POST = 0;
+        config.PROPERTIES = arr(0);
+        if UNBOUNDED { config.CONSTRAINTS = arr(0); config.ACTION_CONSTRAINTS = arr(0); }
+        search.ENGINE = check;
+    }
+}
+
+// ---------- the trace ----------
+
+// Observations: [action or 0, params or 0, state or 0, the numbers of its variables, the whole entry].
+static mut SEEN: i64 = 0;
+const SEEN_BYTES: i64 = 40;
+static mut IGNORED: i64 = 0;        // how many entries say nothing, and the first of them
+static mut FIRST_IGNORED: i64 = 0;
+static mut ACTIONS: i64 = 0;    // the actions of the spec, as [definition, a place where it is used]
+static mut USED: i64 = 0;       // the same with those that are only used where a step cannot be followed
+static mut NOW: i64 = 0;        // the observation that is dealt with
+fn many() -> i64 { @unsafe { if SEEN == 0 { 0 } else { cnt(SEEN) } } }
+fn action_of(i: i64) -> i64 { @unsafe { ld(at(SEEN, i)) } }
+fn params_of(i: i64) -> i64 { @unsafe { ld(at(SEEN, i) + 8) } }
+fn state_of(i: i64) -> i64 { @unsafe { ld(at(SEEN, i) + 16) } }
+fn variable_of(i: i64, k: i64) -> i64 { @unsafe { ld(ld(at(SEEN, i) + 24) + k * 8) } }
+fn line_of(i: i64) -> i64 { @unsafe { json.line(ld(at(SEEN, i) + 32)) } }
+
+static mut BAD_LINE: i64 = 0;
+fn bad_trace(n: i64) { @unsafe { STATUS = 21; BAD_LINE = n; } begin_message(); if n > 0 { say("trace line "); num(n); say(": "); } }
+fn end_bad() { end_message(); finish(21); }
+
+fn read_trace() {
+    @unsafe {
+        let m: i64 = mem.hold();
+        let mut i: i64 = 0;
+        while i < TRACE_LEN { ch(mem.ldb(TRACE + i)); i = i + 1; }
+        let text: i64 = mem.load_file(m);
+        mem.out_cut(m);
+        mem.release();
+        if text == 0 { bad_trace(0); say("cannot read the trace file "); i = 0; while i < TRACE_LEN { ch(mem.ldb(TRACE + i)); i = i + 1; } end_bad(); }
+        SEEN = arr(0);
+        json.begin(ld(text), ld(text + 8));
+        if json.at_end() { bad_trace(0); say("the trace is empty"); end_bad(); }
+        if json.begins_array() {
+            let all: i64 = json.whole();
+            if all == 0 { bad_json(); }
+            i = 0;
+            while i < json.count(all) { observation(json.item(all, i)); i = i + 1; }
+        } else {
+            while !json.at_end() {
+                let j: i64 = json.next_line();
+                if j == 0 { bad_json(); }
+                observation(j);
+            }
+        }
+        if many() == 0 { bad_trace(0); say("the trace has no observations: no entry has an \"action\" or a \"state\""); end_bad(); }
+    }
+}
+fn bad_json() { bad_trace(@unsafe { json.WRONG_LINE }); say("not valid JSON: "); json.say_wrong(); end_bad(); }
+
+// The part of an entry with this name, 0 when it is left out or null.
+fn part_of(j: i64, s: i64) -> i64 {
+    let mut found: i64 = 0;
+    let mut i: i64 = 0;
+    while i < json.count(j) {
+        if json.key(j, i) == s {
+            if found != 0 { bad_trace(json.line(j)); ch(34); say_name(s); say("\" is given twice in one observation"); end_bad(); }
+            found = json.field(j, i);
+        }
+        i = i + 1;
+    }
+    if found != 0 && json.kind(found) == json.NULL { 0 } else { found }
+}
+
+fn observation(j: i64) {
+    @unsafe {
+        let n: i64 = json.line(j);
+        if json.kind(j) != json.OBJECT { bad_trace(n); say("an observation must be a JSON object such as {\"action\": \"Send\", \"state\": {\"sent\": 1}}"); end_bad(); }
+        let action: i64 = part_of(j, lex.name("action"));
+        let params: i64 = part_of(j, lex.name("params"));
+        let state: i64 = part_of(j, lex.name("state"));
+        if action == 0 && state == 0 && params == 0 { if IGNORED == 0 { FIRST_IGNORED = j; } IGNORED = IGNORED + 1; return; }
+        if action != 0 && json.kind(action) != json.STRING { bad_trace(n); say("\"action\" must be a string, the name of an action of the spec"); end_bad(); }
+        if params != 0 && json.kind(params) != json.ARRAY && json.kind(params) != json.OBJECT { bad_trace(n); say("\"params\" must be an array, in the order of the action's parameters, or an object, by their names"); end_bad(); }
+        if params != 0 && action == 0 { bad_trace(n); say("\"params\" needs an \"action\""); end_bad(); }
+        if state != 0 && json.kind(state) != json.OBJECT { bad_trace(n); say("\"state\" must be a JSON object that gives variables their values"); end_bad(); }
+        let name: i64 = if action == 0 { 0 } else { json.a(action) };
+        if name != 0 { check_action(n, name, params); }
+        let vars: i64 = if state == 0 { 0 } else { grab(json.count(state) + 1) };
+        let mut i: i64 = 0;
+        while state != 0 && i < json.count(state) {
+            let s: i64 = json.key(state, i);
+            let mut v: i64 = 0;
+            while v < search.VARS && at(resolve.VARS, v) != s { v = v + 1; }
+            if v == search.VARS {
+                bad_trace(n); ch(34); say_name(s); say("\" is not a variable of "); say_name(resolve.MAIN_NAME); say(". Its variables are: ");
+                v = 0;
+                while v < search.VARS { if v > 0 { say(", "); } say_name(at(resolve.VARS, v)); v = v + 1; }
+                ch(46); end_bad();
+            }
+            let mut k: i64 = 0;
+            while k < i { if ld(vars + k * 8) == v { bad_trace(n); say("variable \""); say_name(s); say("\" is given twice in one observation"); end_bad(); } k = k + 1; }
+            st(vars + i * 8, v);
+            i = i + 1;
+        }
+        let o: i64 = grab(SEEN_BYTES / 8);
+        st(o, name); st(o + 8, params); st(o + 16, state); st(o + 24, vars); st(o + 32, j);
+        add(SEEN, o);
+    }
+}
+
+// The name of a parameter as the module has it. Those of an instance got fresh names, and a later one of the same name hides them.
+fn parameter(d: i64, i: i64) -> i64 {
+    let s: i64 = written(d, i);
+    let mut j: i64 = i + 1;
+    while j < ld(d + resolve.F_COUNT) { if written(d, j) == s { return -1; } j = j + 1; }
+    s
+}
+fn written(d: i64, i: i64) -> i64 {
+    // What the config puts in the place of I!Act has the parameters of Act, which are the last ones.
+    let o: i64 = resolve.replaced(d);
+    let k: i64 = i + ld(o + resolve.F_COUNT) - ld(d + resolve.F_COUNT);
+    let s: i64 = if k >= 0 { ld(ld(o + resolve.F_PARAMS) + k * 16) } else { ld(ld(d + resolve.F_PARAMS) + i * 16) };
+    lex.name_of(lex.name_text(s), lex.name_len(s))
+}
+fn has_parameter(d: i64, s: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < ld(d + resolve.F_COUNT) { if parameter(d, i) == s { return true; } i = i + 1; }
+    false
+}
+fn name_at(list: i64, i: i64) -> i64 { resolve.own_name(at(list, i)) }
+fn check_action(n: i64, s: i64, params: i64) {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(USED) && name_at(USED, i) != s { i = i + 2; }
+        if i >= cnt(USED) {
+            bad_trace(n); ch(34); say_name(s); say("\" is not an action of "); say_name(resolve.MAIN_NAME); say(". Its actions are: ");
+            i = 0;
+            while i < cnt(ACTIONS) {
+                // Two instances can have actions of one name.
+                let mut k: i64 = 0;
+                while name_at(ACTIONS, k) != name_at(ACTIONS, i) { k = k + 2; }
+                if k == i { if i > 0 { say(", "); } say_name(name_at(ACTIONS, i)); }
+                i = i + 2;
+            }
+            ch(46); end_bad();
+        }
+        if params == 0 || json.kind(params) != json.OBJECT { return; }
+        let mut k: i64 = 0;
+        while k < json.count(params) {
+            let p: i64 = json.key(params, k);
+            let mut found: bool = false;
+            i = 0;
+            while i < cnt(USED) { if name_at(USED, i) == s && has_parameter(at(USED, i), p) { found = true; } i = i + 2; }
+            i = 0;
+            while i < k { if json.key(params, i) == p { bad_trace(n); say("parameter \""); say_name(p); say("\" is given twice in one observation"); end_bad(); } i = i + 1; }
+            if !found { bad_trace(n); ch(34); say_name(p); say("\" is not a parameter of action "); say_name(s); end_bad(); }
+            k = k + 1;
+        }
+    }
+}
+
+// The JSON value that the params give argument i of the definition d, or 0.
+fn wanted(params: i64, d: i64, i: i64) -> i64 {
+    if params == 0 { return 0; }
+    if json.kind(params) == json.ARRAY { return if i < json.count(params) { json.item(params, i) } else { 0 }; }
+    json.member(params, parameter(d, i))
+}
+static mut ANY_PARAMS: bool = false;    // the params are left aside, to explain a mismatch
+fn argument_fits() -> i64 {
+    @unsafe {
+        let params: i64 = if ANY_PARAMS { 0 } else { params_of(NOW) };
+        if params == 0 { return if eval.FIT_VALUE == NONE { 0 } else { 1 }; }
+        if eval.FIT_AT < 0 {
+            if json.kind(params) == json.ARRAY { return if json.count(params) == eval.FIT_VALUE { 1 } else { 0 }; }
+            // Another action of the same name may have other parameters.
+            let mut k: i64 = 0;
+            while k < json.count(params) { if !has_parameter(eval.FIT_DEF, json.key(params, k)) { return 0; } k = k + 1; }
+            return 1;
+        }
+        let j: i64 = wanted(params, eval.FIT_DEF, eval.FIT_AT);
+        if eval.FIT_VALUE == NONE { return if j == 0 { 0 } else { 1 }; }
+        if j == 0 || json.matches(j, eval.FIT_VALUE) { 1 } else { 0 }
+    }
+}
+
+// Whether the action of observation NOW made the step that has just come about, when an argument had no value before. It may have one
+// now, when it has a prime. One that does not fit settles it, also when another one has no value.
+static mut AT: i64 = 0;
+static mut VALUE: i64 = 0;
+fn work_out() -> i64 { @unsafe { VALUE = eval.asked_value(AT); } 0 }
+fn is_named() -> bool {
+    @unsafe {
+        if eval.QUESTION == 0 { return true; }
+        let d: i64 = eval.question_of();
+        if d == 0 { eval.refuse_question(); }
+        let mut failed: i64 = -1;
+        let mut i: i64 = 0;
+        while i < eval.question_count() {
+            if eval.suits(d, i, NONE) {
+                AT = i;
+                if !link.attempt(work_out) { if failed < 0 { failed = i; } }
+                else if !eval.suits(d, i, VALUE) { return false; }
+            }
+            i = i + 1;
+        }
+        // The same error again, and now it counts.
+        if failed >= 0 { eval.asked_value(failed); }
+        true
+    }
+}
+fn show_value() -> i64 { @unsafe { VALUE = eval.tried_value(); } 0 }
+fn value_to_show() -> i64 { if link.attempt(show_value) { @unsafe { VALUE } } else { NONE } }
+
+// Whether the state of observation i fits a row of plain values.
+fn fits(i: i64, row: i64) -> bool {
+    let j: i64 = state_of(i);
+    if j == 0 { return true; }
+    let mut k: i64 = 0;
+    while k < json.count(j) { if !json.matches(json.field(j, k), ld(row + variable_of(i, k) * 8)) { return false; } k = k + 1; }
+    true
+}
+
+// ---------- the states the run may be in ----------
+
+// A place in a behaviour: [state, the place before it or -1, how it came about, the observation it belongs to, 1 when every state
+// up to here keeps the invariants]. Places are never taken away, so each one leads back to an initial state.
+static mut PLACES: i64 = 0;
+const PLACE: i64 = 5;
+const INITIAL: i64 = 0;
+const UNLOGGED: i64 = 1;
+const STEP: i64 = 2;
+const LOOK: i64 = 3;            // a second look at the state before it
+fn state_at(p: i64) -> i64 { @unsafe { at(PLACES, p * PLACE) } }
+fn before(p: i64) -> i64 { @unsafe { at(PLACES, p * PLACE + 1) } }
+fn how(p: i64) -> i64 { @unsafe { at(PLACES, p * PLACE + 2) } }
+fn seen_at(p: i64) -> i64 { @unsafe { at(PLACES, p * PLACE + 3) } }
+fn clean(p: i64) -> bool { @unsafe { at(PLACES, p * PLACE + 4) == 1 } }
+
+static mut HERE: i64 = 0;       // the places after an observation
+static mut NEW: i64 = 0;        // the places that are being found
+static mut STATES_NOW: i64 = 0; // how many states the places in NEW have
+static mut CLEAN_NOW: i64 = 0;  // how many of the places keep the invariants
+static mut ROUND: i64 = 0;
+static mut MARKED: i64 = 0;     // by state: the round in which it got a place, and the same for a clean one
+static mut BROKEN: i64 = 0;     // by state: 0 not known, 1 none, else what broken gives
+static mut FROM: i64 = 0;       // the place that is being expanded
+static mut START: i64 = 0;      // where the scratch memory begins
+
+fn begin_places() { @unsafe { NEW = arr(0); STATES_NOW = 0; CLEAN_NOW = 0; ROUND = ROUND + 1; } }
+fn row_of(s: i64) -> i64 { @unsafe { if at(search.SHAPES, s) != 0 { at(search.SHAPES, s) } else { search.stored(s) } } }
+
+// The invariants that a state breaks, as words with 60 bits each, or 0 when it keeps them all. The evaluator looks at that state afterwards.
+const BITS: i64 = 60;
+fn invariants() -> i64 { @unsafe { cnt(search.INVARIANTS) / 2 } }
+fn bit_words() -> i64 { invariants() / BITS + 1 }
+fn has_bit(words: i64, v: i64) -> bool { words != 0 && (ld(words + v / BITS * 8) >> (v % BITS)) & 1 == 1 }
+static mut WHICH: i64 = 0;
+fn try_invariant() -> i64 { @unsafe { VALUE = eval.eval(WHICH, 0); } 0 }
+// The same for a state that only behaviours reach that broke an invariant before. There an error is no part of the verdict.
+static mut LENIENT: bool = false;
+fn broken_there(s: i64) -> i64 { @unsafe { LENIENT = true; let r: i64 = broken(s); LENIENT = false; r } }
+fn broken(s: i64) -> i64 {
+    @unsafe {
+        while cnt(BROKEN) <= s { add(BROKEN, 0); }
+        if at(BROKEN, s) != 0 { return if at(BROKEN, s) == 1 { 0 } else { at(BROKEN, s) }; }
+        let mut words: i64 = 0;
+        let mut sure: bool = true;
+        let mut i: i64 = 0;
+        let area: i64 = eval.area();
+        eval.look_at(row_of(s), search.UNSET, 0);
+        while i < invariants() {
+            // As in TLC, the first one that is false settles it. The others are only looked at for the messages.
+            WHICH = at(search.INVARIANTS, 2 * i + 1);
+            let strict: bool = words == 0 && !LENIENT;
+            let v: i64 = if strict { eval.eval(WHICH, 0) } else if link.attempt(try_invariant) { VALUE } else { NONE };
+            // Then a behaviour that has kept them all so far still has to meet this error here.
+            if v != TRUE && v != FALSE && words == 0 { sure = false; }
+            if v != TRUE && v != FALSE && strict { value.failing(); say("The invariant "); say_name(at(search.INVARIANTS, 2 * i)); say(" is not a boolean expression."); value.failed(value.E_SPEC); }
+            if v == FALSE {
+                if words == 0 { words = grab(bit_words()); }
+                st(words + i / BITS * 8, ld(words + i / BITS * 8) | 1 << (i % BITS));
+            }
+            i = i + 1;
+        }
+        eval.area_back(area);
+        if sure { put(BROKEN, s, if words == 0 { 1 } else { words }); }
+        words
+    }
+}
+
+fn add_place(s: i64, from: i64, way: i64) {
+    @unsafe {
+        while cnt(MARKED) <= 2 * s + 1 { add(MARKED, 0); }
+        let met: bool = at(MARKED, 2 * s) == ROUND;
+        if met && at(MARKED, 2 * s + 1) == ROUND { return; }
+        let good: bool = (from < 0 || clean(from)) && broken(s) == 0;
+        if met && !good { return; }
+        if !met { STATES_NOW = STATES_NOW + 1; put(MARKED, 2 * s, ROUND); }
+        if good { CLEAN_NOW = CLEAN_NOW + 1; put(MARKED, 2 * s + 1, ROUND); }
+        add(NEW, cnt(PLACES) / PLACE);
+        add(PLACES, s); add(PLACES, from); add(PLACES, way); add(PLACES, NOW); add(PLACES, if good { 1 } else { 0 });
+        if STATES_NOW > MOST { over_the_limit(); }
+    }
+}
+
+// What the evaluator does with the states that it makes.
+static mut INTO: i64 = 0;
+const TO_FITTING: i64 = 0;      // those that fit observation NOW get a place
+const TO_ALL: i64 = 1;          // every one gets a place
+const TO_LIST: i64 = 2;         // they go into EDGES
+static mut EDGES: i64 = 0;
+static mut EDGES_OF: i64 = 0;   // by state: where its successors begin in EDGES + 1, or 0. Their number stands first.
+
+fn half_made(what: &str) {
+    value.failing();
+    say(what);
+    @unsafe {
+        let row: i64 = if search.LEVEL == 0 { search.ROW } else { search.NEXT };
+        let mut i: i64 = 0;
+        let mut first: bool = true;
+        while i < search.VARS { if ld(row + i * 8) == NONE { if !first { say(", "); } first = false; say_name(at(resolve.VARS, i)); } i = i + 1; }
+    }
+    ch(46);
+    value.failed(value.E_SPEC);
+}
+
+fn arrived() -> i64 {
+    @unsafe {
+        let area: i64 = eval.area();
+        let initial: i64 = eval.initial();
+        let state: i64 = eval.state();
+        if search.unfinished() { half_made(if search.LEVEL == 0 { "The initial predicate gives no value to: " } else { "The next-state action gives no value to: " }); }
+        let mut good: bool = search.accepted() && (INTO != TO_FITTING || fits(NOW, search.PLAIN));
+        if good && eval.QUESTION != 0 { search.evaluator_back(area, initial, state); good = is_named(); }
+        if good {
+            search.insert(0);
+            if INTO == TO_LIST { add(EDGES, search.PLACE); }
+            else { add_place(search.PLACE, FROM, if search.LEVEL == 0 { INITIAL } else { STEP }); }
+        }
+        search.evaluator_back(area, initial, state);
+    }
+    0
+}
+
+// Makes the evaluator ready for the steps from state s.
+fn stand_on(s: i64) {
+    @unsafe {
+        search.LEVEL = 1;
+        search.HEAD = s;
+        search.copy(row_of(s), search.ROW);
+        search.clear(search.NEXT);
+        eval.area_back(START);
+        eval.look_at(search.ROW, search.NEXT, 0);
+    }
+}
+
+// Where the successors of s are in EDGES. They are worked out once.
+fn successors(s: i64) -> i64 {
+    @unsafe {
+        while cnt(EDGES_OF) <= s { add(EDGES_OF, 0); }
+        if at(EDGES_OF, s) != 0 { return at(EDGES_OF, s) - 1; }
+        let place: i64 = cnt(EDGES);
+        add(EDGES, 0);
+        if search.ACTION != 0 {
+            INTO = TO_LIST;
+            stand_on(s);
+            eval.run(search.ACTION, 0);
+        }
+        put(EDGES, place, cnt(EDGES) - place - 1);
+        put(EDGES_OF, s, place + 1);
+        place
+    }
+}
+
+// Goes on with up to HIDDEN unlogged steps from the places in HERE.
+fn unlogged() {
+    @unsafe {
+        if HIDDEN == 0 { return; }
+        let from: i64 = HERE;
+        begin_places();
+        // The places so far belong to this round too.
+        let mut i: i64 = 0;
+        while i < cnt(from) {
+            let p: i64 = at(from, i);
+            let s: i64 = state_at(p);
+            while cnt(MARKED) <= 2 * s + 1 { add(MARKED, 0); }
+            if at(MARKED, 2 * s) != ROUND { STATES_NOW = STATES_NOW + 1; put(MARKED, 2 * s, ROUND); }
+            if clean(p) { put(MARKED, 2 * s + 1, ROUND); CLEAN_NOW = CLEAN_NOW + 1; }
+            add(NEW, p);
+            i = i + 1;
+        }
+        let mut done: i64 = 0;
+        let mut round: i64 = 0;
+        while round < HIDDEN && done < cnt(NEW) {
+            let last: i64 = cnt(NEW);
+            while done < last {
+                let p: i64 = at(NEW, done);
+                let e: i64 = successors(state_at(p));
+                let n: i64 = at(EDGES, e);
+                let mut k: i64 = 1;
+                while k <= n { add_place(at(EDGES, e + k), p, UNLOGGED); k = k + 1; }
+                done = done + 1;
+            }
+            round = round + 1;
+        }
+        HERE = NEW;
+    }
+}
+
+// The places that fit observation NOW, from the places in HERE. step: a step leads to it.
+fn observe(step: bool) {
+    @unsafe {
+        let from: i64 = HERE;
+        begin_places();
+        let mut i: i64 = 0;
+        while i < cnt(from) {
+            let p: i64 = at(from, i);
+            let s: i64 = state_at(p);
+            if (!step || STUTTER && action_of(NOW) == 0) && fits(NOW, search.stored(s)) { add_place(s, p, LOOK); }
+            if step && action_of(NOW) != 0 {
+                if search.ACTION != 0 { INTO = TO_FITTING; FROM = p; stand_on(s); eval.run_by(search.ACTION, action_of(NOW)); }
+            } else if step {
+                let e: i64 = successors(s);
+                let n: i64 = at(EDGES, e);
+                let mut k: i64 = 1;
+                while k <= n { let t: i64 = at(EDGES, e + k); if fits(NOW, search.stored(t)) { add_place(t, p, STEP); } k = k + 1; }
+            }
+            i = i + 1;
+        }
+    }
+}
+
+static mut STATUS: i64 = 0;     // of the result that is being written
+static mut MATCHED: i64 = 0;    // how many observations fit
+static mut CANDIDATES: i64 = 0; // how many states the run may be in after them
+static mut NOTES: i64 = 0;      // [invariant, observation, how many states break it, of how many]
+
+// Called by the search in the place of its engine, when the config has been read and the assumptions hold. It never returns.
+fn check() -> i64 {
+    @unsafe {
+        // The search has just said that it computes the initial states.
+        mem.out_cut(mem.out_len() - str_len("Computing initial states...\n"));
+        value.FAIL_START = failure_begins;
+        value.FAIL_HOOK = failure;
+        eval.FITS = argument_fits;
+        let mut u: i64 = 0;
+        while u < cnt(UNUSED) {
+            if resolve.named(at(UNUSED, u)) == 0 { say("Error: "); say_name(at(UNUSED, u)); say(" is specified in the configuration file\nbut not defined in the specification.\n"); STATUS = 151; quit(151); }
+            u = u + 1;
+        }
+        ACTIONS = arr(0); USED = arr(0);
+        if search.ACTION != 0 { ACTIONS = eval.actions_in(search.ACTION, false); USED = eval.actions_in(search.ACTION, true); }
+        link.ready();
+        eval.VALUE_TRIED = value_to_show;
+        eval.TRYING_VALUES = true;
+        read_trace();
+        PLACES = arr(0); MARKED = arr(0); BROKEN = arr(0); EDGES = arr(0); EDGES_OF = arr(0); NOTES = arr(0);
+        START = eval.area();
+        eval.EMIT = arrived;
+        NOW = 0;
+        let looks: bool = action_of(0) == 0;
+        FROM = -1;
+        INTO = if looks && HIDDEN == 0 { TO_FITTING } else { TO_ALL };
+        search.LEVEL = 0;
+        begin_places();
+        if cnt(search.INITS) > 0 { eval.look_at(search.ROW, search.UNSET, 1); eval.run_all(search.INITS); }
+        while NOW < many() {
+            if NOW > 0 || !looks || HIDDEN > 0 {
+                HERE = NEW;
+                unlogged();
+                observe(NOW > 0 || !looks);
+            }
+            if cnt(NEW) == 0 { mismatch(); }
+            MATCHED = NOW + 1; CANDIDATES = STATES_NOW;
+            if CLEAN_NOW == 0 { violated(); }
+            if CLEAN_NOW < cnt(NEW) || cnt(search.INVARIANTS) > 0 { take_notes(); }
+            if JSON { drop_output(); }
+            NOW = NOW + 1;
+        }
+        conforms();
+    }
+    0
+}
+
+// ---------- results ----------
+
+static mut OUTPUT: i64 = 0;     // with -json: how much of the output is the result
+fn drop_output() { @unsafe { mem.out_cut(OUTPUT); } }
+
+// A message is written as "Error: ..." or, with -json, kept for as_json.
+static mut MESSAGE_AT: i64 = 0;
+static mut MESSAGE: i64 = 0;    // [address, length]
+fn begin_message() { @unsafe { if JSON { drop_output(); } else { say("Error: "); } mem.hold(); MESSAGE_AT = mem.out_len(); } }
+fn end_message() {
+    @unsafe {
+        MESSAGE = taken(MESSAGE_AT);
+        if !JSON { say_text(MESSAGE); ch(10); }
+        mem.release();
+    }
+}
+// Takes the output from m on away. Returns [address, length].
+fn taken(m: i64) -> i64 {
+    let n: i64 = mem.out_len() - m;
+    let t: i64 = grab(2);
+    st(t, grab(n / 8 + 1)); st(t + 8, n);
+    let mut i: i64 = 0;
+    while i < n { mem.stb(ld(t) + i, mem.out_byte(m + i)); i = i + 1; }
+    mem.out_cut(m);
+    t
+}
+fn say_text(t: i64) { let mut i: i64 = 0; while i < ld(t + 8) { ch(mem.ldb(ld(t) + i)); i = i + 1; } }
+
+fn finish(code: i64) {
+    @unsafe {
+        STATUS = code;
+        if !JSON && (code != 21 || many() == 0) { say_left_out(); }
+        if !JSON && (code == 0 || code == 12 || code == 20) && cnt(NOT_CHECKED) > 0 {
+            say(if cnt(NOT_CHECKED) == 1 { "Not checked: PROPERTY " } else { "Not checked: PROPERTIES " });
+            let mut i: i64 = 0;
+            while i < cnt(NOT_CHECKED) { if i > 0 { say(", "); } say_name(at(NOT_CHECKED, i)); i = i + 1; }
+            ch(10);
+        }
+    }
+    quit(code);
+}
+// How many entries of the log say nothing. A program that calls "action" by another name would get no other sign of it.
+fn say_left_out() {
+    @unsafe {
+        if IGNORED == 0 { return; }
+        plural_of(IGNORED, "entry", "entries"); say(" of the trace left out for having neither an \"action\" nor a \"state\"; the first one, at line "); num(json.line(FIRST_IGNORED)); say(", has ");
+        let n: i64 = json.count(FIRST_IGNORED);
+        if n == 0 { say("no keys"); } else { say(if n == 1 { "the key " } else { "the keys " }); }
+        let mut i: i64 = 0;
+        while i < n { if i > 0 { say(", "); } let m: i64 = mem.hold(); say_name(json.key(FIRST_IGNORED, i)); json.quote_from(m); mem.release(); i = i + 1; }
+        say(".\n");
+    }
+}
+
+fn plural_of(n: i64, one: &str, more: &str) { num(n); ch(32); say(if n == 1 { one } else { more }); }
+fn plural(n: i64, one: &str) { num(n); ch(32); say(one); if n != 1 { ch(115); } }
+
+fn conforms() {
+    @unsafe {
+        say("Trace conforms: "); plural(many(), "observation"); say(" matched; the recorded run is a behaviour of "); say_name(resolve.MAIN_NAME); say(".\n");
+        if CANDIDATES > 1 { num(CANDIDATES); say(" states of the spec fit the whole trace.\n"); }
+        say_notes();
+        if BEHAVIOR && !JSON {
+            say("\nOne behaviour of the spec that fits the trace:\n");
+            show_path(best());
+        }
+        finish(0);
+    }
+}
+
+// A place that the run may be at now, one that keeps the invariants if there is one.
+fn best() -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(NEW) { if clean(at(NEW, i)) { return at(NEW, i); } i = i + 1; }
+        at(NEW, 0)
+    }
+}
+
+// Remembers each invariant that some states after this observation break, the first time.
+fn take_notes() {
+    @unsafe {
+        let mut some: i64 = 0;
+        let mut i: i64 = 0;
+        while i < cnt(NEW) {
+            let words: i64 = broken_there(state_at(at(NEW, i)));
+            if words != 0 {
+                if some == 0 { some = grab(bit_words()); }
+                let mut w: i64 = 0;
+                while w < bit_words() { st(some + w * 8, ld(some + w * 8) | ld(words + w * 8)); w = w + 1; }
+            }
+            i = i + 1;
+        }
+        let mut v: i64 = 0;
+        while some != 0 && v < invariants() {
+            if has_bit(some, v) {
+                let mut known: bool = false;
+                i = 0;
+                while i < cnt(NOTES) { known = known || at(NOTES, i) == v; i = i + 4; }
+                if !known {
+                    let mut n: i64 = 0;
+                    begin_count();
+                    i = 0;
+                    while i < cnt(NEW) { let s: i64 = state_at(at(NEW, i)); if first_time(s) && has_bit(broken_there(s), v) { n = n + 1; } i = i + 1; }
+                    add(NOTES, v); add(NOTES, NOW); add(NOTES, n); add(NOTES, STATES_NOW);
+                }
+            }
+            v = v + 1;
+        }
+    }
+}
+fn begin_count() { @unsafe { ROUND = ROUND + 1; } }
+fn first_time(s: i64) -> bool { @unsafe { if at(MARKED, 2 * s) == ROUND { return false; } put(MARKED, 2 * s, ROUND); true } }
+
+fn say_notes() {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(NOTES) {
+            say("Note: Invariant "); say_name(at(search.INVARIANTS, 2 * at(NOTES, i))); say(" is violated in "); num(at(NOTES, i + 2)); say(" of the ");
+            num(at(NOTES, i + 3)); say(" states that fit the trace up to line "); num(line_of(at(NOTES, i + 1)));
+            say(". The trace does not say which of them the system was in; model-check the spec.\n");
+            i = i + 4;
+        }
+    }
+}
+
+// Every behaviour that fits breaks an invariant.
+static mut VIOLATED: i64 = 0;
+fn violated() {
+    @unsafe {
+        STATUS = 12;
+        // The first invariant that fails in every state.
+        let mut v: i64 = 0;
+        let mut everywhere: bool = false;
+        while v < invariants() && !everywhere {
+            let mut i: i64 = 0;
+            while i < cnt(NEW) && has_bit(broken_there(state_at(at(NEW, i))), v) { i = i + 1; }
+            everywhere = i == cnt(NEW);
+            if !everywhere { v = v + 1; }
+        }
+        // Where there is none, the behaviour that is shown says which one it breaks.
+        if !everywhere {
+            let mut p: i64 = at(NEW, 0);
+            while p >= 0 {
+                if broken_there(state_at(p)) != 0 { v = 0; while !has_bit(broken_there(state_at(p)), v) { v = v + 1; } }
+                p = before(p);
+            }
+        }
+        VIOLATED = at(search.INVARIANTS, 2 * v);
+        begin_message();
+        if everywhere { say("Invariant "); say_name(VIOLATED); say(" is violated by the recorded behaviour at line "); num(line_of(NOW)); ch(46); }
+        else {
+            say("Every behaviour of the spec that fits the trace up to line "); num(line_of(NOW));
+            say(" violates an invariant. The one that is shown violates "); say_name(VIOLATED); ch(46);
+        }
+        end_message();
+        if !JSON {
+            say("The trace is a behaviour of the spec up to there, so the spec itself allows this. Model checking finds it too: fix the model or the invariant first.\n");
+            say_notes();
+            say("\nThe behaviour up to this point is:\n");
+            show_path(at(NEW, 0));
+        }
+        finish(12);
+    }
+}
+
+fn over_the_limit() {
+    @unsafe {
+        begin_message();
+        say("More than "); num(MOST); say(" states of the spec fit the trace at line "); num(line_of(NOW)); say("; the check stopped without a verdict.");
+        end_message();
+        if !JSON { say("Hint: log more variables, name the action in each observation, or use a smaller -hidden. -limit N raises the limit.\n"); }
+        finish(22);
+    }
+}
+
+// ---------- errors ----------
+
+static mut EXPLAINING: i64 = 0; // 0, or 1 + the length of the output when an error comes up while a mismatch is explained
+fn failure_begins() -> i64 { begin_message(); 0 }
+fn failure() -> i64 {
+    @unsafe {
+        let class: i64 = value.FAIL_CLASS;
+        // The verdict stands. Only the rest of the explanation is missing.
+        if EXPLAINING > 0 { mem.out_cut(EXPLAINING - 1); explained(); }
+        end_message();
+        if !JSON && many() > 0 && NOW < many() { say("This came up while the observation at line "); num(line_of(NOW)); say(" was matched.\n"); }
+        finish(if class == value.E_UNSUPPORTED { 75 } else { 255 });
+    }
+    0
+}
+
+// ---------- behaviours ----------
+
+static mut GOAL: i64 = 0;       // the state that a step has to lead to
+static mut MET: bool = false;
+static mut MADE_BY: i64 = 0;    // the text of the action that leads there
+fn is_goal() -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < search.VARS { let v: i64 = ld(search.NEXT + i * 8); if v == NONE || plain(v) != ld(search.stored(GOAL) + i * 8) { return 0; } i = i + 1; }
+        if eval.QUESTION != 0 && (eval.question_of() == 0 || !is_named()) { return 0; }
+        MET = true;
+        // Now, because an argument may have a prime.
+        let m: i64 = mem.hold();
+        eval.show_part();
+        MADE_BY = taken(m);
+        mem.release();
+        eval.stop();
+    }
+    0
+}
+// Finds the action that leads to place p again, for show_part.
+fn step_again(p: i64) {
+    @unsafe {
+        eval.EMIT = is_goal;
+        GOAL = state_at(p);
+        MET = false;
+        NOW = seen_at(p);
+        stand_on(state_at(before(p)));
+        eval.no_part();
+        if how(p) == STEP && action_of(NOW) != 0 { eval.run_by(search.ACTION, action_of(NOW)); } else { eval.run_parts(search.ACTION, 0); }
+    }
+}
+
+fn path_to(p: i64) -> i64 {
+    let list: i64 = arr(0);
+    let mut x: i64 = p;
+    while x >= 0 { add(list, x); x = before(x); }
+    list
+}
+
+fn show_path(p: i64) {
+    @unsafe {
+        let now: i64 = NOW;
+        let list: i64 = path_to(p);
+        let mut shown: i64 = 0;
+        let mut i: i64 = cnt(list) - 1;
+        while i >= 0 {
+            let x: i64 = at(list, i);
+            i = i - 1;
+            if how(x) == LOOK { continue; }
+            shown = shown + 1;
+            say("State "); num(shown); say(": ");
+            if how(x) == INITIAL { say("<Initial predicate>"); } else { step_again(x); if MET { say_text(MADE_BY); } else { say("<Action>"); } }
+            // Which lines of the trace belong to it
+            let mut y: i64 = i;
+            let logged: bool = how(x) == STEP || how(x) == INITIAL && HIDDEN == 0 && action_of(0) == 0;
+            if logged { say(" (line "); num(line_of(seen_at(x))); }
+            let mut many_lines: bool = logged;
+            while y >= 0 && how(at(list, y)) == LOOK {
+                say(if many_lines { ", " } else { " (line " }); num(line_of(seen_at(at(list, y)))); many_lines = true;
+                y = y - 1;
+            }
+            say(if many_lines { ")\n" } else { " (not logged)\n" });
+            let mut v: i64 = 0;
+            while v < search.VARS {
+                if search.VARS > 1 { say("/\\ "); }
+                say_name(at(resolve.VARS, v)); say(" = "); value.show_wide(ld(search.stored(state_at(x)) + v * 8)); ch(10);
+                v = v + 1;
+            }
+            ch(10);
+        }
+        NOW = now;
+        eval.EMIT = arrived;
+    }
+}
+
+// ---------- why a trace does not conform ----------
+
+// Steps from the states in HERE: [the state before, the text of the action, values..., how many observed variables do not fit].
+static mut TRIED: i64 = 0;
+static mut TRIED_FROM: i64 = 0;
+const MOST_TRIED: i64 = 2000;
+fn tried_words() -> i64 { @unsafe { search.VARS + 3 } }
+fn many_tried() -> i64 { @unsafe { cnt(TRIED) / tried_words() } }
+fn tried_row(i: i64) -> i64 { @unsafe { ld(TRIED) + (i * tried_words() + 2) * 8 } }
+fn misses(i: i64) -> i64 { @unsafe { at(TRIED, (i + 1) * tried_words() - 1) } }
+fn tried_text(i: i64) -> i64 { @unsafe { at(TRIED, i * tried_words() + 1) } }
+
+fn named_again(area: i64, initial: i64, state: i64) -> bool { search.evaluator_back(area, initial, state); is_named() }
+fn try_out() -> i64 {
+    @unsafe {
+        if search.unfinished() { return 0; }
+        let area: i64 = eval.area(); let initial: i64 = eval.initial(); let state: i64 = eval.state();
+        // A step that may be one of the action or not is no example of it.
+        if search.accepted() && (eval.QUESTION == 0 || eval.question_of() != 0 && (ANY_PARAMS || named_again(area, initial, state))) {
+            // Without the place in the module, which starts after "<Name(1, 2)".
+            let m: i64 = mem.hold();
+            eval.show_name();
+            let text: i64 = taken(m);
+            mem.release();
+            add(TRIED, TRIED_FROM); add(TRIED, text);
+            let mut i: i64 = 0;
+            while i < search.VARS { add(TRIED, ld(search.PLAIN + i * 8)); i = i + 1; }
+            let mut n: i64 = 0;
+            let j: i64 = state_of(NOW);
+            i = 0;
+            while j != 0 && i < json.count(j) { if !json.matches(json.field(j, i), ld(search.PLAIN + variable_of(NOW, i) * 8)) { n = n + 1; } i = i + 1; }
+            add(TRIED, n);
+        }
+        search.evaluator_back(area, initial, state);
+        if many_tried() >= MOST_TRIED { eval.stop(); }
+    }
+    0
+}
+
+// Tries steps from the states before the observation: those of its action, or all.
+fn try_steps(named: bool, any_params: bool) {
+    @unsafe {
+        TRIED = arr(0);
+        ANY_PARAMS = any_params;
+        eval.EMIT = try_out;
+        let mut i: i64 = 0;
+        while i < cnt(HERE) && i < 200 && many_tried() < MOST_TRIED {
+            TRIED_FROM = state_at(at(HERE, i));
+            stand_on(TRIED_FROM);
+            eval.no_part();
+            if named { eval.run_by(search.ACTION, action_of(NOW)); } else { eval.run_parts(search.ACTION, 0); }
+            i = i + 1;
+        }
+        ANY_PARAMS = false;
+    }
+}
+
+fn say_raw(j: i64) {
+    let mut p: i64 = json.start(j);
+    while p < json.end(j) && p < json.start(j) + 400 { let c: i64 = mem.ldb(p); ch(if c < 32 { 32 } else { c }); p = p + 1; }
+    if p < json.end(j) { say(" ..."); }
+}
+
+// How the observed variables of a row differ from the trace. With -json as a list of objects.
+fn say_differences(row: i64) {
+    @unsafe {
+        let j: i64 = state_of(NOW);
+        let mut first: bool = true;
+        let mut i: i64 = 0;
+        while j != 0 && i < json.count(j) {
+            let v: i64 = ld(row + variable_of(NOW, i) * 8);
+            if !json.matches(json.field(j, i), v) {
+                if JSON {
+                    if !first { ch(44); }
+                    say("{\"var\":"); let m: i64 = mem.out_len(); say_name(json.key(j, i)); json.quote_from(m);
+                    say(",\"spec\":"); let q: i64 = mem.out_len(); value.show(v); json.quote_from(q);
+                    say(",\"trace\":"); say_raw_whole(json.field(j, i)); ch(125);
+                } else {
+                    say("    "); say_name(json.key(j, i)); say(" is "); say_short(v); say(" in the spec, "); say_raw(json.field(j, i)); say(" in the trace\n");
+                }
+                first = false;
+            }
+            i = i + 1;
+        }
+    }
+}
+fn say_raw_whole(j: i64) { let mut p: i64 = json.start(j); while p < json.end(j) { ch(mem.ldb(p)); p = p + 1; } }
+fn say_short(v: i64) {
+    let m: i64 = mem.hold();
+    value.show(v);
+    if mem.out_len() - m > 400 { mem.out_cut(m + 400); say(" ..."); }
+    mem.release();
+}
+
+fn same_step(i: i64, k: i64) -> bool {
+    @unsafe {
+        let a: i64 = tried_text(i); let b: i64 = tried_text(k);
+        if ld(a + 8) != ld(b + 8) { return false; }
+        let mut c: i64 = 0;
+        while c < ld(a + 8) { if mem.ldb(ld(a) + c) != mem.ldb(ld(b) + c) { return false; } c = c + 1; }
+        let j: i64 = state_of(NOW);
+        c = 0;
+        while j != 0 && c < json.count(j) { let v: i64 = variable_of(NOW, c) * 8; if ld(tried_row(i) + v) != ld(tried_row(k) + v) { return false; } c = c + 1; }
+        true
+    }
+}
+
+// The steps that were tried, those that come nearest first, each once.
+fn say_nearest(most: i64) {
+    @unsafe {
+        let shown: i64 = arr(0);
+        let mut n: i64 = 0;
+        while n <= (if state_of(NOW) == 0 { 0 } else { json.count(state_of(NOW)) }) && cnt(shown) < most {
+            let mut i: i64 = 0;
+            while i < many_tried() && cnt(shown) < most {
+                if misses(i) == n {
+                    let mut k: i64 = 0;
+                    while k < cnt(shown) && !same_step(i, at(shown, k)) { k = k + 1; }
+                    if k == cnt(shown) {
+                        if JSON {
+                            if k > 0 { ch(44); }
+                            say("{\"action\":"); let m: i64 = mem.out_len(); say_text(tried_text(i)); json.quote_from(m); say(",\"differs\":["); say_differences(tried_row(i)); say("]}");
+                        } else {
+                            say("  "); say_text(tried_text(i)); say(if n == 0 { ": gives the observed values\n" } else { ":\n" }); say_differences(tried_row(i));
+                        }
+                        add(shown, i);
+                    }
+                }
+                i = i + 1;
+            }
+            n = n + 1;
+        }
+    }
+}
+
+static mut NEAREST: i64 = 0;    // with -json: the text of the list, or 0
+fn explained() {
+    @unsafe { EXPLAINING = 0; }
+    finish(20);
+}
+fn mismatch() {
+    @unsafe {
+        STATUS = 20;
+        let n: i64 = NOW;
+        begin_message();
+        say("Trace does not conform to "); say_name(resolve.MAIN_NAME); say(": line "); num(line_of(n)); say(" (observation "); num(n + 1); say(" of "); num(many());
+        say(") cannot be matched.");
+        end_message();
+        if !JSON {
+            say("\n  line "); num(line_of(n)); say(": "); say_raw(ld(at(SEEN, n) + 32));
+            if n > 0 { say("\n  last matched: line "); num(line_of(n - 1)); say(" ("); plural(CANDIDATES, "state"); say(" of the spec fit the trace up to there)"); }
+            say("\n\n");
+        }
+        // From here on an error must not change the verdict.
+        mem.hold();
+        EXPLAINING = 1 + mem.out_len();
+        if n == 0 && action_of(0) == 0 {
+            if !JSON {
+                say("No initial state of the spec"); say(if HIDDEN > 0 { ", and no state a few steps after one," } else { "" }); say(" has the observed values.\n");
+                explain_initial();
+            }
+            explained();
+        }
+        let named: bool = action_of(n) != 0;
+        if named {
+            try_steps(true, false);
+            if many_tried() == 0 && params_of(n) != 0 {
+                try_steps(true, true);
+                if many_tried() > 0 && !JSON { say_name(action_of(n)); say(" cannot happen here with these parameters. The spec allows:\n"); say_names(8); say_bounds(); explained(); }
+            }
+        }
+        if named && many_tried() > 0 {
+            if !JSON { say_name(action_of(n)); say(" can happen here, but it does not give the observed values. Closest steps the spec allows:\n"); }
+        } else {
+            if named && !JSON { say_name(action_of(n)); say(" cannot happen here.\n"); }
+            if search.ACTION != 0 { try_steps(false, false); }
+            if !JSON { say(if many_tried() == 0 { "The spec allows no step here.\n" } else if named { "Closest steps the spec allows, all by other actions:\n" } else { "No step gives the observed values. Closest steps the spec allows:\n" }); }
+        }
+        if JSON { let m: i64 = mem.out_len(); say_nearest(5); NEAREST = taken(m); explained(); }
+        say_nearest(5);
+        say_bounds();
+        explained();
+    }
+}
+
+// The actions of the steps that were tried, each once.
+fn say_names(most: i64) {
+    @unsafe {
+        let shown: i64 = arr(0);
+        let mut i: i64 = 0;
+        while i < many_tried() {
+            let t: i64 = tried_text(i);
+            let mut k: i64 = 0;
+            while k < cnt(shown) {
+                let u: i64 = at(shown, k);
+                let mut c: i64 = 0;
+                while c < ld(t + 8) && ld(t + 8) == ld(u + 8) && mem.ldb(ld(t) + c) == mem.ldb(ld(u) + c) { c = c + 1; }
+                if c == ld(t + 8) { break; }
+                k = k + 1;
+            }
+            if k == cnt(shown) { add(shown, t); if k < most { say("  "); say_text(t); ch(10); } }
+            i = i + 1;
+        }
+        if cnt(shown) > most { say("  ... and "); num(cnt(shown) - most); say(" more\n"); }
+    }
+}
+
+// Whether the observation fits when the constraints are left out.
+fn say_bounds() {
+    @unsafe {
+        if cnt(search.CONSTRAINTS) + cnt(search.ACTION_CONSTRAINTS) == 0 { return; }
+        search.CONSTRAINTS = arr(0); search.ACTION_CONSTRAINTS = arr(0);
+        try_steps(action_of(NOW) != 0, false);
+        let mut i: i64 = 0;
+        while i < many_tried() {
+            if misses(i) == 0 { say("Hint: "); say_text(tried_text(i)); say(" fits, but it breaks a CONSTRAINT or ACTION_CONSTRAINT of the configuration. -noconstraints leaves them out.\n"); return; }
+            i = i + 1;
+        }
+    }
+}
+
+static mut NEAR_ROW: i64 = 0; static mut NEAR: i64 = 0;
+fn near_initial() -> i64 {
+    @unsafe {
+        let area: i64 = eval.area(); let initial: i64 = eval.initial(); let state: i64 = eval.state();
+        if !search.unfinished() && search.accepted() {
+            let j: i64 = state_of(NOW);
+            let mut n: i64 = 0;
+            let mut i: i64 = 0;
+            while i < json.count(j) { if !json.matches(json.field(j, i), ld(search.PLAIN + variable_of(NOW, i) * 8)) { n = n + 1; } i = i + 1; }
+            if NEAR_ROW == 0 || n < NEAR { if NEAR_ROW == 0 { NEAR_ROW = grab(search.VARS); } NEAR = n; search.copy(search.PLAIN, NEAR_ROW); }
+        }
+        search.evaluator_back(area, initial, state);
+    }
+    0
+}
+fn explain_initial() {
+    @unsafe {
+        eval.EMIT = near_initial;
+        search.LEVEL = 0;
+        search.clear(search.ROW);
+        eval.area_back(START);
+        eval.look_at(search.ROW, search.UNSET, 1);
+        eval.run_all(search.INITS);
+        if NEAR_ROW != 0 { say("The initial state that comes nearest:\n"); say_differences(NEAR_ROW); }
+    }
+}
+
+// ---------- one JSON object ----------
+
+static mut ASSUMED: bool = false;
+// Where a text goes on after its first "Error: ", or 0.
+fn after_error(t: i64) -> i64 {
+    let e: i64 = mem.keep("Error: ");
+    let mut i: i64 = 0;
+    while i + 7 <= ld(t + 8) {
+        let mut k: i64 = 0;
+        while k < 7 && mem.ldb(ld(t) + i + k) == mem.ldb(e + k) { k = k + 1; }
+        if k == 7 { return i + 7; }
+        i = i + 1;
+    }
+    0
+}
+fn as_json() -> i64 {
+    @unsafe {
+        // What stopped the check before it had a result is still in the output.
+        if MESSAGE == 0 && STATUS != 0 || SEEN == 0 || many() > 0 && MATCHED == 0 && MESSAGE == 0 {
+            let all: i64 = taken(0);
+            let mut from: i64 = after_error(all);
+            // "Assumption line 5 ... is false."
+            ASSUMED = MESSAGE == 0 && from > 0 && mem.ldb(ld(all) + from) == 65 && mem.ldb(ld(all) + from + 1) == 115;
+            while from < ld(all + 8) && mem.ldb(ld(all) + from) <= 32 { from = from + 1; }
+            let mut to: i64 = ld(all + 8);
+            while to > from && mem.ldb(ld(all) + to - 1) <= 32 { to = to - 1; }
+            MESSAGE = grab(2); st(MESSAGE, ld(all) + from); st(MESSAGE + 8, to - from);
+            if STATUS == 0 { STATUS = 1; }
+        }
+        mem.out_cut(0);
+        say("{\"status\":\"");
+        say(if STATUS == 0 { "conforms" } else if STATUS == 20 { "mismatch" } else if STATUS == 12 { "invariant" } else if STATUS == 21 { "trace-error" } else if STATUS == 22 { "limit" } else if ASSUMED { "assumption" } else if SEEN == 0 { "setup-error" } else { "error" });
+        ch(34);
+        if MESSAGE != 0 && STATUS != 0 { say(",\"message\":"); let m: i64 = mem.out_len(); say_text(MESSAGE); json.quote_from(m); }
+        if STATUS == 12 { say(",\"name\":"); let m: i64 = mem.out_len(); say_name(VIOLATED); json.quote_from(m); }
+        if STATUS == 21 && BAD_LINE > 0 { say(",\"line\":"); num(BAD_LINE); }
+        if STATUS == 20 || STATUS == 12 || STATUS == 22 { say(",\"line\":"); num(line_of(NOW)); }
+        say(",\"observations\":"); num(if SEEN == 0 { 0 } else { many() }); say(",\"ignored\":"); num(IGNORED); json_not_checked(); say(",\"matched\":"); num(MATCHED);
+        say(",\"candidates\":"); num(CANDIDATES); say(",\"lastMatched\":");
+        if MATCHED == 0 { say("null"); }
+        else { say("{\"index\":"); num(MATCHED); say(",\"line\":"); num(line_of(MATCHED - 1)); say(",\"candidates\":"); num(CANDIDATES); ch(125); }
+        if STATUS == 20 {
+            say(",\"failed\":{\"index\":"); num(NOW + 1); say(",\"line\":"); num(line_of(NOW)); say(",\"observation\":"); say_raw_whole(ld(at(SEEN, NOW) + 32)); ch(125);
+            if NEAREST != 0 { say(",\"nearest\":["); say_text(NEAREST); ch(93); }
+        }
+        if (STATUS == 0 || STATUS == 12) && cnt(NOTES) > 0 { say(",\"notes\":"); let m: i64 = mem.out_len(); say_notes(); json.quote_from(m); }
+        if STATUS == 12 || STATUS == 0 && BEHAVIOR { json_path(if STATUS == 12 { at(NEW, 0) } else { best() }); }
+        say("}\n");
+    }
+    0
+}
+
+fn json_not_checked() {
+    @unsafe {
+        if NOT_CHECKED == 0 || cnt(NOT_CHECKED) == 0 { return; }
+        say(",\"notChecked\":[");
+        let mut i: i64 = 0;
+        while i < cnt(NOT_CHECKED) { if i > 0 { ch(44); } let m: i64 = mem.out_len(); say_name(at(NOT_CHECKED, i)); json.quote_from(m); i = i + 1; }
+        ch(93);
+    }
+}
+
+fn json_path(p: i64) {
+    @unsafe {
+        say(",\"vars\":[");
+        let mut v: i64 = 0;
+        while v < search.VARS { if v > 0 { ch(44); } let m: i64 = mem.out_len(); say_name(at(resolve.VARS, v)); json.quote_from(m); v = v + 1; }
+        say("],\"behavior\":[");
+        let list: i64 = path_to(p);
+        let mut i: i64 = cnt(list) - 1;
+        while i >= 0 {
+            let x: i64 = at(list, i);
+            say("{\"line\":");
+            let logged: bool = how(x) >= STEP || how(x) == INITIAL && HIDDEN == 0 && action_of(0) == 0;
+            if logged { num(line_of(seen_at(x))); } else { say("null"); }
+            say(",\"action\":");
+            if how(x) == STEP && action_of(seen_at(x)) != 0 { let m: i64 = mem.out_len(); say_name(action_of(seen_at(x))); json.quote_from(m); } else { say("null"); }
+            say(",\"state\":{");
+            v = 0;
+            while v < search.VARS {
+                if v > 0 { ch(44); }
+                let m: i64 = mem.out_len(); say_name(at(resolve.VARS, v)); json.quote_from(m);
+                ch(58);
+                let q: i64 = mem.out_len(); value.show(ld(search.stored(state_at(x)) + v * 8)); json.quote_from(q);
+                v = v + 1;
+            }
+            say("}}");
+            if i > 0 { ch(44); }
+            i = i - 1;
+        }
+        ch(93);
+    }
+}

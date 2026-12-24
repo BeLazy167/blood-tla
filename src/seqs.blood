@@ -1201,7 +1201,8 @@ fn work_out(p: i64) -> i64 {
         let x: i64 = if what == H_FIELD { c } else { shape.from_handle(b) };
         if kind_of(f) == value.TUP && kind_of(x) != value.INT { leave(); }
         i = value.position(f, x);
-        if what == H_PLACE { return i + 1; }
+        // TLC refuses a model value as the argument of a record or a tuple, and leaves another function as it is. The evaluator tells them apart.
+        if what == H_PLACE { if i < 0 && kind_of(x) == value.MODEL { leave(); } return i + 1; }
         if i < 0 { leave(); }
         // As a word, because a number may have no room in a state.
         return value.result(f, i);

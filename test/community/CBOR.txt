@@ -1,0 +1,4 @@
+refused ToCBOR(1)
+refused FromCBOR(<<1>>)
+refused CBORSerialize("f", 1)
+refused CBORDeserialize("f")

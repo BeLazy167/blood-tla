@@ -23,10 +23,11 @@ pub static mut SUBST: i64 = 0;
 pub const SUB: i64 = 4;
 
 static mut P: i64 = 0;
+static mut TWICE: bool = false;     // the error is a keyword that came before
 static mut SECTIONS: i64 = 0;
 
 fn bad(t: i64, text: &str) {
-    say("Error: TLC found an error in the configuration file at line ");
+    mem.message(if TWICE { 5004 } else { 5006 }, 1); say("TLC found an error in the configuration file at line ");
     num(ld(t + 16));
     ch(10);
     say(text);
@@ -63,7 +64,7 @@ fn value() -> i64 {
         let k: i64 = ld(t);
         let v: i64 = ld(t + 8);
         if k == T_NUM {
-            if v >= lex.BIG { say("Error: TLC cannot read the number "); say_name(v - lex.BIG); ch(10); quit(255); }
+            if v >= lex.BIG { mem.message(1000, 1); say("TLC cannot read the number "); say_name(v - lex.BIG); ch(10); quit(255); }
             next();
             return parse.new_node(parse.N_INT, 0, v, 0, 0, 0);
         }
@@ -118,7 +119,7 @@ fn constants() {
                 while !is(name(")")) && ld(P) != T_END { next(); }
                 if ld(P) != T_END { next(); }
                 if !is(name("=")) && !is(name("<-")) { bad(P, "It was expecting = or <-."); }
-                say("Error: unsupported: a constant operator defined case by case in the configuration file at line ");
+                mem.message(1000, 1); say("unsupported: a constant operator defined case by case in the configuration file at line ");
                 num(ld(P + 16));
                 ch(10);
                 quit(151);
@@ -141,7 +142,7 @@ fn constants() {
 
 fn one(old: i64) -> i64 {
     @unsafe {
-        if old != 0 { bad(P - TOK, "The keyword appeared twice."); }
+        if old != 0 { TWICE = true; bad(P - TOK, "The keyword appeared twice."); }
         ident()
     }
 }
@@ -177,7 +178,7 @@ pub fn read(text: i64, n: i64) {
             else if s == sym { SYMMETRY = one(SYMMETRY); }
             else if s == post { POST = one(POST); }
             else if s == dead {
-                if twice { bad(t, "The keyword CHECK_DEADLOCK appeared twice."); }
+                if twice { TWICE = true; bad(t, "The keyword CHECK_DEADLOCK appeared twice."); }
                 twice = true;
                 let v: i64 = ident();
                 if v == name("TRUE") { DEADLOCK = 1; }

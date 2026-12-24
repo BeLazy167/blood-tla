@@ -1,0 +1,709 @@
+// The operators of the CommunityModules that TLC has in Java, see overrides.blood. Each one does what its Java method does: in the same
+// order, with the same steps where one can fail, and with the same kind of failure. A method that refuses an argument itself fails as an
+// operator of TLC's own modules (E_VALUE), and so does a missing value. A value of a class that Java cannot use there fails as E_SPEC.
+
+mod mem;
+mod lex;
+mod parse;
+mod resolve;
+mod value;
+mod eval;
+mod overrides;
+use mem.{ld, st, say, ch, grab};
+use parse.item;
+use overrides.*;
+use value.{INT, STR, SET, FCN, TUP, RSET, CLOSURE, NONE, TRUE, FALSE, EMPTY_TUP, EMPTY_FCN, E_SPEC, E_VALUE, E_UNSUPPORTED};
+use value.{kind_of, load, int, bool_of, size, elem, top, drop_to, push_word, make, same, fail_with, fail, is_fcn, is_set, member};
+
+fn refused(which: &str, what: &str, should: &str, v: i64, class: i64) -> i64 {
+    value.failing();
+    say("The "); say(which); say(" argument of "); say(what); say(" should be a "); say(should); say(", but instead it is:\n"); value.show_wide(v);
+    value.failed(class)
+}
+fn too_large(what: &str, v: i64) -> i64 {
+    value.failing();
+    say("unsupported: "); say(what); say(" of a value as large as this:\n"); value.show_wide(v);
+    value.failed(E_UNSUPPORTED)
+}
+
+// toTuple of a value: a sequence, or NONE.
+fn tuple_or_none(v: i64) -> i64 {
+    if !is_fcn(v) { return NONE; }
+    let s: i64 = value.whole(v);
+    if kind_of(s) == TUP { s } else { NONE }
+}
+fn tuple(v: i64, which: &str, what: &str) -> i64 {
+    let s: i64 = tuple_or_none(v);
+    if s == NONE { refused(which, what, "sequence", v, E_VALUE) } else { s }
+}
+// toSetEnum of a value: its elements in order, or a failure of this kind when it has none.
+fn listed(v: i64, which: &str, what: &str, class: i64) -> i64 {
+    if !value.enumerable(v) { return refused(which, what, "set", v, class); }
+    value.elements(v, "set")
+}
+fn whole_number(v: i64, which: &str, what: &str, class: i64) -> i64 {
+    if kind_of(v) != INT { refused(which, what, "number", v, class) } else { load(v) }
+}
+
+// ---------- operators as arguments ----------
+
+// The operator that is an argument, and its bindings. An operator defined as nothing but a number or a string is that value to TLC.
+fn check_operator(o: i64, e: i64, which: &str, what: &str) {
+    if eval.stands_for_value(o, e) != 0 { refused(which, what, "operator", eval.eval(eval.stands_for_value(o, e), 0), E_SPEC); }
+}
+fn test(o: i64, e: i64, x: i64, which: &str, what: &str) -> bool {
+    let v: i64 = eval.call_values(o, e, 1, x, 0);
+    if v != TRUE && v != FALSE { refused(which, what, "boolean-valued operator", v, E_VALUE); }
+    v == TRUE
+}
+
+// The first or the last place between from and to whose element passes the test, or 0.
+fn place(s: i64, from: i64, to: i64, last: bool, o: i64, e: i64, which: &str, what: &str) -> i64 {
+    let mut i: i64 = if last { to } else { from };
+    while i >= from && i <= to {
+        if test(o, e, elem(s, i - 1), which, what) { return i; }
+        i = if last { i - 1 } else { i + 1 };
+    }
+    0
+}
+fn select_between(args: i64, e: i64, last: bool, what: &str) -> i64 {
+    let a: i64 = eval.eval(item(args, 0), e);
+    let f: i64 = eval.eval(item(args, 1), e);
+    let t: i64 = eval.eval(item(args, 2), e);
+    value.within(value.C_JAVA);
+    check_operator(item(args, 3), e, "fourth", what);
+    let s: i64 = tuple(a, "first", what);
+    let from: i64 = whole_number(f, "second", what, E_VALUE);
+    let to: i64 = whole_number(t, "third", what, E_VALUE);
+    if from > to { return int(0); }
+    if from < 1 || from > size(s) { return refused("second", what, "place in the first one", f, E_VALUE); }
+    if to < 1 || to > size(s) { return refused("third", what, "place in the first one", t, E_VALUE); }
+    int(place(s, from, to, last, item(args, 3), e, "fourth", what))
+}
+
+// op(x, acc) for the members x of a tuple one after the other, or op(acc, x) when the accumulator comes first.
+fn fold(o: i64, e: i64, base: i64, s: i64, acc_first: bool, backwards: bool) -> i64 {
+    let n: i64 = size(s);
+    let mut acc: i64 = base;
+    let mut i: i64 = 0;
+    while i < n {
+        let x: i64 = elem(s, if backwards { n - 1 - i } else { i });
+        acc = if acc_first { eval.call_values(o, e, 2, acc, x) } else { eval.call_values(o, e, 2, x, acc) };
+        i = i + 1;
+    }
+    acc
+}
+fn numbers(n: i64) -> i64 {
+    let b: i64 = top();
+    let mut i: i64 = 1;
+    while i <= n { push_word(int(i)); i = i + 1; }
+    make(TUP, b)
+}
+// The same with f[x] for the members of a set, in the order in which TLC goes through it.
+fn fold_function(o: i64, e: i64, base: i64, f: i64, s: i64) -> i64 {
+    let xs: i64 = eval.turns_of(s);
+    let mut acc: i64 = base;
+    let mut i: i64 = 0;
+    while i < size(xs) { acc = eval.call_values(o, e, 2, eval.apply(f, elem(xs, i)), acc); i = i + 1; }
+    acc
+}
+
+// ---------- strings ----------
+
+fn length(v: i64) -> i64 { lex.name_len(load(v)) }
+fn letter(v: i64, i: i64) -> i64 { mem.ldb(lex.name_text(load(v)) + i) }
+fn write_part(v: i64, from: i64, to: i64) { let mut i: i64 = from; while i < to { ch(letter(v, i)); i = i + 1; } }
+fn found_at(s: i64, i: i64, x: i64) -> bool {
+    if i + length(x) > length(s) { return false; }
+    let mut j: i64 = 0;
+    while j < length(x) && letter(s, i + j) == letter(x, j) { j = j + 1; }
+    j == length(x)
+}
+// The length of the character of UTF-8 text at place i.
+fn step(v: i64, i: i64) -> i64 { let mut n: i64 = 1; while i + n < length(v) && letter(v, i + n) >= 128 && letter(v, i + n) < 192 { n = n + 1; } n }
+
+// s in the place of x in the string t, for the first one or for all.
+fn replaced(r: i64, x: i64, t: i64, all: bool) -> i64 {
+    let m: i64 = mem.hold();
+    let mut i: i64 = 0;
+    if length(x) == 0 {
+        write_part(r, 0, length(r));
+        while i < length(t) {
+            if all && i > 0 { write_part(r, 0, length(r)); }
+            let n: i64 = if all { step(t, i) } else { length(t) };
+            write_part(t, i, i + n);
+            i = i + n;
+        }
+        return eval.text_name(m);
+    }
+    let mut more: bool = true;
+    while i < length(t) {
+        if more && found_at(t, i, x) { write_part(r, 0, length(r)); i = i + length(x); more = all; }
+        else { ch(letter(t, i)); i = i + 1; }
+    }
+    eval.text_name(m)
+}
+
+fn common_prefix(v: i64) -> i64 {
+    let s: i64 = listed(v, "first", "LongestCommonPrefix", E_VALUE);
+    if size(s) == 0 { return refused("first", "LongestCommonPrefix", "non-empty set", v, E_VALUE); }
+    let first: i64 = elem(s, 0);
+    if kind_of(first) == STR {
+        let mut n: i64 = length(first);
+        let mut i: i64 = 1;
+        while i < size(s) {
+            let x: i64 = elem(s, i);
+            if kind_of(x) != STR { return refused("first", "LongestCommonPrefix", "set of sequences", v, E_VALUE); }
+            let mut j: i64 = 0;
+            while j < n {
+                // Java looks at a letter that is not there.
+                if j >= length(x) { return fail_with("LongestCommonPrefix goes past the end of the string:\n", x, "", E_SPEC); }
+                if letter(first, j) != letter(x, j) { n = j; if n == 0 { return empty_string(); } }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        // Only whole characters are compared in Java.
+        while n > 0 && n < length(first) && letter(first, n) >= 128 && letter(first, n) < 192 { n = n - 1; }
+        let m: i64 = mem.hold();
+        write_part(first, 0, n);
+        return eval.text_name(m);
+    }
+    let t: i64 = tuple(first, "first", "LongestCommonPrefix");
+    let mut n: i64 = size(t);
+    let mut i: i64 = 1;
+    while i < size(s) {
+        let x: i64 = tuple(elem(s, i), "first", "LongestCommonPrefix");
+        let mut j: i64 = 0;
+        while j < n {
+            if j >= size(x) { return fail_with("LongestCommonPrefix goes past the end of the sequence:\n", x, "", E_SPEC); }
+            if !same(elem(t, j), elem(x, j)) { n = j; if n == 0 { return EMPTY_TUP; } }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    part(t, 0, n)
+}
+fn empty_string() -> i64 { let m: i64 = mem.hold(); eval.text_name(m) }
+
+fn part(s: i64, from: i64, to: i64) -> i64 {
+    let b: i64 = top();
+    let mut i: i64 = from;
+    while i < to { push_word(elem(s, i)); i = i + 1; }
+    make(TUP, b)
+}
+fn without(s: i64, i: i64) -> i64 {
+    let b: i64 = top();
+    let mut j: i64 = 0;
+    while j < size(s) { if j != i { push_word(elem(s, j)); } j = j + 1; }
+    make(TUP, b)
+}
+
+fn is_prefix(a: i64, b: i64) -> i64 {
+    if kind_of(a) == STR && kind_of(b) == STR { return bool_of(found_at(b, 0, a)); }
+    let s: i64 = tuple(a, "first", "IsPrefix");
+    let t: i64 = tuple(b, "second", "IsPrefix");
+    if size(s) > size(t) { return FALSE; }
+    let mut i: i64 = 0;
+    while i < size(s) { if !same(elem(s, i), elem(t, i)) { return FALSE; } i = i + 1; }
+    TRUE
+}
+
+// The number that a string writes, as Java's parseInt reads it.
+fn atoi(v: i64) -> i64 {
+    if kind_of(v) == STR {
+        let n: i64 = length(v);
+        let below: bool = n > 0 && letter(v, 0) == 45;
+        let mut i: i64 = if below || n > 0 && letter(v, 0) == 43 { 1 } else { 0 };
+        let mut good: bool = i < n;
+        let mut x: i64 = 0;
+        while i < n && good {
+            let d: i64 = letter(v, i) - 48;
+            x = x * 10 + d;
+            good = d >= 0 && d <= 9 && x <= 2147483648;
+            i = i + 1;
+        }
+        if good && (below || x < 2147483648) { return int(if below { 0 - x } else { x }); }
+    }
+    refused("first", "atoi", "string with a number", v, E_VALUE)
+}
+
+// ---------- sets and functions ----------
+
+const MOST: i64 = 1000000;      // members of a set that is listed here
+
+// All orders of the members of a set, as sequences.
+fn all_orders(v: i64) -> i64 {
+    let s: i64 = listed(v, "first", "SetToSeqs", E_VALUE);
+    let n: i64 = size(s);
+    let b: i64 = top();
+    if n == 0 { push_word(EMPTY_FCN); return make(SET, b); }
+    if n > 9 { return too_large("SetToSeqs", v); }
+    // [which member stands at each place]
+    let at: i64 = grab(n);
+    let mut i: i64 = 0;
+    while i < n { st(at + i * 8, i); i = i + 1; }
+    loop {
+        let t: i64 = top();
+        i = 0;
+        while i < n { push_word(elem(s, ld(at + i * 8))); i = i + 1; }
+        let x: i64 = make(TUP, t);
+        push_word(x);
+        // The next order: the last place that can grow, and what follows it turned round.
+        i = n - 2;
+        while i >= 0 && ld(at + i * 8) > ld(at + i * 8 + 8) { i = i - 1; }
+        if i < 0 { break; }
+        let mut j: i64 = n - 1;
+        while ld(at + j * 8) < ld(at + i * 8) { j = j - 1; }
+        exchange(at + i * 8, at + j * 8);
+        let mut lo: i64 = i + 1;
+        let mut hi: i64 = n - 1;
+        while lo < hi { exchange(at + lo * 8, at + hi * 8); lo = lo + 1; hi = hi - 1; }
+    }
+    value.set(b)
+}
+fn exchange(p: i64, q: i64) { let x: i64 = ld(p); st(p, ld(q)); st(q, x); }
+
+fn suffixes(v: i64) -> i64 {
+    let s: i64 = tuple(v, "first", "Suffixes");
+    let b: i64 = top();
+    push_word(EMPTY_TUP);
+    let mut i: i64 = size(s) - 1;
+    while i >= 0 { let x: i64 = part(s, i, size(s)); push_word(x); i = i - 1; }
+    value.set(b)
+}
+fn all_subsequences(v: i64) -> i64 {
+    let s: i64 = tuple(v, "first", "AllSubSeqs");
+    let n: i64 = size(s);
+    if n > 19 { return too_large("AllSubSeqs", v); }
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < (1 << n) {
+        let t: i64 = top();
+        let mut j: i64 = 0;
+        while j < n { if (i >> j) & 1 == 1 { push_word(elem(s, j)); } j = j + 1; }
+        let x: i64 = make(TUP, t);
+        push_word(x);
+        i = i + 1;
+    }
+    value.set(b)
+}
+
+// How many ways there are to take k of n, or -1 when they are more than most.
+fn ways(n: i64, k: i64, most: i64) -> i64 {
+    if k > n { return 0; }
+    let m: i64 = if k > n - k { n - k } else { k };
+    let mut r: i64 = 1;
+    let mut i: i64 = 1;
+    while i <= m { r = r * (n - m + i) / i; if r > most { return -1; } i = i + 1; }
+    r
+}
+
+// {s \in SUBSET S : Cardinality(s) = k}. TLC goes through it in the order that the set has anyway.
+fn k_subset(k: i64, v: i64) -> i64 {
+    let many: i64 = whole_number(k, "first", "kSubset", E_VALUE);
+    if !is_set(v) { return refused("second", "kSubset", "set", v, E_VALUE); }
+    if many < 0 { return value.EMPTY_SET; }
+    let b: i64 = top();
+    if many == 0 { push_word(value.EMPTY_SET); return make(SET, b); }
+    if !value.listable(v) { value.failing(); say("unsupported: kSubset of a set that cannot be listed:\n"); value.show_wide(v); return value.failed(E_UNSUPPORTED); }
+    let s: i64 = value.elements(v, "set");
+    let n: i64 = size(s);
+    if n < many { return value.EMPTY_SET; }
+    if ways(n, many, MOST) < 0 { return too_large("kSubset", v); }
+    let at: i64 = grab(many);
+    let mut i: i64 = 0;
+    while i < many { st(at + i * 8, i); i = i + 1; }
+    loop {
+        let t: i64 = top();
+        i = 0;
+        while i < many { push_word(elem(s, ld(at + i * 8))); i = i + 1; }
+        let x: i64 = make(SET, t);
+        push_word(x);
+        i = many - 1;
+        while i >= 0 && ld(at + i * 8) == n - many + i { i = i - 1; }
+        if i < 0 { break; }
+        st(at + i * 8, ld(at + i * 8) + 1);
+        i = i + 1;
+        while i < many { st(at + i * 8, ld(at + i * 8 - 8) + 1); i = i + 1; }
+    }
+    make(SET, b)
+}
+
+fn all_differ(v: i64, from: i64, to: i64) -> i64 {
+    let mut i: i64 = from;
+    while i < to {
+        let mut j: i64 = i + 1;
+        while j < to { if same(elem(v, i), elem(v, j)) { return FALSE; } j = j + 1; }
+        i = i + 1;
+    }
+    TRUE
+}
+fn is_injective(v: i64) -> i64 {
+    // Java also takes the fields of a set of records.
+    if kind_of(v) == RSET { return all_differ(v, size(v) / 2, size(v)); }
+    if !is_fcn(v) { return refused("first", "IsInjective", "function", v, E_VALUE); }
+    let f: i64 = value.whole(v);
+    if kind_of(f) == FCN { return all_differ(f, size(f) / 2, size(f)); }
+    // Java puts the values in order first when the function is a rule whose domain is not written as 1..n.
+    if kind_of(v) != CLOSURE || kind_of(eval.domain_of(v)) == value.RANGE { return all_differ(f, 0, size(f)); }
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < size(f) { push_word(elem(f, i)); i = i + 1; }
+    bool_of(size(value.set(b)) == size(f))
+}
+
+// The first argument for each value.
+fn anti_function(v: i64) -> i64 {
+    if !is_fcn(v) { return refused("first", "AntiFunction", "function", v, E_VALUE); }
+    let f: i64 = value.whole(v);
+    let n: i64 = value.length(f);
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i < n { push_word(value.result(f, i)); i = i + 1; }
+    let xs: i64 = value.set(b);
+    i = 0;
+    while i < size(xs) {
+        let mut j: i64 = 0;
+        while !same(value.result(f, j), elem(xs, i)) { j = j + 1; }
+        push_word(elem(xs, i)); push_word(value.argument(f, j));
+        i = i + 1;
+    }
+    value.function(b)
+}
+
+fn fold_bag(o: i64, e: i64, base: i64, v: i64) -> i64 {
+    if !is_fcn(v) { return refused("third", "FoldBag", "bag", v, E_VALUE); }
+    let f: i64 = value.whole(v);
+    let n: i64 = value.length(f);
+    let mut i: i64 = 0;
+    // Java goes through the members in the order in which the bag was written, which a value here does not tell. So the result must be the
+    // same in every order. That is so for + and *, and else every order is tried: DONE holds the result for each part of the bag.
+    if n < 2 || either_way(eval.operator_node(o, e)) {
+        let mut acc: i64 = base;
+        while i < n { acc = add_copies(o, e, acc, f, i); i = i + 1; }
+        return acc;
+    }
+    if n > 10 { return any_order(v); }
+    let prints: i64 = @unsafe { eval.PRINTS };
+    let done: i64 = grab(1 << n);
+    st(done, base);
+    let mut some: i64 = 1;
+    while some < (1 << n) {
+        i = 0;
+        st(done + some * 8, NONE);
+        while i < n {
+            if (some >> i) & 1 == 1 {
+                let r: i64 = add_copies(o, e, ld(done + (some - (1 << i)) * 8), f, i);
+                if ld(done + some * 8) == NONE { st(done + some * 8, r); }
+                else if value.plain(r) != value.plain(ld(done + some * 8)) { return any_order(v); }
+            }
+            i = i + 1;
+        }
+        some = some + 1;
+    }
+    if eval.PRINTS != prints { return any_order(v); }
+    ld(done + ((1 << n) - 1) * 8)
+}
+fn any_order(v: i64) -> i64 {
+    value.failing();
+    say("unsupported: FoldBag with an operator for which the order of the members can matter, on:\n"); value.show_wide(v);
+    value.failed(E_UNSUPPORTED)
+}
+fn add_copies(o: i64, e: i64, from: i64, f: i64, i: i64) -> i64 {
+    let c: i64 = value.result(f, i);
+    if kind_of(c) != INT || load(c) <= 0 { return fail_with("FoldBag needs a number above 0 of each member, but one is:\n", c, "", E_VALUE); }
+    let mut acc: i64 = from;
+    let mut j: i64 = 0;
+    while j < load(c) { acc = eval.call_values(o, e, 2, acc, value.argument(f, i)); j = j + 1; }
+    acc
+}
+// Whether an operator is + or *, or LAMBDA x, y : x + y. Then only an overflow could depend on the order.
+fn either_way(o: i64) -> bool {
+    if parse.kind(o) == parse.R_OPER { return parse.na(o) == parse.R_PRIM && sums(parse.nb(o)); }
+    let b: i64 = parse.na(o);
+    if parse.kind(o) != parse.N_LAMBDA || parse.kind(b) != parse.R_PRIM || !sums(parse.na(b)) { return false; }
+    let x: i64 = item(parse.nb(b), 0);
+    let y: i64 = item(parse.nb(b), 1);
+    parse.kind(x) == parse.R_LOCAL && parse.kind(y) == parse.R_LOCAL && parse.na(x) != parse.na(y)
+        && (parse.na(x) == item(parse.nb(o), 0) || parse.na(x) == item(parse.nb(o), 2)) && (parse.na(y) == item(parse.nb(o), 0) || parse.na(y) == item(parse.nb(o), 2))
+}
+fn sums(p: i64) -> bool { p == resolve.P_ADD || p == resolve.P_MUL }
+
+fn gcd(a: i64, b: i64) -> i64 {
+    let mut x: i64 = if a < 0 { 0 - a } else { a };
+    let mut y: i64 = if b < 0 { 0 - b } else { b };
+    while y != 0 { let r: i64 = x % y; x = y; y = r; }
+    x
+}
+fn reduce(v: i64) -> i64 {
+    if !is_fcn(v) { return refused("first", "Half", "record", v, E_VALUE); }
+    let den: i64 = value.str_of(lex.name("den"));
+    let num: i64 = value.str_of(lex.name("num"));
+    let d: i64 = whole_number(eval.apply(v, den), "first", "Half", E_SPEC);
+    let n: i64 = whole_number(eval.apply(v, num), "first", "Half", E_SPEC);
+    let g: i64 = gcd(n, d);
+    if g == 1 { return v; }
+    if g == 0 { return fail("Half and Add cannot divide by 0.", E_SPEC); }
+    let b: i64 = top();
+    push_word(den); push_word(int(d / g)); push_word(num); push_word(int(n / g));
+    value.function(b)
+}
+
+// ---------- graphs ----------
+
+// The field of a graph as a listed set.
+fn field(g: i64, s: &str, which: &str, what: &str) -> i64 {
+    let f: i64 = if is_fcn(g) { value.whole(g) } else { NONE };
+    // Without fields, or with arguments that are no strings, it is no record.
+    if f == NONE || kind_of(f) != FCN || kind_of(value.argument(f, 0)) != STR { return refused(which, what, "record with a node and an edge field", g, E_VALUE); }
+    let i: i64 = value.position(f, value.str_of(lex.name(s)));
+    if i < 0 { return refused(which, what, "record with a node and an edge field", g, E_VALUE); }
+    listed(value.result(f, i), which, what, E_VALUE)
+}
+// The arcs between places of nodes: a table of size n * n with 1 for each, in the order of the edges in ORDERED.
+static mut ORDERED: i64 = 0;
+fn arcs(nodes: i64, edges: i64, both: bool) -> i64 {
+    let n: i64 = size(nodes);
+    let t: i64 = grab(n * n + 1);
+    let mut i: i64 = 0;
+    while i < size(edges) {
+        let x: i64 = elem(edges, i);
+        i = i + 1;
+        let mut a: i64 = NONE;
+        let mut b: i64 = NONE;
+        if both {
+            if !value.enumerable(x) { continue; }
+            let s: i64 = value.elements(x, "set");
+            if size(s) == 0 || size(s) > 2 { continue; }
+            a = elem(s, 0); b = elem(s, size(s) - 1);
+        } else {
+            let s: i64 = tuple_or_none(x);
+            if s == NONE || size(s) != 2 { continue; }
+            a = elem(s, 0); b = elem(s, 1);
+        }
+        if !member(a, nodes) || !member(b, nodes) { continue; }
+        let p: i64 = where_is(a, nodes);
+        let q: i64 = where_is(b, nodes);
+        st(t + (p * n + q) * 8, 1);
+        if both { st(t + (q * n + p) * 8, 1); }
+    }
+    t
+}
+fn where_is(x: i64, s: i64) -> i64 { let v: i64 = value.plain(x); let mut i: i64 = 0; while elem(s, i) != v && !same(elem(s, i), v) { i = i + 1; } i }
+
+// Marks what can be reached from a place, itself included, and gives how many they are.
+fn reached(from: i64, t: i64, n: i64, seen: i64, against: bool) -> i64 {
+    let queue: i64 = grab(n + 1);
+    let mut have: i64 = 1;
+    let mut i: i64 = 0;
+    st(queue, from); st(seen + from * 8, 1);
+    while i < have {
+        let x: i64 = ld(queue + i * 8);
+        let mut y: i64 = 0;
+        while y < n {
+            if ld(t + (if against { y * n + x } else { x * n + y }) * 8) == 1 && ld(seen + y * 8) == 0 { st(seen + y * 8, 1); st(queue + have * 8, y); have = have + 1; }
+            y = y + 1;
+        }
+        i = i + 1;
+    }
+    have
+}
+fn paths_from(x: i64, nodes: i64, t: i64, path: i64, many: i64, seen: i64, g: i64) {
+    let n: i64 = size(nodes);
+    st(path + many * 8, x); st(seen + x * 8, 1);
+    let b: i64 = top();
+    let mut i: i64 = 0;
+    while i <= many { push_word(elem(nodes, ld(path + i * 8))); i = i + 1; }
+    let p: i64 = make(TUP, b);
+    push_word(p);
+    @unsafe { PATHS = PATHS + 1; if PATHS > MOST { too_large("SimplePath", g); } }
+    let mut y: i64 = 0;
+    while y < n { if ld(t + (x * n + y) * 8) == 1 && ld(seen + y * 8) == 0 { paths_from(y, nodes, t, path, many + 1, seen, g); } y = y + 1; }
+    st(seen + x * 8, 0);
+}
+static mut PATHS: i64 = 0;
+fn simple_paths(g: i64, both: bool) -> i64 {
+    let nodes: i64 = field(g, "node", "first", "SimplePath");
+    let edges: i64 = field(g, "edge", "first", "SimplePath");
+    let n: i64 = size(nodes);
+    let t: i64 = arcs(nodes, edges, both);
+    let path: i64 = grab(n + 1);
+    let seen: i64 = grab(n + 1);
+    let b: i64 = top();
+    @unsafe { PATHS = 0; }
+    let mut x: i64 = 0;
+    while x < n { paths_from(x, nodes, t, path, 0, seen, g); x = x + 1; }
+    value.set(b)
+}
+fn are_connected(m: i64, k: i64, g: i64, both: bool) -> i64 {
+    let nodes: i64 = field(g, "node", "third", "AreConnectedIn");
+    let edges: i64 = field(g, "edge", "third", "AreConnectedIn");
+    if !member(m, nodes) || !member(k, nodes) { return FALSE; }
+    if same(m, k) { return TRUE; }
+    let n: i64 = size(nodes);
+    let seen: i64 = grab(n);
+    reached(where_is(m, nodes), arcs(nodes, edges, both), n, seen, false);
+    bool_of(ld(seen + where_is(k, nodes) * 8) == 1)
+}
+fn is_strongly_connected(g: i64) -> i64 {
+    let nodes: i64 = field(g, "node", "first", "IsStronglyConnected");
+    let edges: i64 = field(g, "edge", "first", "IsStronglyConnected");
+    let n: i64 = size(nodes);
+    if n == 0 { return TRUE; }
+    let t: i64 = arcs(nodes, edges, false);
+    bool_of(reached(0, t, n, grab(n), false) == n && reached(0, t, n, grab(n), true) == n)
+}
+fn components(g: i64) -> i64 {
+    let nodes: i64 = field(g, "node", "first", "ConnectedComponents");
+    let edges: i64 = field(g, "edge", "first", "ConnectedComponents");
+    let n: i64 = size(nodes);
+    let t: i64 = arcs(nodes, edges, true);
+    let done: i64 = grab(n + 1);
+    let b: i64 = top();
+    let mut x: i64 = 0;
+    while x < n {
+        if ld(done + x * 8) == 0 {
+            let seen: i64 = grab(n);
+            reached(x, t, n, seen, false);
+            let c: i64 = top();
+            let mut y: i64 = 0;
+            while y < n { if ld(seen + y * 8) == 1 { st(done + y * 8, 1); push_word(elem(nodes, y)); } y = y + 1; }
+            let s: i64 = make(SET, c);
+            push_word(s);
+        }
+        x = x + 1;
+    }
+    value.set(b)
+}
+
+// ---------- which one ----------
+
+fn bits(p: i64, args: i64, e: i64) -> i64 {
+    let x: i64 = eval.eval(item(args, 0), e);
+    let y: i64 = eval.eval(item(args, 1), e);
+    let n: i64 = eval.eval(item(args, 2), e);
+    let m: i64 = eval.eval(item(args, 3), e);
+    value.within(value.C_JAVA);
+    let a: i64 = whole_number(x, "first", "a bitwise operator", E_SPEC);
+    let b: i64 = whole_number(y, "second", "a bitwise operator", E_SPEC);
+    whole_number(n, "third", "a bitwise operator", E_SPEC); whole_number(m, "fourth", "a bitwise operator", E_SPEC);
+    int(if p == J_AND { a & b } else if p == J_OR { a | b } else { a ^ b })
+}
+// The bits of a below its highest one, each turned round. Java's shift gives 0 for a number below 0.
+fn signed(x: i64) -> i64 { ((x & 4294967295) ^ 2147483648) - 2147483648 }
+fn negated(a: i64) -> i64 {
+    let mut mask: i64 = 0;
+    while a > mask { mask = mask * 2 + 1; }
+    if a < 0 { 0 } else { mask - a }
+}
+fn shifted(n: i64, by: i64) -> i64 {
+    let k: i64 = by & 31;
+    if k == 0 { n } else { (n & 4294967295) >> k }
+}
+
+fn from_hook() -> i64 { @unsafe { operate(eval.JAVA_OPERATOR, eval.JAVA_ARGS, eval.JAVA_ENV) } }
+pub fn setup() { @unsafe { eval.JAVA = from_hook; } }
+
+fn operate(p: i64, args: i64, e: i64) -> i64 {
+    if p >= J_AND && p <= J_XOR { return bits(p, args, e); }
+    if p == J_SELECTSUB { return select_between(args, e, false, "SelectInSubSeq"); }
+    if p == J_LASTSUB { return select_between(args, e, true, "SelectLastInSubSeq"); }
+    // An operator is the first argument of those that fold.
+    let folds: bool = p >= J_FOLDSEQ && p <= J_RIGHTDOMAIN || p == J_FOLDSET || p == J_FOLDON || p == J_FOLDBAG;
+    let a: i64 = eval.eval(item(args, if folds { 1 } else { 0 }), e);
+    if folds {
+        let o: i64 = item(args, 0);
+        let b: i64 = eval.eval(item(args, 2), e);
+        let c: i64 = if p == J_FOLDON { eval.eval(item(args, 3), e) } else { 0 };
+        value.within(value.C_JAVA);
+        check_operator(o, e, "first", "a fold");
+        if p == J_FOLDSET {
+            if !value.enumerable(b) { return refused("third", "FoldSet", "set", b, E_SPEC); }
+            return fold(o, e, a, eval.turns_of(b), false, false);
+        }
+        if p == J_FOLDSEQ {
+            if !is_fcn(b) { return refused("third", "FoldFunction", "function", b, E_VALUE); }
+            let d: i64 = eval.domain_of(b);
+            if !value.enumerable(d) { return refused("fourth", "FoldFunctionOnSet", "set", d, E_VALUE); }
+            return fold_function(o, e, a, b, d);
+        }
+        if p == J_FOLDON {
+            if !is_fcn(b) { return refused("third", "FoldFunctionOnSet", "function", b, E_VALUE); }
+            if !value.enumerable(c) { return refused("fourth", "FoldFunctionOnSet", "set", c, E_VALUE); }
+            return fold_function(o, e, a, b, c);
+        }
+        if p == J_FOLDBAG { return fold_bag(o, e, a, b); }
+        if p == J_FOLDLEFT { return fold(o, e, a, tuple(b, "third", "FoldLeft"), true, false); }
+        if p == J_FOLDRIGHT { return fold(o, e, b, tuple(a, "second", "FoldRight"), false, true); }
+        if p == J_LEFTDOMAIN { return fold(o, e, a, numbers(size(tuple(b, "third", "FoldLeftDomain"))), true, false); }
+        return fold(o, e, b, numbers(size(tuple(a, "second", "FoldRightDomain"))), false, true);
+    }
+    if p == J_SELECT || p == J_LAST || p == J_REMOVEMATCH || p == J_QUANTIFY {
+        let o: i64 = item(args, 1);
+        let what: &str = if p == J_SELECT { "SelectInSeq" } else if p == J_LAST { "SelectLastInSeq" } else if p == J_QUANTIFY { "Quantify" } else { "RemoveFirstMatch" };
+        value.within(value.C_JAVA);
+        check_operator(o, e, "second", what);
+        if p == J_QUANTIFY {
+            let s: i64 = listed(a, "first", what, E_VALUE);
+            let mut c: i64 = 0;
+            let mut i: i64 = 0;
+            while i < size(s) { if test(o, e, elem(s, i), "second", what) { c = c + 1; } i = i + 1; }
+            return int(c);
+        }
+        let s: i64 = tuple(a, "first", what);
+        let i: i64 = place(s, 1, size(s), p == J_LAST, o, e, "second", what);
+        return if p != J_REMOVEMATCH { int(i) } else if i == 0 { s } else { without(s, i - 1) };
+    }
+    if p == J_SETTOSEQ || p == J_SETTOSEQS || p == J_COMMON || p == J_SUFFIXES || p == J_SUBSEQS || p == J_INJECTIVE || p == J_ANTI || p == J_NOT
+        || p == J_REDUCE || p == J_PATHS || p == J_UPATHS || p == J_STRONGLY || p == J_COMPONENTS || p == J_ATOI {
+        value.within(value.C_JAVA);
+        if p == J_SETTOSEQ { let s: i64 = listed(a, "first", "SetToSeq", E_VALUE); return part(s, 0, size(s)); }
+        if p == J_SETTOSEQS { return all_orders(a); }
+        if p == J_COMMON { return common_prefix(a); }
+        if p == J_SUFFIXES { return suffixes(a); }
+        if p == J_SUBSEQS { return all_subsequences(a); }
+        if p == J_INJECTIVE { return is_injective(a); }
+        if p == J_ANTI { return anti_function(a); }
+        if p == J_NOT { return int(negated(whole_number(a, "first", "Not", E_SPEC))); }
+        if p == J_REDUCE { return reduce(a); }
+        if p == J_PATHS || p == J_UPATHS { return simple_paths(a, p == J_UPATHS); }
+        if p == J_STRONGLY { return is_strongly_connected(a); }
+        if p == J_COMPONENTS { return components(a); }
+        return atoi(a);
+    }
+    let b: i64 = eval.eval(item(args, 1), e);
+    if p == J_CONTAINS || p == J_REMOVE {
+        value.within(value.C_JAVA);
+        let s: i64 = tuple(a, "first", if p == J_CONTAINS { "Contains" } else { "RemoveFirst" });
+        let mut i: i64 = 0;
+        while i < size(s) && !same(elem(s, i), b) { i = i + 1; }
+        return if p == J_CONTAINS { bool_of(i < size(s)) } else if i == size(s) { s } else { without(s, i) };
+    }
+    if p == J_ISPREFIX { value.within(value.C_JAVA); return is_prefix(a, b); }
+    if p == J_KSUBSET { value.within(value.C_JAVA); return k_subset(a, b); }
+    if p == J_SHIFT { value.within(value.C_JAVA); return int(shifted(whole_number(a, "first", "shiftR", E_SPEC), whole_number(b, "second", "shiftR", E_SPEC))); }
+    if p == J_CHOOSE {
+        value.within(value.C_JAVA);
+        let n: i64 = whole_number(a, "first", "choose", E_VALUE);
+        if n < 0 { return refused("first", "choose", "natural number", a, E_VALUE); }
+        let k: i64 = whole_number(b, "second", "choose", E_VALUE);
+        if k < 0 { return refused("second", "choose", "natural number", b, E_VALUE); }
+        // Java looks at these first and then into a table, at a place that it works out with 32 bits.
+        if k == 0 || k == n { return int(1); }
+        if k == 1 || k == n - 1 { return a; }
+        // The table holds what is right up to 62, and only a product that is too large comes back to it.
+        if n > 62 && k < n {
+            let place: i64 = signed(signed((n - 3) * (n - 4)) / 2 + k - 2);
+            if place < 0 { return fail("TLC works out choose with a table, and looks before its first place.", E_SPEC); }
+            if place < 1770 { return fail("unsupported: TLC takes this result of choose from the wrong place of a table.", E_UNSUPPORTED); }
+        }
+        let r: i64 = ways(n, k, 2147483647);
+        return if r < 0 { fail("The result of choose is larger than TLC's numbers.", E_VALUE) } else { int(r) };
+    }
+    let c: i64 = eval.eval(item(args, 2), e);
+    value.within(value.C_JAVA);
+    if p == J_CONNECTED || p == J_UCONNECTED { return are_connected(a, b, c, p == J_UCONNECTED); }
+    if p == J_STRINGS { return bool_of(kind_of(a) == STR && kind_of(b) == STR && kind_of(c) == STR); }
+    replaced(a, b, c, p == J_REPLACEALL)
+}

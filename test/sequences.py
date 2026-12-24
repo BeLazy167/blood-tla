@@ -25,6 +25,12 @@ WAYS = ["ic", "iqc", "ictp", "iqctp", "c", "rcp"]
 # its shape, where a string is made that may be new, where an empty function is made or was made before, or where CHOOSE, @@, :> or
 # \cup of a held set has no operations yet.
 RULES = {
+    "except_held_deep_model": ((1, 0), (1, 0)),
+    "except_held_either_model": ((1, 0), (1, 0)),
+    "except_held_in_invariant_model": ((0, 1), (0, 1)),
+    "except_held_other_model": ((1, 0), (1, 0)),
+    "except_held_rec_model": ((1, 0), (1, 0)),
+    "except_held_tuple_model": ((1, 0), (1, 0)),
     "held_domain_changes": ((1, 0), (1, 0)),
     "held_size_of_sequence": ((1, 0), (1, 0)),
     "held_empty_against_number": ((1, 0), (1, 0)),
@@ -108,7 +114,8 @@ FAULTS = [
     ("held: SubSeq outside the sequence", "        if from < 1 || c > size(v) { leave(); }\n", "        if from < 1 || c > size(v) { return a; }\n"),
     ("held: an index outside", "    ask_if(tape.GEU, at, fixed_word(p, 0), Q_DOMAIN);\n", ""),
     ("held: a field at the wrong place", "        code.go_if(tape.NE, fixed_word(p, 2 + i), int(name), next);\n", ""),
-    ("held: EXCEPT outside the domain", "        if what == H_PLACE { return i + 1; }", "        if what == H_PLACE { return if i < 0 { 1 } else { i + 1 }; }"),
+    ("held: EXCEPT outside the domain", "kind_of(x) == value.MODEL { leave(); } return i + 1; }", "kind_of(x) == value.MODEL { leave(); } return if i < 0 { 1 } else { i + 1 }; }"),
+    ("held: a model value that a record refuses", "if i < 0 && kind_of(x) == value.MODEL { leave(); } ", ""),
     ("held: EXCEPT at the wrong place", "{ size(f) / 2 + b - 1 } else { b - 1 };", "{ size(f) / 2 } else { 0 };"),
     ("held: = of what differs", "    if what == H_EQUAL { return if value.same(shape.from_handle(a), shape.from_handle(b)) { 1 } else { 0 }; }", "    if what == H_EQUAL { return 1; }"),
     ("held: a member of any set", "{ return if value.member(shape.from_handle(a), mem.at(@unsafe { SETS }, b)) { 1 } else { 0 }; }", "{ return 1; }"),

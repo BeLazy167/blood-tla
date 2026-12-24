@@ -9,6 +9,7 @@ bridge "C" Libc {
     fn memcpy(dst: i64, s: &str) -> i64;
     fn _exit(code: i32);
     fn open(path: i64, flags: i32) -> i32;
+    fn creat(path: i64, mode: i32) -> i32;
     fn read(fd: i32, p: i64, n: i64) -> i64;
     fn getrlimit(what: i32, p: i64) -> i32;
     fn setrlimit(what: i32, p: i64) -> i32;
@@ -16,6 +17,8 @@ bridge "C" Libc {
     fn madvise(p: i64, n: i64, what: i32) -> i32;
     fn munmap(p: i64, n: i64) -> i32;
     fn clock_gettime(which: i32, p: i64) -> i32;
+    // The text of the modules folder, which build.sh puts into the program. See built_in_file.
+    fn blood_tla_modules() -> i64;
 }
 
 pub fn ld(p: i64) -> i64 { @unsafe { *(p as usize as *mut i64) } }
@@ -23,12 +26,45 @@ pub fn st(p: i64, x: i64) { @unsafe { *(p as usize as *mut i64) = x; } }
 pub fn ldb(p: i64) -> i64 { @unsafe { *(p as usize as *mut u8) as i64 } }
 pub fn stb(p: i64, x: i64) { @unsafe { *(p as usize as *mut u8) = x as u8; } }
 
+// Areas stand one behind the other from a fixed address on. The kernel would choose another place in each run, and many tables find
+// their slot by the address of an expression, so what two expressions push out of a slot, and with it the generated code, would
+// change from run to run. Nothing else is mapped there: the program and its heap are far below, and all that the kernel places far above.
+const LAST_AREA: i64 = 35184372088832;      // 2^45
+static mut NEXT_AREA: i64 = 17592186044416;     // 2^44 at first, and 0 when the kernel chooses after all
+// Where an area of this size goes, or 0. A large one begins at a multiple of 2 MB, so that it can have pages of that size.
+fn place_of(bytes: i64) -> i64 {
+    @unsafe {
+        if NEXT_AREA == 0 { return 0; }
+        let unit: i64 = if bytes >= 2097152 { 2097152 } else { 4096 };
+        let p: i64 = (NEXT_AREA + unit - 1) / unit * unit;
+        if p + bytes > LAST_AREA { NEXT_AREA = 0; return 0; }
+        NEXT_AREA = p + (bytes + 4095) / 4096 * 4096;
+        p
+    }
+}
 // Asks the kernel for zeroed pages. MAP_NORESERVE keeps large scratch areas free until touched.
 pub fn pages(bytes: i64) -> i64 {
     @unsafe {
+        let to: i64 = place_of(bytes);
+        if to != 0 {
+            // MAP_FIXED_NOREPLACE. An older kernel takes the address for a wish.
+            let p: i64 = Libc.mmap(to, bytes, 3, 1064994, -1, 0);
+            if p == to { return p; }
+            NEXT_AREA = 0;
+            if p != -1 { return p; }
+        }
         let p: i64 = Libc.mmap(0, bytes, 3, 16418, -1, 0);
         if p == -1 { no_memory(); }
         p
+    }
+}
+// Makes an area larger. What it held goes along without a copy, to a place that the kernel chooses: only what grows moves, and no table
+// finds anything by an address inside an array that grows.
+fn larger(p: i64, old: i64, new: i64) -> i64 {
+    @unsafe {
+        let q: i64 = Libc.mremap(p, old, new, 1);
+        if q == -1 { no_memory(); }
+        q
     }
 }
 
@@ -109,9 +145,7 @@ pub fn room(h: i64, words: i64) {
     let mut c: i64 = cap * 2;
     while c < need { c = c * 2; }
     @unsafe {
-        let p: i64 = Libc.mremap(ld(h), cap * 8, c * 8, 1);
-        if p == -1 { no_memory(); }
-        st(h, p);
+        st(h, larger(ld(h), cap * 8, c * 8));
     }
     st(h + 16, c);
 }
@@ -128,8 +162,11 @@ static mut OUT: i64 = 0;
 static mut OUT_LEN: i64 = 0;
 static mut OUT_CAP: i64 = 0;
 static mut HOLD: i64 = 0;
+pub static mut OUTPUT: i32 = 1;  // 2 for the error output
 static mut PLACE: i64 = 0;      // how far into the output the buffer starts
 static mut SENT: i64 = 0;       // how much of the output has been written
+pub static mut QUIET: bool = false;     // -nowarning
+pub static mut TERSE: bool = false;     // -terse
 
 fn out_room(n: i64) {
     @unsafe {
@@ -142,6 +179,7 @@ fn out_room(n: i64) {
             let mut c: i64 = OUT_CAP;
             while OUT_LEN + n > c { c = c * 2; }
             if c > OUT_CAP {
+                // As larger does it, but without a message, which would come here again.
                 let p: i64 = Libc.mremap(OUT, OUT_CAP, c, 1);
                 if p == -1 { Libc._exit(1); }
                 OUT = p;
@@ -155,10 +193,11 @@ pub fn flush() {
     @unsafe {
         let mut done: i64 = if SENT - PLACE < OUT_LEN { SENT - PLACE } else { OUT_LEN };
         while done < OUT_LEN {
-            let k: i64 = Libc.write(1, OUT + done, OUT_LEN - done);
+            let k: i64 = Libc.write(OUTPUT, OUT + done, OUT_LEN - done);
             if k <= 0 { Libc._exit(1); }
             done = done + k;
         }
+        if OUT_LEN > 0 { LAST = ldb(OUT + OUT_LEN - 1); }
         PLACE = PLACE + OUT_LEN;
         if PLACE > SENT { SENT = PLACE; }
         OUT_LEN = 0;
@@ -184,6 +223,116 @@ pub fn say(s: &str) {
     @unsafe {
         Libc.memcpy(OUT + OUT_LEN, s);
         OUT_LEN = OUT_LEN + n;
+    }
+}
+
+// ---------- messages ----------
+
+// With -tool TLC writes each message between two lines that name its code, and its level: 0 for none, 1 for an error, 3 for a
+// warning and 4 for a state. Without it a word stands before errors and warnings. What a specification prints is no message. So a
+// message ends when the next one begins, when something is printed, and with the program.
+pub static mut TOOL: bool = false;
+// Which program of the TLA+ tools this is: the checker, the parser by itself, or the parser that writes XML.
+pub const TLC: i64 = 0; pub const SANY: i64 = 1; pub const XML: i64 = 2;
+pub static mut CLASS: i64 = 0;
+static mut OPEN: i64 = 0;       // the code of the message that is being written, or 0
+static mut OPENED: i64 = 0;     // where in the output it begins. What is taken back from there on takes the message with it.
+static mut LAST: i64 = 10;      // the last byte that has left the buffer
+pub fn message(code: i64, level: i64) {
+    @unsafe {
+        if !TOOL { if level == 1 { say("Error: "); } else if level == 3 { say("Warning: "); } return; }
+        end_message();
+        OPENED = place();
+        say("@!@!@STARTMSG "); num(code); ch(58); num(level); say(" @!@!@\n");
+        OPEN = code;
+    }
+}
+pub fn end_message() {
+    @unsafe {
+        if OPEN == 0 { return; }
+        let code: i64 = OPEN;
+        OPEN = 0;
+        if place() <= OPENED { return; }
+        end_line();
+        say("@!@!@ENDMSG "); num(code); say(" @!@!@\n");
+    }
+}
+pub fn end_line() { @unsafe { if (if OUT_LEN > 0 { ldb(OUT + OUT_LEN - 1) } else { LAST }) != 10 { ch(10); } } }
+
+// The time of day, as 2026-12-23 16:00:58, in UTC.
+pub fn say_now() {
+    let p: i64 = grab(2);
+    @unsafe { Libc.clock_gettime(0, p); }
+    let days: i64 = ld(p) / 86400;
+    let rest: i64 = ld(p) % 86400;
+    // Years that begin in March, so that the day that is there every four years is the last one.
+    let z: i64 = days + 719468;
+    let era: i64 = z / 146097;
+    let doe: i64 = z % 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 };
+    num(yoe + era * 400 + (if month <= 2 { 1 } else { 0 })); ch(45); two_digits(month); ch(45); two_digits(doy - (153 * mp + 2) / 5 + 1);
+    ch(32); two_digits(rest / 3600); ch(58); two_digits(rest / 60 % 60); ch(58); two_digits(rest % 60);
+}
+fn two_digits(x: i64) { ch(48 + x / 10); ch(48 + x % 10); }
+// " at" and the time of day, where only -tool shows it.
+pub fn at_now() { if @unsafe { TOOL } { say(" at "); say_now(); } }
+
+static mut BEGUN: i64 = 0;      // when the program began, once it has said so
+pub fn begin() {
+    @unsafe {
+        BEGUN = now();
+        if !TOOL { return; }
+        message(2262, 0); say("TLC2 Version of blood-tla\n");
+        message(2187, 0); say("Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker (blood-tla).\n");
+        end_message();
+    }
+}
+
+// ---------- a second file ----------
+
+// What is written after hold(), which gives the place, and before put_aside(place) goes to the end of a file instead of the output.
+static mut FILE: i32 = -1;
+static mut FILE_TEXT: i64 = 0;      // [address, length, room]
+static mut FILE_SIZE: i64 = 0;
+static mut FILE_ROOM: i64 = 0;
+pub static mut AT_FILE_END: fn() -> i64 = nothing;     // writes the end of the file
+// Makes the file whose path has n bytes at p, or gives false.
+pub fn make_file(p: i64, n: i64) -> bool {
+    let q: i64 = grab(n / 8 + 1);
+    let mut i: i64 = 0;
+    while i < n { stb(q + i, ldb(p + i)); i = i + 1; }
+    @unsafe {
+        AT_FILE_END = nothing;
+        FILE = Libc.creat(q, 420);
+        FILE_ROOM = 1048576;
+        FILE_TEXT = pages(FILE_ROOM);
+        FILE >= 0
+    }
+}
+pub fn put_aside(from: i64) {
+    @unsafe {
+        let n: i64 = OUT_LEN - from;
+        if FILE_SIZE + n > FILE_ROOM { flush_file(); }
+        while n > FILE_ROOM { FILE_TEXT = pages(FILE_ROOM * 2); FILE_ROOM = FILE_ROOM * 2; }
+        let mut i: i64 = 0;
+        while i < n { stb(FILE_TEXT + FILE_SIZE + i, ldb(OUT + from + i)); i = i + 1; }
+        FILE_SIZE = FILE_SIZE + n;
+        out_cut(from);
+        release();
+    }
+}
+fn flush_file() {
+    @unsafe {
+        let mut done: i64 = 0;
+        while done < FILE_SIZE {
+            let k: i64 = Libc.write(FILE, FILE_TEXT + done, FILE_SIZE - done);
+            if k <= 0 { Libc._exit(1); }
+            done = done + k;
+        }
+        FILE_SIZE = 0;
     }
 }
 
@@ -220,7 +369,13 @@ pub fn quit(code: i64) {
             let last: fn() -> i64 = AT_QUIT;
             last();
         }
+        if BEGUN != 0 && TOOL {
+            let ms: i64 = (now() - BEGUN) / 1000000;
+            message(2186, 0); say("Finished in "); num(ms); say("ms at ("); say_now(); say(")\n");
+        }
+        end_message();
         flush();
+        if FILE >= 0 { let f: fn() -> i64 = AT_FILE_END; f(); flush_file(); }
         Libc._exit(code as i32);
     }
 }
@@ -230,6 +385,32 @@ pub fn keep(s: &str) -> i64 {
     let p: i64 = grab(str_len(s) / 8 + 1);
     @unsafe { Libc.memcpy(p, s); }
     p
+}
+
+// The text of a file of the modules folder, as load_file gives it, or 0. The program holds a line with the name and the length of each
+// file, then an empty line, then the files one after the other.
+pub fn built_in_file(p: i64, n: i64) -> i64 {
+    let all: i64 = @unsafe { Libc.blood_tla_modules() };
+    let mut i: i64 = 0;
+    let mut at: i64 = 0;
+    let mut mine: i64 = -1;
+    let mut size: i64 = 0;
+    while ldb(all + i) != 10 {
+        let mut j: i64 = 0;
+        while j < n && ldb(all + i + j) == ldb(p + j) { j = j + 1; }
+        let found: bool = j == n && ldb(all + i + j) == 32;
+        while ldb(all + i) != 32 { i = i + 1; }
+        let mut k: i64 = 0;
+        i = i + 1;
+        while ldb(all + i) != 10 { k = k * 10 + ldb(all + i) - 48; i = i + 1; }
+        i = i + 1;
+        if found { mine = at; size = k; }
+        at = at + k;
+    }
+    if mine < 0 { return 0; }
+    let r: i64 = grab(2);
+    st(r, all + i + 1 + mine); st(r + 8, size);
+    r
 }
 
 // Reads the file whose path is the output buffer from position m on.
@@ -244,8 +425,7 @@ pub fn load_file(m: i64) -> i64 {
         let mut n: i64 = 0;
         loop {
             if n + 4096 > size {
-                p = Libc.mremap(p, size, size * 2, 1);
-                if p == -1 { no_memory(); }
+                p = larger(p, size, size * 2);
                 size = size * 2;
             }
             let k: i64 = Libc.read(fd, p + n, size - n - 64);

@@ -119,7 +119,7 @@ pub fn simple(l: i64) -> i64 {
 }
 
 const MOST_BRANCHES: i64 = 100000;
-pub fn too_large() { say("Error: unsupported: a temporal formula with too many cases\n"); quit(75); }
+pub fn too_large() { mem.message(1000, 1); say("unsupported: a temporal formula with too many cases\n"); quit(75); }
 
 fn again_and_again(l: i64) -> i64 { if kind(l) == ALL && kind(what(l)) == EV { what(what(l)) } else { 0 } }
 
@@ -191,7 +191,7 @@ pub fn sort_of(l: i64) -> i64 {
     if kind(l) == EV && kind(what(l)) == ALL && level(what(what(l))) < 3 { return ENDS_IN; }
     if kind(l) == ALL && kind(what(l)) == EV && level(what(what(l))) < 2 { return OFTEN_STATE; }
     if kind(l) == ALL && kind(what(l)) == EV && level(what(what(l))) == 2 { return OFTEN_STEP; }
-    if acts(l) { say("Error: Temporal formulas containing actions must be of forms <>[]A or []<>A.\n"); quit(255); }
+    if acts(l) { mem.message(2214, 1); say("Temporal formulas containing actions must be of forms <>[]A or []<>A.\n"); quit(255); }
     TEMPORAL
 }
 // The conjuncts of one sort.

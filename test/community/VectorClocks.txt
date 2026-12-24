@@ -1,0 +1,3 @@
+IsCausalOrder(<<[a |-> 1, b |-> 0], [a |-> 1, b |-> 1]>>, LAMBDA l: l)
+IsCausalOrder(<<[a |-> 1, b |-> 1], [a |-> 1, b |-> 0]>>, LAMBDA l: l)
+refused CausalOrder(<<[a |-> 1]>>, LAMBDA l: l, LAMBDA l: "a", LAMBDA c: DOMAIN c)

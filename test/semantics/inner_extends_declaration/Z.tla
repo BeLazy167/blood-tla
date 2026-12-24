@@ -1,0 +1,3 @@
+---- MODULE Z ----
+VARIABLE w
+====

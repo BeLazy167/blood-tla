@@ -1,5 +1,6 @@
 """What the five checks share: run a checker, read its answer, compare it with TLC's, and test a trace."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -72,7 +74,7 @@ OWN_LINE = re.compile(r"\s*$|TLC2 Version |Warning: |\(Use the -nowarning option
                       r"Implied-temporal checking--|Checking (?:\d+ branches of )?temporal properties |Model checking completed\. |"
                       r"  Estimates of the probability |  because two distinct states |  calculated \(optimistic\): |"
                       r"  based on the actual fingerprints: |[\d,]+ states generated, |The depth of the complete state graph |"
-                      r"The average outdegree of the complete state graph ")
+                      r"The average outdegree of the complete state graph |blood-tla: ")
 
 
 def printed_lines(text, verdict):
@@ -181,13 +183,42 @@ def run(command, folder, config, module, timeout, memory_gb=6, deadlock_off=Fals
     if not argv[0].endswith("/java"):       # a JVM reserves far more address space than it uses; -Xmx caps it
         limit = int(memory_gb * 1e9)
         cap = lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    kept = kept_answer(argv, folder) if argv[0].endswith("/java") else None
+    if kept and kept.exists():
+        status, text = kept.read_text().split("\n", 1)
+        return read_answer(text, int(status))
     try:
         p = subprocess.run(argv, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout,
                            text=True, errors="replace", preexec_fn=cap)
     except subprocess.TimeoutExpired as e:
         out = e.stdout or b""
         return read_answer(out if isinstance(out, str) else out.decode(errors="replace"), None)
-    return read_answer(p.stdout, p.returncode if p.returncode >= 0 else 128 - p.returncode)
+    status = p.returncode if p.returncode >= 0 else 128 - p.returncode
+    if kept and p.returncode >= 0:
+        part = kept.with_suffix(f".{os.getpid()}-{threading.get_ident()}")
+        part.write_text(f"{status}\n{p.stdout}")
+        part.replace(kept)
+    return read_answer(p.stdout, status)
+
+
+def kept_answer(argv, folder):
+    """The file for TLC's answer in the folder $TLC_ANSWERS, by all that it depends on: the jars, the arguments and the specs.
+
+    The checks run TLC with one worker and a fixed fingerprint and seed, so the answer to the same files is the same. Without the
+    variable TLC runs every time. A run that was stopped is not kept, and neither is one that writes a file with the states.
+    """
+    if not os.environ.get("TLC_ANSWERS") or "-dump" in argv:
+        return None
+    sums = hashlib.sha256()
+    for part in argv:
+        sums.update(part.replace(str(folder), "@").encode() + b"\0")
+    for jar in sorted((BENCH / ".tools/tlc").glob("*.jar")):
+        sums.update(f"{jar.name} {jar.stat().st_size} {jar.stat().st_mtime_ns}\0".encode())
+    for f in sorted(Path(folder).iterdir()):
+        if f.suffix in (".tla", ".cfg"):
+            sums.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+    Path(os.environ["TLC_ANSWERS"]).mkdir(parents=True, exist_ok=True)
+    return Path(os.environ["TLC_ANSWERS"]) / sums.hexdigest()
 
 
 def fresh_copy(source, folder):

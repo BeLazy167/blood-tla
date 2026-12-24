@@ -1,0 +1,845 @@
+// The level check of TLC's parser, after SANY's own code (tla2sany.semantic at TLC's revision 7c00e6c). docs/engine.md, section 18.
+//
+// SANY looks at every module by itself, before anything is put in. For each expression and definition it works out the level (0
+// constant, 1 state, 2 action, 3 temporal), what it depends on, and the highest level that each of those may have. An instance only
+// translates this through its WITH (Subst.java). So no body is looked at again with other things in it. The functions here have the
+// names of the methods that they follow.
+//
+// The names in these lists are keys: name * 4, and 0 for a parameter or a bound name, 1 a declared constant, 2 a variable, 3 a
+// parameter of an operator of an instance, which has a number of its own.
+
+mod mem;
+mod lex;
+mod parse;
+mod resolve;
+use mem.{ld, st, grab, arr, cnt, at, add, say, ch, quit};
+use parse.{kind, na, nb, nc, nn, item};
+use parse.{N_INT, N_STR, N_CONJ, N_DISJ, N_ALL, N_EX, N_CHOOSE, N_FILTER, N_MAP, N_ENUM, N_FCN, N_FSET};
+use parse.{N_REC, N_RSET, N_TUP, N_PROD, N_EXCEPT, N_AT, N_APPLY, N_DOT, N_IF, N_CASE, N_LET, N_PRIME, N_BOX, N_DIAMOND, N_SQUARE, N_ANGLE, N_FAIR, N_LAMBDA, N_TEMPORAL};
+use parse.{R_LOCAL, R_VAR, R_CALL, R_LETREF, R_PRIM, R_PARAM, R_OPER, R_MODEL, N_LABEL};
+use resolve.{F_NAME, F_PARAMS, F_COUNT, F_OUTER, F_BODY, F_ROOT, F_PLACE, F_DECLARED, F_RECURSIVE, F_FRESH, F_FACT, F_DATA, F_SECTION, F_LET, F_LOCAL, F_MODULE};
+
+const CONSTANT: i64 = 0; const VARIABLE: i64 = 1; const ACTION: i64 = 2; const TEMPORAL: i64 = 3;
+
+// ---------- the data of an expression ----------
+
+const LEVEL: i64 = 0;
+const PARAMS: i64 = 8;          // levelParams: [key, next]
+const LIMITS: i64 = 16;         // levelConstraints: [key, highest level, next]
+const ARGUMENTS: i64 = 24;      // argLevelConstraints: [key of an operator, place, the level that this argument has to take, next]
+const COUPLED: i64 = 32;        // argLevelParams: [key of an operator, place, key that is part of this argument, next]
+const ALL: i64 = 40;            // allParams: [key, next]
+const SPOILED: i64 = 48;        // nonLeibnizParams: [key, next]
+fn data(level: i64) -> i64 { let d: i64 = grab(7); st(d, level); d }
+
+fn formal(s: i64) -> i64 { s * 4 }
+fn constant(s: i64) -> i64 { s * 4 + 1 }
+fn variable(s: i64) -> i64 { s * 4 + 2 }
+static mut NUMBERED: i64 = 0;
+fn numbered() -> i64 { @unsafe { NUMBERED = NUMBERED + 1; NUMBERED * 4 + 3 } }
+
+fn most(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn least(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+fn has(l: i64, k: i64) -> bool { let mut p: i64 = l; while p != 0 { if ld(p) == k { return true; } p = ld(p + 8); } false }
+fn also(l: i64, k: i64) -> i64 { if has(l, k) { return l; } let p: i64 = grab(2); st(p, k); st(p + 8, l); p }
+fn both(l: i64, m: i64) -> i64 { let mut r: i64 = l; let mut p: i64 = m; while p != 0 { r = also(r, ld(p)); p = ld(p + 8); } r }
+// The first one with a key counts, and it is the lowest.
+fn limit_of(l: i64, k: i64) -> i64 { let mut p: i64 = l; while p != 0 { if ld(p) == k { return ld(p + 8); } p = ld(p + 16); } return -1; }
+fn limited(l: i64, k: i64, v: i64) -> i64 {
+    let old: i64 = limit_of(l, k);
+    if old >= 0 && old <= v { return l; }
+    let p: i64 = grab(3); st(p, k); st(p + 8, v); st(p + 16, l); p
+}
+fn all_limited(l: i64, keys: i64, v: i64) -> i64 { let mut r: i64 = l; let mut p: i64 = keys; while p != 0 { r = limited(r, ld(p), v); p = ld(p + 8); } r }
+// The same, and it is the highest.
+fn needed_by(l: i64, k: i64, i: i64) -> i64 { let mut p: i64 = l; while p != 0 { if ld(p) == k && ld(p + 8) == i { return ld(p + 16); } p = ld(p + 24); } return -1; }
+fn needs(l: i64, k: i64, i: i64, v: i64) -> i64 {
+    if needed_by(l, k, i) >= v { return l; }
+    let p: i64 = grab(4); st(p, k); st(p + 8, i); st(p + 16, v); st(p + 24, l); p
+}
+fn is_coupled(l: i64, o: i64, i: i64, k: i64) -> bool { let mut p: i64 = l; while p != 0 { if ld(p) == o && ld(p + 8) == i && ld(p + 16) == k { return true; } p = ld(p + 24); } false }
+fn coupled(l: i64, o: i64, i: i64, k: i64) -> i64 {
+    if is_coupled(l, o, i, k) { return l; }
+    let p: i64 = grab(4); st(p, o); st(p + 8, i); st(p + 16, k); st(p + 24, l); p
+}
+
+// What may be left out: the names in keys, a row of n words with one key every step words.
+fn among(keys: i64, step: i64, n: i64, k: i64) -> bool { let mut i: i64 = 0; while i < n { if ld(keys + i * step * 8) == k { return true; } i = i + 1; } false }
+fn names_without(l: i64, keys: i64, step: i64, n: i64) -> i64 { let mut r: i64 = 0; let mut p: i64 = l; while p != 0 { if !among(keys, step, n, ld(p)) { r = also(r, ld(p)); } p = ld(p + 8); } r }
+fn limits_into(to: i64, l: i64, keys: i64, step: i64, n: i64) -> i64 { let mut r: i64 = to; let mut p: i64 = l; while p != 0 { if !among(keys, step, n, ld(p)) { r = limited(r, ld(p), ld(p + 8)); } p = ld(p + 16); } r }
+fn needs_into(to: i64, l: i64, keys: i64, step: i64, n: i64) -> i64 { let mut r: i64 = to; let mut p: i64 = l; while p != 0 { if !among(keys, step, n, ld(p)) { r = needs(r, ld(p), ld(p + 8), ld(p + 16)); } p = ld(p + 24); } r }
+// how: 0 leaves out a pair whose two names are both among the keys, 1 one with any of them, 2 one whose second name is.
+fn coupled_into(to: i64, l: i64, keys: i64, step: i64, n: i64, how: i64) -> i64 {
+    let mut r: i64 = to;
+    let mut p: i64 = l;
+    while p != 0 {
+        let a: bool = among(keys, step, n, ld(p));
+        let b: bool = among(keys, step, n, ld(p + 16));
+        if !(if how == 0 { a && b } else if how == 1 { a || b } else { b }) { r = coupled(r, ld(p), ld(p + 8), ld(p + 16)); }
+        p = ld(p + 24);
+    }
+    r
+}
+
+// ---------- the data of an operator ----------
+
+const HAS: i64 = 0;             // its data from outside, without its parameters
+const COUNT: i64 = 8;
+const FORMALS: i64 = 16;        // [key, how many arguments it takes itself]
+const HIGHEST: i64 = 24;        // maxLevels
+const WEIGHTS: i64 = 32;        // 1 when the level of the argument counts for the whole
+const FAITHFUL: i64 = 40;       // isLeibnizArg
+const INSIDE: i64 = 48;         // the data of its body
+const CHECKED: i64 = 56;        // levelChecked
+const BUILT_IN: i64 = 64;       // the number of a built-in operator, or 0
+fn operator(n: i64, formals: i64) -> i64 {
+    let r: i64 = grab(9);
+    st(r + HAS, data(0)); st(r + COUNT, n); st(r + FORMALS, formals); st(r + INSIDE, data(0));
+    st(r + HIGHEST, grab(n + 1)); st(r + WEIGHTS, grab(n + 1)); st(r + FAITHFUL, grab(n + 1));
+    let mut i: i64 = 0;
+    while i < n { st(ld(r + HIGHEST) + i * 8, TEMPORAL); st(ld(r + FAITHFUL) + i * 8, 1); i = i + 1; }
+    r
+}
+fn highest(r: i64, i: i64) -> i64 { if i < ld(r + COUNT) { item(ld(r + HIGHEST), i) } else { TEMPORAL } }
+fn faithful(r: i64) -> bool { let mut i: i64 = 0; while i < ld(r + COUNT) { if item(ld(r + FAITHFUL), i) == 0 { return false; } i = i + 1; } true }
+// getMinMaxLevel and getOpLevelCond
+fn has_to_take(r: i64, i: i64, j: i64) -> i64 { if ld(r + BUILT_IN) != 0 { 0 } else { most(needed_by(ld(ld(r + INSIDE) + ARGUMENTS), item(ld(r + FORMALS), 2 * i), j), 0) } }
+fn gets_part_of(r: i64, i: i64, j: i64, k: i64) -> bool {
+    let p: i64 = ld(r + BUILT_IN);
+    // SelectSeq and SortSeq give members of the sequence to the operator.
+    if p != 0 { return (p == resolve.P_SELECTSEQ || p == resolve.P_SORTSEQ) && i == 1 && j == 0; }
+    is_coupled(ld(ld(r + INSIDE) + COUPLED), item(ld(r + FORMALS), 2 * i), k, item(ld(r + FORMALS), 2 * j))
+}
+
+// OpDefNode.levelCheck: what is known when the data of the body is b.
+fn defined(r: i64, b: i64) {
+    let n: i64 = ld(r + COUNT);
+    let f: i64 = ld(r + FORMALS);
+    let h: i64 = ld(r + HAS);
+    let mut i: i64 = 0;
+    st(r + INSIDE, b);
+    st(h, most(ld(h), ld(b)));
+    while i < n {
+        let l: i64 = limit_of(ld(b + LIMITS), item(f, 2 * i));
+        if l >= 0 { st(ld(r + HIGHEST) + i * 8, least(item(ld(r + HIGHEST), i), l)); }
+        if has(ld(b + PARAMS), item(f, 2 * i)) { st(ld(r + WEIGHTS) + i * 8, 1); }
+        if has(ld(b + SPOILED), item(f, 2 * i)) { st(ld(r + FAITHFUL) + i * 8, 0); }
+        i = i + 1;
+    }
+    st(h + PARAMS, both(ld(h + PARAMS), names_without(ld(b + PARAMS), f, 2, n)));
+    st(h + ALL, both(ld(h + ALL), names_without(ld(b + ALL), f, 2, n)));
+    st(h + SPOILED, both(ld(h + SPOILED), names_without(ld(b + SPOILED), f, 2, n)));
+    st(h + LIMITS, limits_into(0, ld(b + LIMITS), f, 2, n));
+    st(h + ARGUMENTS, needs_into(0, ld(b + ARGUMENTS), f, 2, n));
+    st(h + COUPLED, coupled_into(ld(h + COUPLED), ld(b + COUPLED), f, 2, n, 0));
+}
+
+fn formals_of(params: i64, from: i64, to: i64) -> i64 {
+    let f: i64 = grab(2 * (to - from) + 1);
+    let mut i: i64 = from;
+    while i < to { st(f + (i - from) * 16, formal(item(params, 2 * i))); st(f + (i - from) * 16 + 8, item(params, 2 * i + 1)); i = i + 1; }
+    f
+}
+
+static mut ROUND: i64 = 1;      // the argument itr of levelCheck
+static mut THEMSELVES: i64 = 0; // the definitions f[x \in S] == e that are being looked at and use f
+fn of_definition(d: i64) -> i64 {
+    @unsafe {
+        if ld(d + F_ROOT) != 0 { return of_instance(d); }
+        let n: i64 = ld(d + F_COUNT);
+        if ld(d + F_DATA) == 0 { st(d + F_DATA, operator(n, formals_of(ld(d + F_PARAMS), 0, n))); }
+        let r: i64 = ld(d + F_DATA);
+        if ld(r + CHECKED) >= ROUND || ld(d + F_SECTION) == 0 && ld(r + CHECKED) > 0 { return r; }
+        st(r + CHECKED, ROUND);
+        let b: i64 = ld(d + F_BODY);
+        if b == 0 { return r; }
+        let itself: bool = kind(b) == N_FCN && nc(b) == 2;
+        if itself { add(THEMSELVES, d); }
+        defined(r, of(b, 0));
+        if itself { mem.cut(THEMSELVES, cnt(THEMSELVES) - 1); }
+        r
+    }
+}
+
+// The operators of TLA+ itself and of TLC's own modules, as BuiltInOperators.java and those modules define them.
+fn built_in(p: i64, n: i64, s: i64) -> i64 {
+    let r: i64 = operator(n, 0);
+    st(r + BUILT_IN, p);
+    let own: i64 = resolve.own_level(R_PRIM, p);
+    st(ld(r + HAS), own);
+    let mut i: i64 = 0;
+    while i < n {
+        // In Reals a/b is CHOOSE m \in Real : m*b = a, and m*b is TRUE.
+        let ignored: bool = resolve.ignored(R_PRIM, p, i) || p == resolve.P_UNSUPPORTED && s == lex.name("/") && i == 1;
+        let free: bool = ignored || p == resolve.P_MAPSTO && i == 1 || p == resolve.P_SETTOBAG || p == resolve.P_RANDOM;
+        st(ld(r + HIGHEST) + i * 8, if free { TEMPORAL } else { resolve.limit(R_PRIM, p, i) });
+        st(ld(r + WEIGHTS) + i * 8, if own > 0 || ignored { 0 } else { 1 });
+        st(ld(r + FAITHFUL) + i * 8, if own > 0 { 0 } else { 1 });
+        i = i + 1;
+    }
+    r
+}
+
+// ---------- expressions ----------
+
+fn too_high(n: i64) { resolve.semantic(n, "Level error: the level of an argument exceeds the maximum level allowed by the operator.", 0, ""); }
+
+// Something given for a parameter: [its data, the operator that it is or 0, the key when it is an operator that is a parameter itself or 0]
+const GIVEN_OPERATOR: i64 = 8; const GIVEN_KEY: i64 = 16;
+// OpArgNode does not pass on which names stand below a prime or ENABLED.
+fn given(x: i64, o: i64, k: i64) -> i64 { let g: i64 = grab(3); let d: i64 = if o != 0 { copied(x) } else { x }; if o != 0 { st(d + SPOILED, 0); } st(g, d); st(g + 8, o); st(g + 16, k); g }
+fn one_name(level: i64, k: i64) -> i64 { let d: i64 = data(level); st(d + PARAMS, also(0, k)); st(d + ALL, ld(d + PARAMS)); d }
+fn as_given(x: i64, e: i64) -> i64 {
+    if kind(x) == N_LAMBDA {
+        let r: i64 = operator(nn(x), formals_of(nb(x), 0, nn(x)));
+        defined(r, of(na(x), e));
+        return given(ld(r + HAS), r, 0);
+    }
+    if kind(x) != R_OPER { return given(of(x, e), 0, 0); }
+    if na(x) == R_PARAM { return given(one_name(0, formal(nb(x))), 0, formal(nb(x))); }
+    if na(x) == R_PRIM { let r: i64 = built_in(nb(x), nn(x), 0); return given(ld(r + HAS), r, 0); }
+    given_definition(nb(x))
+}
+fn given_definition(d: i64) -> i64 {
+    if ld(d + F_DECLARED) == 1 { let k: i64 = constant(ld(d + F_NAME)); return given(one_name(0, k), 0, if ld(d + F_COUNT) > 0 { k } else { 0 }); }
+    let r: i64 = of_definition(d);
+    given(ld(r + HAS), if ld(d + F_COUNT) > 0 { r } else { 0 }, 0)
+}
+
+fn copied(d: i64) -> i64 { let r: i64 = grab(7); let mut i: i64 = 0; while i < 7 { st(r + i * 8, ld(d + i * 8)); i = i + 1; } r }
+// All that x depends on is part of r too, with the same limits, but for the bound names in keys.
+fn joined(r: i64, x: i64, keys: i64, n: i64) {
+    st(r + LIMITS, limits_into(ld(r + LIMITS), ld(x + LIMITS), keys, 1, n));
+    st(r + ARGUMENTS, needs_into(ld(r + ARGUMENTS), ld(x + ARGUMENTS), 0, 1, 0));
+    st(r + COUPLED, coupled_into(ld(r + COUPLED), ld(x + COUPLED), keys, 1, n, 2));
+    st(r + ALL, both(ld(r + ALL), names_without(ld(x + ALL), keys, 1, n)));
+    st(r + SPOILED, both(ld(r + SPOILED), names_without(ld(x + SPOILED), keys, 1, n)));
+}
+fn counted(r: i64, x: i64, keys: i64, n: i64) { st(r, most(ld(r), ld(x))); st(r + PARAMS, both(ld(r + PARAMS), names_without(ld(x + PARAMS), keys, 1, n))); }
+// An operand of a built-in form of the node n that may have the level top. own is true for a form with a level of its own, where the
+// level of the operand does not count.
+fn operand(r: i64, n: i64, x: i64, top: i64, own: bool, keys: i64, k: i64) {
+    if ld(x) > top { too_high(n); }
+    joined(r, x, keys, k);
+    if own { st(r + SPOILED, both(ld(r + SPOILED), names_without(ld(x + ALL), keys, 1, k))); } else { counted(r, x, keys, k); }
+    st(r + LIMITS, all_limited(ld(r + LIMITS), names_without(ld(x + PARAMS), keys, 1, k), top));
+}
+
+// The names that the bounds of n bind, and in r what their sets depend on. The names are not limited by that.
+static mut BOUND: i64 = 0; static mut MOVED: bool = false;      // how many names, and whether one of the sets is an action
+fn bounds(r: i64, n: i64, e: i64) -> i64 {
+    let mut c: i64 = 0;
+    let mut i: i64 = 0;
+    while i < nn(n) { c = c + ld(item(nb(n), i) + 16); i = i + 1; }
+    let keys: i64 = grab(c + 1);
+    let mut moved: bool = false;
+    c = 0;
+    i = 0;
+    while i < nn(n) {
+        let b: i64 = item(nb(n), i);
+        let mut j: i64 = 0;
+        while j < ld(b + 16) { st(keys + c * 8, formal(ld(b + 24 + j * 8))); c = c + 1; j = j + 1; }
+        // Several names with one set have the same node.
+        if ld(b + 8) != 0 && (i == 0 || ld(item(nb(n), i - 1) + 8) != ld(b + 8)) {
+            let s: i64 = of(ld(b + 8), e);
+            if ld(s) > ACTION { too_high(n); }
+            if ld(s) == ACTION { moved = true; }
+            joined(r, s, 0, 0);
+            counted(r, s, 0, 0);
+        }
+        i = i + 1;
+    }
+    @unsafe { BOUND = c; MOVED = moved; }
+    keys
+}
+
+// Which levels the operands of the form that was looked at last have: 1 << level, added together.
+static mut MET: i64 = 0;
+// OpApplNode.levelCheck for an operator r with the arguments args.
+fn applied(r: i64, n: i64, args: i64, count: i64, e: i64) -> i64 {
+    let d: i64 = copied(ld(r + HAS));
+    let g: i64 = grab(count + 1);
+    let mut i: i64 = 0;
+    while i < count { st(g + i * 8, as_given(item(args, i), e)); i = i + 1; }
+    let f: i64 = ld(r + FORMALS);
+    i = 0;
+    while i < count {
+        let x: i64 = ld(item(g, i));
+        let o: i64 = ld(item(g, i) + GIVEN_OPERATOR);
+        if ld(x) > highest(r, i) { too_high(n); }
+        joined(d, x, 0, 0);
+        if item(ld(r + WEIGHTS), i) == 1 { counted(d, x, 0, 0); }
+        if item(ld(r + FAITHFUL), i) == 0 { st(d + SPOILED, both(ld(d + SPOILED), ld(x + ALL))); }
+        st(d + LIMITS, all_limited(ld(d + LIMITS), ld(x + PARAMS), highest(r, i)));
+        let k: i64 = ld(item(g, i) + GIVEN_KEY);
+        let takes: i64 = if o != 0 { ld(o + COUNT) } else if k != 0 { nn(item(args, i)) } else { 0 };
+        let mut a: i64 = 0;
+        while a < takes {
+            let need: i64 = has_to_take(r, i, a);
+            if o != 0 && highest(o, a) < need { too_high(n); }
+            if k != 0 { st(d + ARGUMENTS, needs(ld(d + ARGUMENTS), k, a, need)); }
+            let mut j: i64 = 0;
+            while j < count {
+                if gets_part_of(r, i, j, a) {
+                    let y: i64 = ld(item(g, j));
+                    if o != 0 {
+                        if ld(y) > highest(o, a) { too_high(n); }
+                        st(d + LIMITS, all_limited(ld(d + LIMITS), ld(y + PARAMS), highest(o, a)));
+                        if item(ld(o + FAITHFUL), a) == 0 { st(d + SPOILED, both(ld(d + SPOILED), ld(y + ALL))); }
+                    } else {
+                        st(d + ARGUMENTS, needs(ld(d + ARGUMENTS), k, a, ld(y)));
+                        let mut p: i64 = ld(y + PARAMS);
+                        while p != 0 { st(d + COUPLED, coupled(ld(d + COUPLED), k, a, ld(p))); p = ld(p + 8); }
+                    }
+                }
+                j = j + 1;
+            }
+            a = a + 1;
+        }
+        i = i + 1;
+    }
+    let mut met: i64 = 0;
+    i = 0;
+    while i < count { met = met | (1 << ld(ld(item(g, i)))); i = i + 1; }
+    @unsafe { MET = met; }
+    // What the operator gives to one of its parameters, or gives of them to another operator
+    let pairs: i64 = ld(ld(r + HAS) + COUPLED);
+    if pairs != 0 {
+        let mut all: i64 = 0;
+        i = 0;
+        while i < count { all = coupled_into(all, ld(ld(item(g, i)) + COUPLED), 0, 1, 0, 0); i = i + 1; }
+        st(d + COUPLED, coupled_into(all, own_pairs(ld(d + COUPLED), pairs), 0, 1, 0, 0));
+        let mut p: i64 = pairs;
+        while p != 0 {
+            let o: i64 = argument(f, count, g, ld(p));
+            let y: i64 = argument(f, count, g, ld(p + 16));
+            if o != 0 {
+                if ld(o + GIVEN_OPERATOR) != 0 { st(d + LIMITS, limited(ld(d + LIMITS), ld(p + 16), highest(ld(o + GIVEN_OPERATOR), ld(p + 8)))); }
+                st(d + ARGUMENTS, needs(ld(d + ARGUMENTS), ld(p), ld(p + 8), ld(ld(o))));
+                if ld(o + GIVEN_KEY) != 0 { st(d + COUPLED, coupled(ld(d + COUPLED), ld(o + GIVEN_KEY), ld(p + 8), ld(p + 16))); }
+            } else if y != 0 {
+                let mut q: i64 = ld(ld(y) + PARAMS);
+                while q != 0 { st(d + COUPLED, coupled(ld(d + COUPLED), ld(p), ld(p + 8), ld(q))); q = ld(q + 8); }
+            } else { st(d + COUPLED, coupled(ld(d + COUPLED), ld(p), ld(p + 8), ld(p + 16))); }
+            p = ld(p + 24);
+        }
+    }
+    d
+}
+// Those of l that are not among pairs
+fn own_pairs(l: i64, pairs: i64) -> i64 {
+    let mut r: i64 = 0;
+    let mut p: i64 = l;
+    while p != 0 { if !is_coupled(pairs, ld(p), ld(p + 8), ld(p + 16)) { r = coupled(r, ld(p), ld(p + 8), ld(p + 16)); } p = ld(p + 24); }
+    r
+}
+fn argument(formals: i64, count: i64, g: i64, k: i64) -> i64 { let mut i: i64 = 0; while formals != 0 && i < count { if item(formals, 2 * i) == k { return item(g, i); } i = i + 1; } 0 }
+
+// The same for an operator that is a parameter or a declared constant, with the key k.
+fn applied_name(k: i64, n: i64, args: i64, count: i64, e: i64) -> i64 {
+    let d: i64 = one_name(0, k);
+    let mut i: i64 = 0;
+    while i < count {
+        let x: i64 = ld(as_given(item(args, i), e));
+        joined(d, x, 0, 0);
+        counted(d, x, 0, 0);
+        st(d + ARGUMENTS, needs(ld(d + ARGUMENTS), k, i, ld(x)));
+        let mut p: i64 = ld(x + PARAMS);
+        while p != 0 { st(d + COUPLED, coupled(ld(d + COUPLED), k, i, ld(p))); p = ld(p + 8); }
+        i = i + 1;
+    }
+    d
+}
+
+// The data of an expression. e is that of the @ in it, or 0.
+fn of(n: i64, e: i64) -> i64 {
+    let k: i64 = kind(n);
+    if k == N_INT || k == N_STR || k == R_MODEL { return data(0); }
+    if k == N_AT { return if e == 0 { data(0) } else { e }; }
+    if k == R_VAR { return one_name(VARIABLE, variable(resolve.alone_variable(na(n)))); }
+    if k == R_LOCAL { return one_name(0, formal(na(n))); }
+    if k == R_PARAM { return applied_name(formal(na(n)), n, nb(n), nn(n), e); }
+    if k == R_OPER || k == N_LAMBDA { return ld(as_given(n, e)); }
+    if k == R_CALL || k == R_LETREF {
+        let d: i64 = na(n);
+        if ld(d + F_DECLARED) == 1 { return applied_name(constant(ld(d + F_NAME)), n, nb(n), nn(n), e); }
+        if resolve.listed(@unsafe { THEMSELVES }, d) { return data(0); }
+        return applied(of_definition(d), n, nb(n), nn(n), e);
+    }
+    let mut r: i64 = data(0);
+    if k == N_LABEL {
+        // LabelNode forgets the same as a LET.
+        r = copied(of(na(n), e));
+        st(r + SPOILED, 0);
+    } else if k == R_PRIM {
+        r = applied(built_in(na(n), nn(n), nc(n)), n, nb(n), nn(n), e);
+        check_formula(n, k, na(n), @unsafe { MET });
+    } else if k == N_LET {
+        r = of_let(n, e);
+    } else if k == N_EXCEPT {
+        let f: i64 = of(na(n), e);
+        operand(r, n, f, ACTION, false, 0, 0);
+        // The @ of an update has what stands before it, but nothing is limited by that.
+        let before: i64 = copied(f);
+        let mut i: i64 = 0;
+        while i < nn(n) {
+            let u: i64 = item(nb(n), i);
+            let path: i64 = data(0);
+            let mut j: i64 = 0;
+            while j < ld(u + 8) { if ld(u + 16 + j * 16) == 0 { operand(path, n, of(ld(u + 24 + j * 16), e), ACTION, false, 0, 0); } j = j + 1; }
+            let pair: i64 = data(0);
+            let v: i64 = of(ld(u), copied(before));
+            operand(pair, n, path, TEMPORAL, false, 0, 0);
+            operand(pair, n, v, TEMPORAL, false, 0, 0);
+            operand(r, n, pair, ACTION, false, 0, 0);
+            joined(before, pair, 0, 0);
+            counted(before, pair, 0, 0);
+            i = i + 1;
+        }
+    } else if k == N_ALL || k == N_EX || k == N_CHOOSE || k == N_FILTER || k == N_MAP || k == N_FCN || k == N_TEMPORAL {
+        let own: i64 = resolve.own_level(k, 0);
+        let keys: i64 = bounds(r, n, e);
+        let c: i64 = @unsafe { BOUND };
+        let moved: bool = @unsafe { MOVED };
+        let x: i64 = of(na(n), e);
+        operand(r, n, x, if k == N_CHOOSE || k == N_FILTER || k == N_MAP { ACTION } else { TEMPORAL }, own > 0, keys, c);
+        st(r, most(ld(r), own));
+        if moved && ld(r) == TEMPORAL && (k == N_ALL || k == N_EX) { resolve.semantic(n, "Action-level bound of quantified temporal formula.", 0, ""); }
+        // f[x \in S] == e is an operator around the function.
+        if k == N_FCN && nc(n) != 0 { let whole: i64 = data(0); operand(whole, n, r, TEMPORAL, false, 0, 0); r = whole; }
+    } else {
+        let own: i64 = resolve.own_level(k, 0);
+        let mut i: i64 = 0;
+        let mut met: i64 = 0;
+        // A CASE and the fields of a record have pairs, which limit nothing more.
+        while resolve.part(n, i) != -1 {
+            let x: i64 = resolve.part(n, i);
+            if x != 0 { let d: i64 = of(x, e); met = met | (1 << ld(d)); operand(r, n, d, resolve.limit(k, 0, i), own > 0, 0, 0); }
+            i = i + 1;
+        }
+        st(r, most(ld(r), own));
+        check_formula(n, k, 0, met);
+    }
+    r
+}
+
+// What the parser says about actions in temporal formulas.
+fn no_form(n: i64) -> bool { let k: i64 = kind(n); k == N_LET || k == N_AT || k == N_LABEL }
+fn check_formula(n: i64, k: i64, p: i64, met: i64) {
+    let action: bool = met & (1 << ACTION) != 0;
+    if !action { return; }
+    if k == N_BOX && kind(na(n)) != N_SQUARE && !no_form(na(n)) { resolve.semantic(n, "[] followed by action not of form [A]_v.", 0, ""); }
+    if k == N_DIAMOND && kind(na(n)) != N_ANGLE && !no_form(na(n)) { resolve.semantic(n, "<> followed by action not of form <<A>>_v.", 0, ""); }
+    if p == resolve.P_LEADSTO || p == resolve.P_WHILE { resolve.semantic(n, "Action used where only temporal formula or state predicate allowed.", 0, ""); }
+    if met & (1 << TEMPORAL) != 0 && (k == N_CONJ || k == N_DISJ || p == resolve.P_IMPLIES || p == resolve.P_EQUIV) {
+        resolve.semantic(n, "An operator has both temporal formula and action as arguments.", 0, "");
+    }
+}
+
+// LetInNode.levelCheck: all definitions are looked at and limit what they use, but only the body gives the level.
+fn of_let(n: i64, e: i64) -> i64 {
+    let r: i64 = copied(of(na(n), e));
+    // SANY forgets here which names stand below a prime or ENABLED.
+    st(r + SPOILED, 0);
+    let mut i: i64 = 0;
+    while i < nn(n) {
+        let d: i64 = item(nb(n), i);
+        i = i + 1;
+        // What the WITH puts in is looked at with the instance.
+        if ld(d + F_PLACE) == 0 || ld(d + F_ROOT) != 0 && shown(d) == HIDDEN { continue; }
+        let h: i64 = ld(of_definition(d) + HAS);
+        st(r + LIMITS, limits_into(ld(r + LIMITS), ld(h + LIMITS), 0, 1, 0));
+        st(r + ARGUMENTS, needs_into(ld(r + ARGUMENTS), ld(h + ARGUMENTS), 0, 1, 0));
+        let f: i64 = ld(of_definition(d) + FORMALS);
+        st(r + COUPLED, coupled_into(ld(r + COUPLED), ld(h + COUPLED), f, 2, ld(d + F_COUNT), 1));
+    }
+    i = 0;
+    while nc(n) != 0 && i < cnt(nc(n)) { st(r + COUPLED, coupled_into(ld(r + COUPLED), ld(instance_data(at(nc(n), i)) + COUPLED), 0, 1, 0, 0)); i = i + 1; }
+    r
+}
+
+// ---------- instances ----------
+
+fn outermost(d: i64) -> i64 { let mut r: i64 = ld(d + F_ROOT); while r != 0 && resolve.root_parent(r) != 0 { r = resolve.root_parent(r); } r }
+
+// What a WITH, or the same name outside, gives for the declared name with the key k: as given() makes it, or 0.
+fn sub(root: i64, k: i64) -> i64 {
+    let l: i64 = resolve.root_given(root);
+    let mut i: i64 = 0;
+    while i < cnt(l) {
+        if (if at(l, i + 2) == 0 { constant(at(l, i)) } else { variable(at(l, i)) }) == k { return given_by(l, i); }
+        i = i + resolve.GIVEN_WORDS;
+    }
+    0
+}
+fn given_by(l: i64, i: i64) -> i64 {
+    if at(l, i + 3) == 0 { let g: i64 = meant(at(l, i + 1)); mem.put(l, i + 3, g); }
+    at(l, i + 3)
+}
+fn meant(m: i64) -> i64 {
+    if ld(m) == resolve.E_VAR { return given(one_name(VARIABLE, variable(resolve.alone_variable(ld(m + 8)))), 0, 0); }
+    if ld(m) == resolve.E_PRIM { let r: i64 = built_in(ld(m + 8), ld(m + 16), 0); return given(ld(r + HAS), if ld(m + 16) > 0 { r } else { 0 }, 0); }
+    let d: i64 = ld(m + 8);
+    let own: i64 = ld(d + F_COUNT) - ld(d + F_OUTER);
+    let b: i64 = ld(d + F_BODY);
+    if ld(d + F_PLACE) != 0 || ld(d + F_DECLARED) == 1 || b == 0 { return given_definition(d); }
+    // An expression, a LAMBDA, or an operator that is a parameter
+    if own == 0 { return given(of(b, 0), 0, 0); }
+    if kind(b) == R_PARAM && ld(d + F_FRESH) == 0 { return given(one_name(0, formal(na(b))), 0, formal(na(b))); }
+    let r: i64 = operator(own, formals_of(ld(d + F_PARAMS), ld(d + F_OUTER), ld(d + F_COUNT)));
+    defined(r, of(b, 0));
+    given(ld(r + HAS), r, 0)
+}
+fn names_for(root: i64, k: i64, which: i64) -> i64 { let g: i64 = sub(root, k); if g != 0 { ld(ld(g) + which) } else { also(0, k) } }
+
+// SubstInNode.levelCheck and the three functions of Subst.java: the data b of something in the module of an instance, as it is outside.
+fn put_in(root: i64, b: i64) -> i64 {
+    let r: i64 = data(ld(b));
+    let own: bool = !is_constant(module_at(root));
+    let mut p: i64 = ld(b + PARAMS);
+    while p != 0 {
+        let g: i64 = sub(root, ld(p));
+        if g != 0 { st(r, most(ld(r), ld(ld(g)))); }
+        st(r + PARAMS, both(ld(r + PARAMS), names_for(root, ld(p), PARAMS)));
+        p = ld(p + 8);
+    }
+    p = ld(b + ALL);
+    while p != 0 {
+        let g: i64 = sub(root, ld(p));
+        st(r + ALL, both(ld(r + ALL), names_for(root, ld(p), ALL)));
+        if g != 0 { st(r + SPOILED, both(ld(r + SPOILED), ld(ld(g) + SPOILED))); }
+        p = ld(p + 8);
+    }
+    p = ld(b + SPOILED);
+    while p != 0 { st(r + SPOILED, both(ld(r + SPOILED), names_for(root, ld(p), ALL))); p = ld(p + 8); }
+    // getSubLCSet
+    p = ld(b + LIMITS);
+    while p != 0 {
+        let tag: i64 = ld(p) & 3;
+        let l: i64 = if own && tag == 1 { CONSTANT } else if own && tag == 2 { VARIABLE } else { limit_of(ld(b + LIMITS), ld(p)) };
+        st(r + LIMITS, all_limited(ld(r + LIMITS), names_for(root, ld(p), PARAMS), l));
+        p = ld(p + 16);
+    }
+    // getSubALCSet
+    p = ld(b + ARGUMENTS);
+    while p != 0 {
+        let g: i64 = sub(root, ld(p));
+        let k: i64 = if g == 0 { ld(p) } else { ld(g + GIVEN_KEY) };
+        if k != 0 { st(r + ARGUMENTS, needs(ld(r + ARGUMENTS), k, ld(p + 8), ld(p + 16))); }
+        p = ld(p + 24);
+    }
+    // getSubALPSet, and what the other two do with the same pairs
+    p = ld(b + COUPLED);
+    while p != 0 {
+        let o: i64 = sub(root, ld(p));
+        let y: i64 = sub(root, ld(p + 16));
+        if o != 0 && ld(o + GIVEN_OPERATOR) != 0 { st(r + LIMITS, all_limited(ld(r + LIMITS), names_for(root, ld(p + 16), PARAMS), highest(ld(o + GIVEN_OPERATOR), ld(p + 8)))); }
+        let k: i64 = if o == 0 { ld(p) } else { ld(o + GIVEN_KEY) };
+        if y != 0 && k != 0 { st(r + ARGUMENTS, needs(ld(r + ARGUMENTS), k, ld(p + 8), ld(ld(y)))); }
+        if o == 0 { st(r + COUPLED, coupled(ld(r + COUPLED), ld(p), ld(p + 8), ld(p + 16))); }
+        else if k != 0 { let mut q: i64 = names_for(root, ld(p + 16), PARAMS); while q != 0 { st(r + COUPLED, coupled(ld(r + COUPLED), k, ld(p + 8), ld(q))); q = ld(q + 8); } }
+        p = ld(p + 24);
+    }
+    r
+}
+
+// The operators that a module has from its definitions and its instances: [place in the source, name, the places of the instances that it
+// comes through, its data, who sees it]. The same place means the same definition, however often the module is resolved.
+const ENTRY: i64 = 5;
+const OPEN: i64 = 0; const LOCAL: i64 = 1; const HIDDEN: i64 = 2;     // all, the module itself, nobody: it is LOCAL in another module
+fn renamed(b: i64, f: i64, to: i64, n: i64) -> i64 {
+    let r: i64 = data(ld(b));
+    let mut p: i64 = ld(b + PARAMS); while p != 0 { st(r + PARAMS, also(ld(r + PARAMS), other(ld(p), f, to, n))); p = ld(p + 8); }
+    p = ld(b + ALL); while p != 0 { st(r + ALL, also(ld(r + ALL), other(ld(p), f, to, n))); p = ld(p + 8); }
+    p = ld(b + SPOILED); while p != 0 { st(r + SPOILED, also(ld(r + SPOILED), other(ld(p), f, to, n))); p = ld(p + 8); }
+    p = ld(b + LIMITS); while p != 0 { st(r + LIMITS, limited(ld(r + LIMITS), other(ld(p), f, to, n), ld(p + 8))); p = ld(p + 16); }
+    p = ld(b + ARGUMENTS); while p != 0 { st(r + ARGUMENTS, needs(ld(r + ARGUMENTS), other(ld(p), f, to, n), ld(p + 8), ld(p + 16))); p = ld(p + 24); }
+    p = ld(b + COUPLED); while p != 0 { st(r + COUPLED, coupled(ld(r + COUPLED), other(ld(p), f, to, n), ld(p + 8), other(ld(p + 16), f, to, n))); p = ld(p + 24); }
+    r
+}
+fn other(k: i64, f: i64, to: i64, n: i64) -> i64 { let mut i: i64 = 0; while i < n { if item(f, 2 * i) == k { return item(to, 2 * i); } i = i + 1; } k }
+
+fn entries_of(root: i64) -> i64 {
+    if resolve.root_data(root) != 0 { return resolve.root_data(root); }
+    let l: i64 = arr(0);
+    let m: i64 = module_at(root);
+    let outers: i64 = resolve.root_outer(root);
+    let outer: i64 = formals_of(resolve.root_names(root), 0, outers);
+    let from: i64 = if m == 0 { 0 } else { all_of(m) };
+    let mut i: i64 = 0;
+    while from != 0 && i < cnt(from) {
+        let old: i64 = at(from, i + 3);
+        let own: i64 = ld(old + COUNT);
+        // Its own parameters get other names, because an argument of the instance may be called the same.
+        let f: i64 = grab(2 * (outers + own) + 1);
+        let mut j: i64 = 0;
+        while j < outers { st(f + j * 16, item(outer, 2 * j)); st(f + j * 16 + 8, item(outer, 2 * j + 1)); j = j + 1; }
+        j = 0;
+        while j < own { st(f + (outers + j) * 16, numbered()); st(f + (outers + j) * 16 + 8, item(ld(old + FORMALS), 2 * j + 1)); j = j + 1; }
+        let r: i64 = operator(outers + own, f);
+        defined(r, put_in(root, renamed(ld(old + INSIDE), ld(old + FORMALS), f + outers * 16, own)));
+        st(r + CHECKED, 9);
+        let way: i64 = grab(2);
+        st(way, resolve.root_place(root)); st(way + 8, at(from, i + 2));
+        add(l, at(from, i)); add(l, at(from, i + 1)); add(l, way); add(l, r); add(l, if at(from, i + 4) == OPEN { OPEN } else { HIDDEN });
+        i = i + ENTRY;
+    }
+    resolve.set_root_data(root, l);
+    l
+}
+fn same_way(a: i64, b: i64) -> bool { let mut p: i64 = a; let mut q: i64 = b; while p != 0 && q != 0 { if ld(p) != ld(q) { return false; } p = ld(p + 8); q = ld(q + 8); } p == q }
+fn way_to(d: i64) -> i64 { let mut w: i64 = 0; let mut r: i64 = ld(d + F_ROOT); while r != 0 { let n: i64 = grab(2); st(n, resolve.root_place(r)); st(n + 8, w); w = n; r = resolve.root_parent(r); } w }
+fn place_of(l: i64, d: i64) -> i64 {
+    let w: i64 = way_to(d);
+    let mut i: i64 = 0;
+    while i < cnt(l) { if at(l, i) == ld(d + F_PLACE) && at(l, i + 1) == ld(d + F_NAME) && same_way(at(l, i + 2), w) { return i; } i = i + ENTRY; }
+    return -1;
+}
+fn found(l: i64, d: i64) -> i64 { let i: i64 = place_of(l, d); if i < 0 { 0 } else { at(l, i + 3) } }
+// Who sees a definition of an instance.
+fn shown(d: i64) -> i64 { let l: i64 = entries_of(outermost(d)); let i: i64 = place_of(l, d); if i < 0 { HIDDEN } else { at(l, i + 4) } }
+fn of_instance(d: i64) -> i64 {
+    if ld(d + F_DATA) != 0 { return ld(d + F_DATA); }
+    let r: i64 = found(entries_of(outermost(d)), d);
+    if r == 0 { say("unsupported: the level of "); lex.say_name(ld(d + F_NAME)); say(", which comes from an instance\n"); quit(75); }
+    st(d + F_DATA, r);
+    r
+}
+
+// InstanceNode.levelCheck: whether the WITH fits the module.
+fn check_instance(root: i64) {
+    let m: i64 = module_at(root);
+    if m == 0 { return; }
+    let own: bool = !is_constant(m);
+    let inside: i64 = ld(m + M_DATA);
+    let l: i64 = resolve.root_given(root);
+    let mut i: i64 = 0;
+    while i < cnt(l) {
+        let g: i64 = given_by(l, i);
+        let level: i64 = ld(ld(g));
+        let top: i64 = at(l, i + 2);
+        let k: i64 = if top == 0 { constant(at(l, i)) } else { variable(at(l, i)) };
+        let most_there: i64 = limit_of(ld(inside + LIMITS), k);
+        if own && level > top || most_there >= 0 && level > most_there { too_high(resolve.root_place(root)); }
+        let o: i64 = ld(g + GIVEN_OPERATOR);
+        if o != 0 {
+            if !faithful(o) { resolve.semantic(resolve.root_place(root), "Error in instantiating a module: a non-Leibniz operator substituted for a constant operator.", 0, ""); }
+            let mut j: i64 = 0;
+            while j < ld(o + COUNT) { if highest(o, j) < needed_by(ld(inside + ARGUMENTS), k, j) { too_high(resolve.root_place(root)); } j = j + 1; }
+        }
+        i = i + resolve.GIVEN_WORDS;
+    }
+    let mut p: i64 = ld(inside + COUPLED);
+    while p != 0 {
+        let o: i64 = sub(root, ld(p));
+        let y: i64 = sub(root, ld(p + 16));
+        if o != 0 && y != 0 && ld(o + GIVEN_OPERATOR) != 0 && ld(ld(y)) > highest(ld(o + GIVEN_OPERATOR), ld(p + 8)) { too_high(resolve.root_place(root)); }
+        p = ld(p + 24);
+    }
+}
+// What the instance limits in the module that it stands in
+fn instance_data(root: i64) -> i64 {
+    let r: i64 = data(0);
+    let m: i64 = module_at(root);
+    if m == 0 { return r; }
+    let f: i64 = formals_of(resolve.root_names(root), 0, resolve.root_outer(root));
+    let n: i64 = resolve.root_outer(root);
+    limits_without(r, put_in(root, ld(m + M_DATA)), f, n);
+    let l: i64 = resolve.root_given(root);
+    let mut i: i64 = 0;
+    while i < cnt(l) { limits_without(r, ld(given_by(l, i)), f, n); i = i + resolve.GIVEN_WORDS; }
+    r
+}
+// Adds what x limits, but for the n parameters in f.
+fn limits_without(r: i64, x: i64, f: i64, n: i64) {
+    st(r + LIMITS, limits_into(ld(r + LIMITS), ld(x + LIMITS), f, 2, n));
+    st(r + ARGUMENTS, needs_into(ld(r + ARGUMENTS), ld(x + ARGUMENTS), f, 2, n));
+    st(r + COUPLED, coupled_into(ld(r + COUPLED), ld(x + COUPLED), f, 2, n, 1));
+}
+
+// ---------- modules ----------
+
+// A module that was resolved by itself, by resolve.alone, and what is known about it.
+const M_ALONE: i64 = 0; const M_DATA: i64 = 8; const M_ENTRIES: i64 = 16; const M_CONSTANT: i64 = 24; const M_STATE: i64 = 32; const M_INNER: i64 = 40;
+static mut MODULES: i64 = 0;    // [module as it was parsed, its record here]
+fn module_for(x: i64, a: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(MODULES) && at(MODULES, i) != x { i = i + 2; }
+        if i == cnt(MODULES) {
+            let m: i64 = grab(6);
+            st(m + M_CONSTANT, -1); st(m + M_INNER, if a != 0 { 1 } else { 0 });
+            add(MODULES, x); add(MODULES, m);
+            st(m, if a != 0 { a } else { resolve.alone(x, 0) });
+        }
+        // One inside another is only made known here, before anything can ask for it.
+        let m: i64 = at(MODULES, i + 1);
+        if a == 0 && ld(m + M_STATE) == 0 { st(m + M_STATE, 1); check_module(m); }
+        m
+    }
+}
+// The module of an instance, or 0 for one of TLC's own.
+fn module_at(root: i64) -> i64 { let x: i64 = resolve.root_module(root); if x <= 0 { 0 } else { module_for(x, 0) } }
+
+fn is_own(d: i64) -> bool { ld(d + F_ROOT) == 0 && ld(d + F_LET) == 0 && ld(d + F_DECLARED) == 0 && (ld(d + F_PLACE) != 0 || ld(d + F_FACT) == 1) }
+fn all_of(m: i64) -> i64 {
+    if ld(m + M_ENTRIES) != 0 { return ld(m + M_ENTRIES); }
+    let l: i64 = arr(0);
+    st(m + M_ENTRIES, l);
+    let defs: i64 = resolve.alone_definitions(ld(m));
+    let mut i: i64 = 0;
+    // What a module that this one extends has as LOCAL is not part of it.
+    let name: i64 = ld(resolve.alone_module(ld(m)) + parse.M_NAME);
+    while i < cnt(defs) {
+        let d: i64 = at(defs, i);
+        if is_own(d) { add(l, ld(d + F_PLACE)); add(l, ld(d + F_NAME)); add(l, 0); add(l, of_definition(d)); add(l, if ld(d + F_LOCAL) == 0 { OPEN } else if ld(d + F_MODULE) == name { LOCAL } else { HIDDEN }); }
+        i = i + 1;
+    }
+    let roots: i64 = resolve.alone_instances(ld(m));
+    i = 0;
+    while i < cnt(roots) {
+        if at(roots, i + 1) == 0 {
+            let e: i64 = entries_of(at(roots, i));
+            let mut j: i64 = 0;
+            while j < cnt(e) {
+                let mut k: i64 = 0;
+                while k < ENTRY - 1 { add(l, at(e, j + k)); k = k + 1; }
+                add(l, if at(e, j + 4) == HIDDEN { HIDDEN } else if at(roots, i + 2) == 0 { OPEN } else if at(roots, i + 3) == name { LOCAL } else { HIDDEN });
+                j = j + ENTRY;
+            }
+        }
+        i = i + resolve.INSTANCE_WORDS;
+    }
+    l
+}
+// ModuleNode.isConstant
+fn is_constant(m: i64) -> bool {
+    if m == 0 { return true; }
+    if ld(m + M_CONSTANT) < 0 {
+        let mut c: bool = !resolve.has_variable(resolve.alone_module(ld(m)));
+        let l: i64 = if c { all_of(m) } else { 0 };
+        let mut i: i64 = 0;
+        while c && i < cnt(l) { c = at(l, i + 4) == HIDDEN || ld(ld(at(l, i + 3) + INSIDE)) == CONSTANT; i = i + ENTRY; }
+        let t: i64 = resolve.alone_theorems(ld(m));
+        i = 0;
+        while c && i < cnt(t) { c = ld(of(at(t, i), 0)) == CONSTANT; i = i + 1; }
+        st(m + M_CONSTANT, if c { 1 } else { 0 });
+    }
+    ld(m + M_CONSTANT) == 1
+}
+
+fn not_primed(d: i64) {
+    let mut j: i64 = 0;
+    while j < ld(d + F_COUNT) {
+        if item(ld(ld(d + F_DATA) + HIGHEST), j) < ACTION { resolve.semantic(ld(d + F_PLACE), "An argument of the recursive operator ", ld(d + F_NAME), " is primed."); }
+        j = j + 1;
+    }
+}
+
+// The operators of one RECURSIVE section are looked at twice, and they all get the highest level among them.
+fn check_sections(list: i64, inner: bool) {
+    @unsafe {
+        let mut from: i64 = 0;
+        while from < cnt(list) {
+            let mut to: i64 = from;
+            while to < cnt(list) && at(list, to) == at(list, from) { to = to + 2; }
+            let mut i: i64 = from;
+            while i < to {
+                let d: i64 = at(list, i + 1);
+                let n: i64 = ld(d + F_COUNT);
+                if ld(d + F_DATA) == 0 { st(d + F_DATA, operator(n, formals_of(ld(d + F_PARAMS), 0, n))); }
+                let r: i64 = ld(d + F_DATA);
+                let itself: bool = ld(d + F_RECURSIVE) == 1;
+                st(r + CHECKED, if itself { 1 } else { 0 });
+                let mut j: i64 = 0;
+                while itself && j < n { st(ld(r + HIGHEST) + j * 8, ACTION); st(ld(r + WEIGHTS) + j * 8, 1); j = j + 1; }
+                i = i + 2;
+            }
+            let all: i64 = data(0);
+            i = from;
+            ROUND = 1;
+            while i < to {
+                let d: i64 = at(list, i + 1);
+                let r: i64 = ld(d + F_DATA);
+                let itself: bool = ld(d + F_RECURSIVE) == 1;
+                if itself { st(r + CHECKED, 0); }
+                of_definition(d);
+                if itself {
+                    not_primed(d);
+                    counted(all, ld(r + HAS), 0, 0);
+                    st(all + ALL, both(ld(all + ALL), ld(ld(r + HAS) + ALL)));
+                }
+                i = i + 2;
+            }
+            i = from;
+            while i < to {
+                let d: i64 = at(list, i + 1);
+                let r: i64 = ld(d + F_DATA);
+                counted(ld(r + HAS), all, 0, 0);
+                st(ld(r + HAS) + ALL, both(ld(ld(r + HAS) + ALL), ld(all + ALL)));
+                if ld(d + F_RECURSIVE) == 1 { st(r + CHECKED, 1); }
+                i = i + 2;
+            }
+            i = from;
+            ROUND = 2;
+            while i < to { of_definition(at(list, i + 1)); i = i + 2; }
+            // SANY goes through the sections of an inner module once more, for the module around it, and then it knows the levels of
+            // the RECURSIVE operators in a LET.
+            i = from;
+            while inner && i < to { if ld(at(list, i + 1) + F_RECURSIVE) == 1 { not_primed(at(list, i + 1)); } i = i + 2; }
+            ROUND = 1;
+            from = to;
+        }
+    }
+}
+
+// ModuleNode.levelCheck
+fn check_module(m: i64) {
+    let a: i64 = ld(m);
+    let inner: i64 = resolve.alone_inner(a);
+    let mut i: i64 = 0;
+    while i < cnt(inner) { module_for(at(inner, i), at(inner, i + 1)); i = i + 2; }
+    check_sections(resolve.alone_sections(a), ld(m + M_INNER) == 1);
+    i = 0;
+    while i < cnt(inner) { module_for(at(inner, i), 0); i = i + 2; }
+    let defs: i64 = resolve.alone_definitions(a);
+    i = 0;
+    while i < cnt(defs) { if is_own(at(defs, i)) { of_definition(at(defs, i)); } i = i + 1; }
+    let r: i64 = data(0);
+    let facts: i64 = resolve.alone_theorems(a);
+    i = 0;
+    while i < cnt(facts) { limits_without(r, of(at(facts, i), 0), 0, 0); i = i + 1; }
+    let assumes: i64 = resolve.alone_assumes(a);
+    i = 0;
+    while i < cnt(assumes) {
+        let x: i64 = of(at(assumes, i), 0);
+        if ld(x) > CONSTANT { resolve.semantic(at(assumes, i), "Level error: assumptions must be level 0 (Constant).", 0, ""); }
+        // SANY means to limit the constants in it to actions too, but AssumeNode never fills the set that it goes through for that.
+        limits_without(r, x, 0, 0);
+        i = i + 1;
+    }
+    let roots: i64 = resolve.alone_instances(a);
+    i = 0;
+    while i < cnt(roots) { check_instance(at(roots, i)); if at(roots, i + 1) == 0 { limits_without(r, instance_data(at(roots, i)), 0, 0); } i = i + resolve.INSTANCE_WORDS; }
+    if !is_constant(m) { let c: i64 = resolve.alone_constants(a); i = 0; while i < cnt(c) { st(r + LIMITS, limited(ld(r + LIMITS), constant(ld(at(c, i) + F_NAME)), CONSTANT)); i = i + 1; } }
+    let l: i64 = all_of(m);
+    i = 0;
+    while i < cnt(l) { let o: i64 = at(l, i + 3); if at(l, i + 4) != HIDDEN { limits_without(r, ld(o + HAS), ld(o + FORMALS), ld(o + COUNT)); } i = i + ENTRY; }
+    st(m + M_DATA, r);
+}
+
+static mut MAIN: i64 = 0;
+// Called by resolve.parse_all.
+pub fn check() -> i64 {
+    @unsafe {
+        MODULES = arr(0); THEMSELVES = arr(0);
+        MAIN = module_for(resolve.module_of(resolve.MAIN_NAME), 0);
+    }
+    0
+}
+// The level that the parser gives a definition of the checked module.
+pub fn level(d: i64) -> i64 {
+    let r: i64 = found(all_of(@unsafe { MAIN }), d);
+    if r == 0 { resolve.level(resolve.use_of(d)) } else { ld(ld(r + HAS)) }
+}

@@ -237,6 +237,31 @@ fn work_out_keys(end: i64) -> i64 {
     }
     c(ctx.KEYING)
 }
+// The same for what fairness and properties ask about a step, when code.blood has that in functions of their own: the first entry
+// that asks, or 0. Sources below open are complete.
+pub static mut ASKS_APART: fn() -> i64 = nothing;
+pub static mut ASKERS: i64 = 0;         // the functions
+fn first_asking(end: i64, open: i64) -> i64 {
+    @unsafe {
+        let mut first: i64 = 0;
+        let mut i: i64 = 0;
+        // Behind an entry that asks nobody has to look any more.
+        while i < cnt(ASKERS) && c(ctx.NEXT) < (if first == 0 { end } else { first }) {
+            set(ctx.KEYING, c(ctx.NEXT)); set(ctx.KEYED, if first == 0 { end } else { first }); set(ctx.CLOSED, open);
+            set(ctx.STATE, state(c(ctx.FIRST) + c(ctx.SOURCE)));
+            let r: i64 = run(at(ASKERS, i), EXPANDING);
+            if r != ctx.DONE { first = c(ctx.KEYING); }
+            i = i + 1;
+        }
+        first
+    }
+}
+// The first entry up to end that may not be looked up, or 0, with keys for all before it. Only one of the two has something to do:
+// with keys and a property of whole behaviours the engine does not run, see search.blood.
+fn first_bad(end: i64, open: i64) -> i64 {
+    let asks: i64 = first_asking(end, open);
+    if asks != 0 { asks } else { work_out_keys(end) }
+}
 // The source of an entry, when those below open are complete.
 fn source_of(e: i64, open: i64) -> i64 {
     let mut s: i64 = c(ctx.SOURCE);
@@ -284,7 +309,7 @@ fn drain() -> i64 {
         let leaving: fn() -> i64 = value.FAIL_START;
         value.FAIL_START = REPORT;
         mem.release();
-        let bad: i64 = work_out_keys(c(ctx.OUT));
+        let bad: i64 = if c(ctx.FIRST) < 0 { work_out_keys(c(ctx.OUT)) } else { first_bad(c(ctx.OUT), c(ctx.AT)) };
         if bad != 0 { set(ctx.AT, source_of(bad, c(ctx.AT))); }
         look(c(ctx.AT), if bad != 0 { bad } else { c(ctx.OUT) });
         empty_buffer();
@@ -484,6 +509,10 @@ fn write_code() {
         x64.unseal(); x64.rewind();
         write_init();
         write_expand();
+        let apart: fn() -> i64 = ASKS_APART;
+        mem.cut(ASKERS, 0);
+        apart();
+        AHEAD = CHUNK;
         LOOK = visit.lookup(W, layout, CAN | steps | (if live.ON { visit.EDGES } else { 0 }) | (if search.DEADLOCK == 1 { visit.DEADLOCK } else { 0 }) | (if limits { visit.OUTSIDE } else { 0 }), checks);
         if keys.K > 0 { KEYER = keys.keyer(); }
         FINISH = visit.finisher(W);
@@ -536,6 +565,9 @@ fn hidden_source(first: i64, n: i64) -> i64 {
     }
 }
 
+// How many sources are expanded before the asks that stand apart are looked at. When one asks, those behind it are expanded again.
+static mut AHEAD: i64 = 64;
+
 // Expands n states from number first on. Returns false when the search has to start again.
 fn chunk(first: i64, n: i64) -> bool {
     @unsafe {
@@ -543,19 +575,22 @@ fn chunk(first: i64, n: i64) -> bool {
         set(ctx.AT, 0);
         loop {
             empty_buffer();
-            let end: i64 = hidden_source(first, n);
+            let hidden: i64 = hidden_source(first, n);
+            let end: i64 = if cnt(ASKERS) > 0 && hidden > c(ctx.AT) + AHEAD { c(ctx.AT) + AHEAD } else { hidden };
             set(ctx.SOURCES, end);
             let done: bool = run(EXPAND, EXPANDING) == ctx.DONE;
             // What was found before the asked state comes first. Its own entries in the buffer are dropped. The
             // next lookup finds it complete, with nothing more in the buffer.
             let whole: i64 = if done { end } else { c(ctx.AT) };
             let last: i64 = if done { c(ctx.OUT) } else if whole > c(ctx.SOURCE) { ld(end_of(whole - 1)) } else { c(ctx.NEXT) };
-            let bad: i64 = work_out_keys(last);
+            let bad: i64 = first_bad(last, whole);
+            if cnt(ASKERS) > 0 { AHEAD = if bad == 0 { if AHEAD < CHUNK { AHEAD * 2 } else { CHUNK } } else if AHEAD > 1 { AHEAD / 2 } else { 1 }; }
             if bad != 0 { set(ctx.AT, source_of(bad, whole)); look(c(ctx.AT), bad); }
             else {
                 if done || whole > c(ctx.SOURCE) { look(whole, last); }
                 if done && end == n { return true; }
                 set(ctx.AT, whole);
+                if done && end < hidden { continue; }
             }
             let s: i64 = c(ctx.AT);
             take_over(s);
@@ -643,14 +678,14 @@ fn search_for_all(code: i64) {
 
 fn engine() -> i64 {
     @unsafe {
-        if !link.setup() { say("Warning: This processor lacks BMI2 or POPCNT, so the evaluator does the search.\n"); return 0; }
+        if !link.setup() { if !mem.QUIET { mem.message(1000, 3); say("This processor lacks BMI2 or POPCNT, so the evaluator does the search.\n"); } return 0; }
         REPORT = value.FAIL_START;
         search.BEFORE_REPORT = report;
         search.EXPANDED = expanded_so_far;
         C = grab(ctx.BYTES / 8);
         SAVES = grab(3 * SAVED / 8);
         keys.setup(C);
-        STATES = arr(65536); PARENTS = arr(8192); KEPT = arr(0); KEYS = arr(0); ASIDE = grab(search.VARS + 1);
+        STATES = arr(65536); PARENTS = arr(8192); KEPT = arr(0); KEYS = arr(0); ASKERS = arr(0); ASIDE = grab(search.VARS + 1);
         set(ctx.ROWS, value.ROWS);
         set(ctx.BUFFER, mem.pages(FULL + SPARE)); set(ctx.ENDS, grab(64)); set(ctx.DEGREES, grab(32));
         let f: i64 = grab(4);
@@ -687,7 +722,7 @@ pub fn choose() {
     @unsafe {
         search.ENGINE = engine;
         SHAPES = anything; INITIAL = ask; SUCCESSORS = ask; CHECKS = all_checks;
-        LABELS = label_all; LABELLED = nothing;
+        LABELS = label_all; LABELLED = nothing; ASKS_APART = nothing;
         PLACED = nothing; WRITTEN = nothing; MORE_STATS = nothing;
         BEFORE_LOOK = nothing; AFTER_LOOK = nothing; ON_CHECK = nothing;
     }

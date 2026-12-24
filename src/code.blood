@@ -55,7 +55,7 @@ static mut SHARING: bool = false;       // the last try, in which a definition t
 fn too_large() -> bool {
     @unsafe {
         LOOKS = LOOKS + 1; ALL_LOOKS = ALL_LOOKS + 1;
-        let large: bool = LOOKS_ALLOWED > 0 && LOOKS > LOOKS_ALLOWED || LOOKS > (if INITIALLY { INITIAL_LOOKS } else { MOST_LOOKS }) || tape.N > MOST_OPERATIONS || FREE > HEAP + HEAP_BYTES / 2 || tape.labels() > tape.LABELS / 2;
+        let large: bool = LOOKS_ALLOWED > 0 && LOOKS > LOOKS_ALLOWED || LOOKS > (if INITIALLY { INITIAL_LOOKS } else { MOST_LOOKS }) || tape.N > MOST_OPERATIONS || ASKING_LONG || FREE > HEAP + HEAP_BYTES / 2 || tape.labels() > tape.LABELS / 2;
         if large && LOOKS_ALLOWED == 0 { PASSED_SIZE = true; }
         large
     }
@@ -70,8 +70,8 @@ const MISSING: i64 = 20;
 pub const Q_ROW: i64 = 20; pub const Q_HELD: i64 = 21; pub const Q_FILTER: i64 = 22; pub const Q_MAP: i64 = 23; pub const Q_CHOOSE: i64 = 24;
 pub const Q_SET: i64 = 25; pub const Q_OPERATOR: i64 = 26; pub const Q_LARGE: i64 = 27; const Q_DEEP: i64 = 28; const Q_DOMAINS: i64 = 29;
 pub const Q_TWO: i64 = 30; const Q_RULE: i64 = 31; const Q_TEMPORAL: i64 = 32; pub const Q_NONE: i64 = 12;
-const Q_LOST: i64 = 33;
-const REASONS: i64 = 34;
+const Q_LOST: i64 = 33; const Q_APART: i64 = 34;
+const REASONS: i64 = 35;
 fn say_reason(r: i64) {
     say(if r == Q_RANGE { "a number that may pass 32 bits" } else if r == Q_DOMAIN { "an argument that may be outside the domain" }
         else if r == Q_FIT { "a value that may not fit its shape" } else if r == Q_CASE { "a CASE that may have no true guard" }
@@ -83,7 +83,7 @@ fn say_reason(r: i64) {
         else if r == Q_MAP { "a set made from other sets" } else if r == Q_CHOOSE { "CHOOSE" } else if r == Q_SET { "a set that is worked out" }
         else if r == Q_OPERATOR { "a built-in operator" } else if r == Q_LARGE { "too many operations" } else if r == Q_DEEP { "calls that are too deep" }
         else if r == Q_DOMAINS { "a function with a domain that is worked out" } else if r == Q_TWO { "either of two values with nothing in common" }
-        else if r == Q_RULE { "a function that uses itself" } else if r == Q_LOST { "a value that the compiler lost" } else { "a temporal formula" });
+        else if r == Q_RULE { "a function that uses itself" } else if r == Q_LOST { "a value that the compiler lost" } else if r == Q_APART { "a question about a state in a function of its own" } else { "a temporal formula" });
 }
 
 pub static mut LIVE: bool = true;       // whether the place being written can be reached
@@ -2418,8 +2418,9 @@ pub fn updated(f: i64, u: i64, j: i64, e: i64) -> i64 {
     // Only an argument that is no number tells <<>> from an empty function.
     if c_of(g) == 0 { return if numbers_only(x) { f } else { ask(Q_EMPTY) }; }
     if is_known(x) && index_in(b_of(g), a_of(x)) < 0 {
-        // TLC leaves a function as it is when the argument is outside its domain. A sequence refuses what is no number.
-        if lazy(a_of(x)) || !fits_in(a_of(x), b_of(g)) || numbered(g) && kind_of(a_of(x)) != value.INT { return ask(Q_KINDS); }
+        // TLC leaves a function as it is when the argument is outside its domain. A sequence refuses what is no number:
+        // only numbers and model values can be compared with its places.
+        if lazy(a_of(x)) || !fits_in(a_of(x), b_of(g)) || kind_of(a_of(x)) == value.MODEL { return ask(Q_KINDS); }
         return f;
     }
     let at: i64 = argument_place(g, x);
@@ -2780,10 +2781,12 @@ pub fn eval_at(n: i64, e: i64) -> i64 {
 pub static mut RECALL: fn() -> i64 = refuse;
 // A call of an operator that uses itself as a call of generated code, see calls.blood.
 pub static mut CALLED: fn() -> i64 = refuse;
-// Neither knows the variables that an instance has of its own inside ENABLED.
-fn call_code(n: i64, e: i64) -> i64 { @unsafe { if resolve.ANY_OWN && POSSIBLE != 0 { return ask(Q_RULE); } hand(CALLED, 0, n, e, 0, 0, Q_RULE) } }
+// Whether variables that an instance has of its own inside ENABLED may be read. They only differ under a prime, and
+// both calls.blood and recall.blood refuse what reads such a variable there.
+pub fn may_be_own() -> bool { @unsafe { resolve.ANY_OWN && POSSIBLE != 0 } }
+fn call_code(n: i64, e: i64) -> i64 { hand(@unsafe { CALLED }, 0, n, e, 0, 0, Q_RULE) }
 pub fn recall(n: i64, e: i64, condition: bool) -> i64 {
-    @unsafe { if resolve.ANY_OWN && POSSIBLE != 0 { return ask(Q_RULE); } hand(RECALL, if condition { 1 } else { 0 }, n, e, 0, 0, Q_RULE) }
+    @unsafe { hand(RECALL, if condition { 1 } else { 0 }, n, e, 0, 0, Q_RULE) }
 }
 fn in_place_of_ask(n: i64, e: i64, condition: bool, m: i64) -> i64 {
     @unsafe {
@@ -3599,9 +3602,9 @@ fn finish() {
         i = 0;
         while i < cnt(search.ACTION_CONSTRAINTS) && !INITIALLY { go_true(at(search.ACTION_CONSTRAINTS, i), 0, false, outside); i = i + 1; }
         flush();
-        if live.ON && !INITIALLY { ask_as(ASKS_OF_STEP); }
+        if live.ON && !INITIALLY && !APART { ask_here(ASKS_OF_STEP); }
         CUR = after; STATE = after_state;
-        if live.ON { ask_as(if INITIALLY { ASKS_OF_FIRST } else { ASKS_OF_NEXT }); }
+        if live.ON && INITIALLY { ask_as(ASKS_OF_FIRST); } else if live.ON && !APART { ask_here(ASKS_OF_NEXT); }
         let flags: i64 = flags_for(written);
         CUR = cur; STATE = state;
         if same { drive.CAN = drive.CAN | visit.SAME; }
@@ -4554,15 +4557,30 @@ fn go_possible(n: i64, e: i64, found: i64) {
 }
 
 // ENABLED as a value.
+// Those that were too large by themselves. An ENABLED with all of Next in it often is, and an invariant is written again for each
+// entry and each time that the search starts again. This only saves time: it asks where it would have asked in the end.
+static mut LARGE_ENABLED: i64 = 0;
+fn was_too_large(n: i64) -> bool {
+    @unsafe {
+        if LARGE_ENABLED == 0 { LARGE_ENABLED = arr(0); }
+        let mut i: i64 = 0;
+        while i < cnt(LARGE_ENABLED) { if at(LARGE_ENABLED, i) == n { return true; } i = i + 1; }
+        false
+    }
+}
 fn possible() -> i64 {
     @unsafe {
         let list: i64 = N; let e: i64 = E;
+        if was_too_large(item(list, 0)) { return ask(Q_LARGE); }
+        let from: i64 = tape.N; let looks: i64 = LOOKS; let passed: bool = PASSED_SIZE;
         flush();
         let cell: i64 = tape.emit(tape.CELL, int(0), 0, 0);
         EFFECTS = EFFECTS + 1;
         let found: i64 = tape.label();
         let end: i64 = tape.label();
         go_possible(item(list, 0), e, found);
+        // What stands around it may have taken the room, so it has to have used most of it itself.
+        if PASSED_SIZE && !passed && (tape.N - from > MOST_OPERATIONS / 2 || LOOKS - looks > MOST_LOOKS / 2) { add(LARGE_ENABLED, item(list, 0)); }
         let fails: bool = LIVE;
         if !tape.led(found) { return if fails { truth(false) } else { 0 }; }
         go(end);
@@ -4612,13 +4630,167 @@ fn flag_unless(list: i64, flag: i64) -> i64 {
 static mut ASKS_OF_STATE: i64 = 0; static mut ASKS_OF_NEXT: i64 = 0; static mut ASKS_OF_FIRST: i64 = 0; static mut ASKS_OF_STEP: i64 = 0;
 static mut ASKS_OF_STAYING: i64 = 0;    // those of a step that a state makes to itself
 
-fn ask_as(list: i64) {
-    let mut i: i64 = 0;
-    while i < cnt(list) && @unsafe { LIVE } {
-        let on: i64 = tape.label();
-        go_true(at(list, i), 0, false, on);
-        put(on);
-        i = i + 1;
+fn ask_one(n: i64) {
+    let on: i64 = tape.label();
+    go_true(n, 0, false, on);
+    put(on);
+}
+fn ask_as(list: i64) { let mut i: i64 = 0; while i < cnt(list) && @unsafe { LIVE } { ask_one(at(list, i)); i = i + 1; } }
+// Each entry in the code has a copy of those for a step and for the state behind it, where most of them are decided by what is
+// known there. When the copies get too long, the step is written again without them, and a function for each of them goes through
+// all entries of the buffer before anything looks these up. An error in them comes when the state has all its successors, so that is
+// early enough. Each function has room of its own, so one that is too large does not take the others with it.
+const MOST_ASKING: i64 = 20000;         // operations in all copies
+static mut APART: bool = false;         // they are in those functions
+pub static mut ALWAYS_APART: bool = false;      // for tests
+static mut ASKING_LONG: bool = false; static mut ASKING_OPERATIONS: i64 = 0;
+fn ask_here(list: i64) {
+    @unsafe {
+        let from: i64 = tape.N;
+        ask_as(list);
+        ASKING_OPERATIONS = ASKING_OPERATIONS + tape.N - from;
+        if ASKING_OPERATIONS > MOST_ASKING { ASKING_LONG = true; }
+    }
+}
+fn may_be_apart() -> bool { @unsafe { live.ON && !APART && cnt(ASKS_OF_STEP) + cnt(ASKS_OF_NEXT) + cnt(ASKS_OF_STATE) + cnt(ASKS_OF_STAYING) > 0 } }
+// All of those functions together: operations of every attempt. A question that finds no room is left to the evaluator.
+const MOST_APART: i64 = 400000;
+static mut APART_OPERATIONS: i64 = 0;
+fn room_apart() -> bool { @unsafe { APART_OPERATIONS < MOST_APART } }
+// Those about the source itself stay where they are, before its successors, but each is a call of a function with room of its own.
+// It is written once, also when the step is tried again: [question, the word with its address].
+static mut QUESTIONS_WRITTEN: i64 = 0;
+fn ask_by_calls(list: i64) {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(list) && LIVE {
+            if !APART || !tape.may_begin_list() { ask_one(at(list, i)); }
+            else {
+                let code: i64 = question(at(list, i));
+                // One that is never answered leaves nothing to do for the rest of the step.
+                if ld(code) == 0 { ask(Q_APART); return; }
+                flush();
+                EFFECTS = EFFECTS + 1;
+                ask_if(tape.NE, tape.emit(tape.CODE_CALL, 0, 0, code), int(0), Q_APART);
+            }
+            i = i + 1;
+        }
+    }
+}
+fn question(n: i64) -> i64 {
+    @unsafe {
+        let mut i: i64 = 0;
+        while i < cnt(QUESTIONS_WRITTEN) { if at(QUESTIONS_WRITTEN, i) == n { return at(QUESTIONS_WRITTEN, i + 1); } i = i + 2; }
+        let code: i64 = grab(1);
+        let looks: i64 = LOOKS; let passed: bool = PASSED_SIZE;
+        let mut looping: bool = false; let mut sharing: bool = false;
+        let mut first: bool = true;
+        PASSED_SIZE = true;
+        while PASSED_SIZE && !sharing && room_apart() {
+            if !first { sharing = looping || LOOKS > MOST_LOOKS; looping = true; }
+            first = false;
+            LOOKS = 0; PASSED_SIZE = false;
+            write_question(n, code, looping, sharing);
+        }
+        LOOKS = looks; PASSED_SIZE = passed;
+        add(QUESTIONS_WRITTEN, n); add(QUESTIONS_WRITTEN, code);
+        code
+    }
+}
+// Whether what was tried is worth its code: it has an answer for some state, and nothing smaller is tried after it.
+fn worth_it() -> bool { @unsafe { LIVE && (!PASSED_SIZE || SHARING || !room_apart()) } }
+// The function returns 1 when it asks. It sees the source, and NXT as it is here. Without one the word stays 0.
+fn write_question(n: i64, code: i64, looping: bool, sharing: bool) {
+    @unsafe {
+        let place: i64 = begin_other(SOURCE);
+        let testing: bool = TESTING;
+        // As in a test: what the evaluator cannot work out is undecided, and the function asks.
+        TESTING = true;
+        // end_other brings back what the step has.
+        LOOPING = looping; SHARING = sharing;
+        let ask_label: i64 = tape.label();
+        ask_one(n);
+        flush();
+        APART_OPERATIONS = APART_OPERATIONS + tape.N;
+        if worth_it() { end_of_function(ask_label); st(code, x64.assemble_if_short()); }
+        TESTING = testing;
+        end_other(place);
+    }
+}
+// Adds those functions to a list. Each goes through the entries from KEYING to KEYED and asks at the one at KEYING. SOURCE and STATE
+// are those of the first one, and sources below CLOSED have their end in ENDS.
+pub fn asks_apart() -> i64 {
+    @unsafe {
+        if !APART { return 0; }
+        let from: i64 = mem.now();
+        let mut i: i64 = 0;
+        let mut good: bool = true;
+        while i < cnt(ASKS_OF_STEP) && good { good = one_apart(at(ASKS_OF_STEP, i), true); i = i + 1; }
+        i = 0;
+        while i < cnt(ASKS_OF_NEXT) && good { good = one_apart(at(ASKS_OF_NEXT, i), false); i = i + 1; }
+        if !good {
+            // One of them is never answered, so every state with a successor goes to the evaluator.
+            cut(drive.ASKERS, 0);
+            tape.start();
+            tape.emit(tape.LEAVE, 0, 0, ctx.ASK);
+            add(drive.ASKERS, x64.assemble());
+        }
+        MAKING = MAKING + mem.now() - from;
+    }
+    0
+}
+// False when it has no answer for any step.
+fn one_apart(n: i64, of_step: bool) -> bool {
+    @unsafe {
+        let free: i64 = FREE;
+        let next_row: i64 = NXT;
+        let mut code: i64 = 0;
+        let mut first: bool = true;
+        PASSED_SIZE = true;
+        while PASSED_SIZE && !SHARING && room_apart() {
+            if !first { SHARING = LOOPING || LOOKS > MOST_LOOKS; LOOPING = true; }
+            first = false;
+            code = write_apart(n, of_step);
+            NXT = next_row;
+            give_back(free);
+        }
+        LOOPING = false; SHARING = false;
+        if code != 0 { OPERATIONS = OPERATIONS + tape.N; add(drive.ASKERS, code); }
+        code != 0
+    }
+}
+fn write_apart(n: i64, of_step: bool) -> i64 {
+    @unsafe {
+        tape.start();
+        begin_function(SOURCE_ROW);
+        let ask_label: i64 = tape.label();
+        let entry: i64 = tape.emit(tape.CELL, tape.emit(tape.LD, tape.B_CTX, 0, ctx.KEYING), 0, 0);
+        let source: i64 = tape.emit(tape.CELL, tape.emit(tape.LD, tape.B_CTX, 0, ctx.SOURCE), 0, 0);
+        let each: i64 = tape.label(); let ahead: i64 = tape.label(); let found: i64 = tape.label(); let past: i64 = tape.label(); let end: i64 = tape.label();
+        tape.loop_here(each);
+        tape.branch(tape.GEU, entry, tape.load(tape.B_CTX, ctx.KEYED), end);
+        // A source may have no entries, so this goes on until one ends behind the entry, or is still open.
+        tape.loop_here(ahead);
+        tape.branch(tape.GE, source, tape.load(tape.B_CTX, ctx.CLOSED), found);
+        tape.branch(tape.GTU, tape.emit(tape.AT, two(tape.ADD, tape.load(tape.B_CTX, ctx.ENDS), two(tape.SHL, source, int(3))), 0, 0), entry, found);
+        tape.emit(tape.SET, source, two(tape.ADD, source, int(1)), 0);
+        tape.emit(tape.BUMP, tape.B_STATE, 0, drive.W * 8);
+        tape.jump(ahead);
+        tape.here(found);
+        tape.emit(tape.ST, tape.B_CTX, entry, ctx.KEYING);
+        ENTRY_AT = tape.emit(tape.ADD, entry, int(0), 0);
+        tape.branch(tape.NE, two(tape.AND, tape.emit(tape.AT, ENTRY_AT, 0, drive.W * 8), int(ctx.OUTSIDE)), int(0), past);
+        if of_step { NXT = ENTRY_ROW; } else { CUR = ENTRY_ROW; }
+        ask_one(n);
+        flush();
+        APART_OPERATIONS = APART_OPERATIONS + tape.N;
+        if !worth_it() { return 0; }
+        tape.here(past);
+        tape.emit(tape.SET, entry, two(tape.ADD, entry, int(drive.SIZE)), 0);
+        tape.jump(each);
+        tape.here(end);
+        end_of_function(ask_label);
+        x64.assemble_if_short()
     }
 }
 fn can_ask(n: i64) -> bool {
@@ -4700,14 +4872,24 @@ pub fn end_of_function(ask_label: i64) {
     tape.emit(tape.LEAVE, 0, 0, ctx.ASK);
     if left_open(0) { tape.start(); tape.emit(tape.LEAVE, 0, 0, ctx.ASK); }
 }
+// What the evaluator has worked out for a table is a stored value.
+fn condition_in(d: i64) -> i64 { let x: i64 = opened(d); if x != 0 && ld(x) == RAW { opened(hand_row(R_TRUTH, x, 0)) } else { x } }
 fn into_word(word: i64, d: i64, shift: i64) -> i64 {
-    let x: i64 = opened(d);
+    let x: i64 = condition_in(d);
     if x == 0 { lost(); return word; }
     if !is_boolean(x) { ask(Q_BOOLEAN); return word; }
     two(tape.OR, word, two(tape.SHL, strict(x), int(shift)))
 }
-fn opposite(d: i64) -> i64 { let x: i64 = opened(d); if x == 0 { 0 } else { negated(x) } }
+fn opposite(d: i64) -> i64 { let x: i64 = condition_in(d); if x == 0 { 0 } else { negated(x) } }
 
+// Without room for its code a fact is left to the evaluator.
+fn fact_code() -> i64 {
+    let code: i64 = x64.assemble_if_short();
+    if code != 0 { return code; }
+    tape.start();
+    tape.emit(tape.LEAVE, 0, 0, ctx.ASK);
+    x64.assemble()
+}
 fn write_labels() -> i64 {
     @unsafe {
         let ask_label: i64 = begin_fact();
@@ -4735,7 +4917,7 @@ fn write_labels() -> i64 {
         }
         tape.here(end);
         end_of_function(ask_label);
-        x64.assemble()
+        fact_code()
     }
 }
 // Adds a condition to one of the words.
@@ -4763,7 +4945,7 @@ fn write_pair(group: i64) -> i64 {
         if LIVE { tape.emit(tape.ST, tape.B_CTX, word, ctx.MADE); }
         NXT = next;
         end_of_function(ask_label);
-        x64.assemble()
+        fact_code()
     }
 }
 fn write_late(i: i64) -> i64 {
@@ -4773,7 +4955,7 @@ fn write_late(i: i64) -> i64 {
         flush();
         if LIVE { tape.emit(tape.ST, tape.B_CTX, word, ctx.MADE); }
         end_of_function(ask_label);
-        x64.assemble()
+        fact_code()
     }
 }
 
@@ -4783,12 +4965,14 @@ pub fn labels() -> i64 {
         let n: i64 = drive.c(ctx.COUNT);
         PAIR_A = -1;
         x64.unseal(); x64.rewind();
+        let free: i64 = FREE;
         let code: i64 = write_labels();
+        give_back(free);
         PAIRS = grab(live.actions() / live.IN_A_WORD + 1); LATES = grab(live.predicates() + 1);
         let mut i: i64 = 0;
-        while i * live.IN_A_WORD < live.actions() { st(PAIRS + i * 8, write_pair(i)); i = i + 1; }
+        while i * live.IN_A_WORD < live.actions() { st(PAIRS + i * 8, write_pair(i)); give_back(free); i = i + 1; }
         i = 0;
-        while i < live.predicates() { if live.is_late(i) { st(LATES + i * 8, write_late(i)); } i = i + 1; }
+        while i < live.predicates() { if live.is_late(i) { st(LATES + i * 8, write_late(i)); give_back(free); } i = i + 1; }
         x64.seal();
         live.IS_TAKEN = is_taken; live.IS_DISABLED = is_disabled;
         drive.set(ctx.SOURCES, n);
@@ -4944,8 +5128,24 @@ fn concerned(list: i64, i: i64, written: i64) -> bool {
     while w < @unsafe { drive.W } { if (ld(test_word(list, i, 4) + w * 8) & ld(written + w * 8)) != 0 { return true; } w = w + 1; }
     false
 }
-// Whether a test holds for every state that CUR describes. What is written to find out is taken back.
+// Whether a test holds for every state that CUR describes. What is written to find out is taken back. Nobody needs the answer, because a
+// test that may fail is made. So this has room of its own: a large invariant that is looked at for each entry would make the step too large.
+const MOST_PROVING: i64 = 200000;       // expressions looked at for all entries of a step
+static mut PROVING: i64 = 0;
 fn always_holds(list: i64, i: i64) -> bool {
+    @unsafe {
+        // Initial states are made once. Their code has little room, and this counts against it, so that a large Init is given up soon.
+        if INITIALLY { return found_to_hold(list, i); }
+        if PROVING >= MOST_PROVING { return false; }
+        let looks: i64 = LOOKS; let allowed: i64 = LOOKS_ALLOWED; let passed: bool = PASSED_SIZE;
+        LOOKS = 0; LOOKS_ALLOWED = MOST_PROVING - PROVING;
+        let holds: bool = found_to_hold(list, i);
+        PROVING = PROVING + LOOKS;
+        LOOKS = looks; LOOKS_ALLOWED = allowed; PASSED_SIZE = passed;
+        holds
+    }
+}
+fn found_to_hold(list: i64, i: i64) -> bool {
     @unsafe {
         let m: i64 = mark();
         let no: i64 = tape.label();
@@ -5189,7 +5389,7 @@ fn begin_function(row: i64) {
         INITIALLY = false; POSSIBLE = 0;
         LIVE = true; EFFECTS = 0; WAITING_COUNT = 0; PRIMED = false; READ_NEXT = false; CALLS = 0; CUT_OFF = false; TRYING = 0; STRAIGHT = 0; WRITING_OUT = 0; LOOKS_ALLOWED = 0;
         cut(KEPT_IN, 0); cut(ROUNDS, 0); cut(OPS, 0); cut(FACTS, 0);
-        LOOKS = 0; PASSED_SIZE = false; TESTING = false;
+        LOOKS = 0; PASSED_SIZE = false; TESTING = false; ASKING_LONG = false; ASKING_OPERATIONS = 0; PROVING = 0;
         CUR = row;
         STATES = STATES + 1; STATE = STATES;
         let mut i: i64 = 0;
@@ -5207,7 +5407,7 @@ pub fn begin_other(which: i64) -> i64 {
         st(p, if LIVE { 1 } else { 0 }); st(p + 8, QUESTIONS); st(p + 16, EFFECTS); st(p + 24, if CUT_OFF { 1 } else { 0 }); st(p + 32, WHY); st(p + 40, if ASKING { 1 } else { 0 });
         st(p + 48, WAITING_COUNT); st(p + 56, WAITING_TO); st(p + 64, FACTS); st(p + 72, cnt(KEPT_IN)); st(p + 80, CUR); st(p + 88, NXT); st(p + 96, STATE);
         st(p + 104, if PRIMED { 1 } else { 0 }); st(p + 112, if READ_NEXT { 1 } else { 0 }); st(p + 120, CALLS); st(p + 128, ENTRY_AT); st(p + 136, NO); st(p + 144, FILLED); st(p + 152, POSSIBLE);
-        st(p + 160, STRAIGHT); st(p + 168, WRITING_OUT); st(p + 176, LOOKS_ALLOWED); st(p + 184, if INITIALLY { 1 } else { 0 }); st(p + 192, TIMES); st(p + 200, if LOOPING { 1 } else { 0 });
+        st(p + 160, STRAIGHT); st(p + 168, WRITING_OUT); st(p + 176, LOOKS_ALLOWED); st(p + 184, if INITIALLY { 1 } else { 0 }); st(p + 192, TIMES); st(p + 200, if LOOPING { 1 } else { 0 }); st(p + 208, if SHARING { 1 } else { 0 });
         let mut i: i64 = 0;
         while i < REASONS { st(p + (40 + i) * 8, ld(STUBS + i * 8)); i = i + 1; }
         i = 0;
@@ -5237,7 +5437,7 @@ pub fn end_other(p: i64) {
         LIVE = ld(p) == 1; QUESTIONS = ld(p + 8); EFFECTS = ld(p + 16); CUT_OFF = ld(p + 24) == 1; WHY = ld(p + 32); ASKING = ld(p + 40) == 1;
         WAITING_COUNT = ld(p + 48); WAITING_TO = ld(p + 56); mem.unmap(ld(FACTS), ld(FACTS + 16) * 8); FACTS = ld(p + 64); CUR = ld(p + 80); NXT = ld(p + 88); STATE = ld(p + 96);
         PRIMED = ld(p + 104) == 1; READ_NEXT = ld(p + 112) == 1; CALLS = ld(p + 120); ENTRY_AT = ld(p + 128); NO = ld(p + 136); FILLED = ld(p + 144); POSSIBLE = ld(p + 152);
-        STRAIGHT = ld(p + 160); WRITING_OUT = ld(p + 168); LOOKS_ALLOWED = ld(p + 176); INITIALLY = ld(p + 184) == 1; TIMES = ld(p + 192); LOOPING = ld(p + 200) == 1;
+        STRAIGHT = ld(p + 160); WRITING_OUT = ld(p + 168); LOOKS_ALLOWED = ld(p + 176); INITIALLY = ld(p + 184) == 1; TIMES = ld(p + 192); LOOPING = ld(p + 200) == 1; SHARING = ld(p + 208) == 1;
         let mut i: i64 = 0;
         while i < REASONS { st(STUBS + i * 8, ld(p + (40 + i) * 8)); i = i + 1; }
         i = 0;
@@ -5294,10 +5494,10 @@ pub fn initial() -> i64 { ways(true); 0 }
 fn every_step() {
     @unsafe {
         if live.ON {
-            ask_as(ASKS_OF_STATE);
+            ask_by_calls(ASKS_OF_STATE);
             let next: i64 = NXT;
             NXT = CUR;
-            ask_as(ASKS_OF_STAYING);
+            ask_by_calls(ASKS_OF_STAYING);
             NXT = next;
         }
         step(search.ACTION, 0, 0);
@@ -5308,7 +5508,10 @@ fn ways(first: bool) {
         let from: i64 = mem.now();
         let before: i64 = tape.N;
         begin_function(SOURCE_ROW);
-        INITIALLY = first;
+        INITIALLY = first; APART = false;
+        if QUESTIONS_WRITTEN == 0 { QUESTIONS_WRITTEN = arr(0); }
+        cut(QUESTIONS_WRITTEN, 0); APART_OPERATIONS = 0;
+        if ALWAYS_APART && !first && may_be_apart() { APART = true; }
         FILLED = 0; SITES = 0; ROOM = 0; TIMES = 1; COPIES = 1; INITIAL_LOOKS = FEW_LOOKS;
         let m: i64 = mark();
         let free: i64 = FREE;
@@ -5322,11 +5525,12 @@ fn ways(first: bool) {
         }
         else if search.ACTION == 0 { ask(Q_CLOSED); } else { every_step(); }
         end_way(w);
-        // Once more from the start, with loops where there were copies. When that is too large as well, or loops would not
-        // help because it takes too long to look at it all, the definitions that search are remembered too.
+        // Once more from the start: first with one place for what fairness and properties ask about each step, then with loops
+        // where there were copies. When that is too large as well, or loops would not help because it takes too long to look at it
+        // all, the definitions that search are remembered too.
         while PASSED_SIZE && !SHARING && !first {
-            SHARING = LOOPING || LOOKS > MOST_LOOKS;
-            LOOPING = true;
+            if may_be_apart() { APART = true; }
+            else { SHARING = LOOPING || LOOKS > MOST_LOOKS; LOOPING = true; }
             undo(m);
             give_back(free);
             begin_function(SOURCE_ROW);
@@ -5433,7 +5637,7 @@ pub fn choose() {
         if !READY { setup(); }
         // A static that holds a function is null until it is set.
         SETS = refuse; SEQS = refuse; ENABLING = possible; QUANTIFIED = nothing; RECALL = nothing; CALLED = nothing;
-        drive.LABELS = labels;
+        drive.LABELS = labels; drive.ASKS_APART = asks_apart;
         keys.VIEW_SHAPE = view_shape; keys.VIEW = view_words; keys.VIEW_ASKS = view_asks;
         drive.PLACED = prepare; drive.INITIAL = initial; drive.SUCCESSORS = successors; drive.CHECKS = checks; drive.WRITTEN = written; drive.MORE_STATS = say_stats;
     }

@@ -82,7 +82,7 @@ FAULTS = [
     ("a chain that keeps its order when the table grows", "names", "while i < cnt(old) { chain(ROW, at(old, i)); i = i + 1; }", "while i < cnt(old) { chain(ROW, at(old, cnt(old) - 1 - i)); i = i + 1; }"),
     ("a set without room", "keys", "{ return both(s, or_held(shape.subset(v))); }", "{ return both(s, shape.subset(v)); }"),
     ("a step that changes nothing and gets no VIEW", "keys", "if WAY == WHOLE && search.VIEW != 0 { ctx.OUTSIDE }", "if WAY == WHOLE && search.VIEW != 0 { ctx.OUTSIDE | ctx.SAME }"),
-    ("an empty function that is <<>> in the lowest image", "search", "sym.smallest(if VIEW == 0 { plain_row } else { row }, LOWEST, ORDER)", "sym.smallest(plain_row, LOWEST, ORDER)"),
+    ("an empty function that is <<>> in the lowest image", "search", "sym.smallest(if VIEW == 0 { plain_row } else { row }, LOWEST, in_order())", "sym.smallest(plain_row, LOWEST, in_order())"),
     ("a definition of SYMMETRY that is not worked out again", "search", "let mut v: i64 = eval.eval(body, 0);", "let mut v: i64 = if is_constant(d) { ld(d + resolve.F_VALUE) } else { eval.eval(body, 0) };"),
     # keys and counts
     ("keys that are not stored", "visit", "while i < key_length(w) { emit(tape.PUT, to_key,", "while i < key_length(w) - 1 { emit(tape.PUT, to_key,"),

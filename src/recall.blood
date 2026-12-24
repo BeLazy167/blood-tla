@@ -26,31 +26,44 @@ use code.{words, B_WHAT, B_MARK, DESCRIBED, H_VALUE, H_LATER, H_LETDEF, H_OPER};
 
 // ---------- what a text reads ----------
 
-// By node: [node, the variables it reads, those it reads of the next state, 1 when it cannot be remembered, how many names, the names]. The
+// By node: [node, the variables it reads, those it reads of the next state, 1 when it cannot be remembered, 2 more when it uses a
+// variable that an instance may have of its own, 4 more when it does so under a prime, 8 more when a name stands under a prime
+// in what it reaches, how many names, the names]. The
 // names are those that are used in it, also where it binds them itself, each with 1 when it is read, 2 when it is read under a prime, or both.
 const TEXTS: i64 = 4096;
 static mut USED_NAMES: i64 = 0;
 static mut TEXT: i64 = 0;
-static mut READS: i64 = 0; static mut READS_NEXT: i64 = 0; static mut REFUSED: bool = false;
+static mut READS: i64 = 0; static mut READS_NEXT: i64 = 0; static mut REFUSED: bool = false; static mut OWNED: i64 = 0;
+// With G(p) == p' the argument of a call is read in the next state, though it stands under no prime. NAME_PRIMED says that a name
+// stands under a prime somewhere, and with ARGUMENTS_TOO what is given to any operator counts as standing under one.
+static mut NAME_PRIMED: bool = false; static mut ARGUMENTS_TOO: bool = false;
 static mut MET: i64 = 0;        // definitions that have been looked at, each apart under a prime and inside a LET definition
 static mut INSIDE: bool = false;        // in a definition of a LET without arguments, whose names are those of where it stands
 pub fn text_of(n: i64) -> i64 {
     @unsafe {
         let p: i64 = TEXT + (((n >> 3) * 40503 >> 4) & (TEXTS - 1)) * 48;
         if ld(p) != n {
-            READS = 0; READS_NEXT = 0; REFUSED = false; INSIDE = false;
-            mem.cut(MET, 0); mem.cut(USED_NAMES, 0);
-            read(n, false);
+            NAME_PRIMED = false; ARGUMENTS_TOO = false;
+            read_afresh(n);
+            if NAME_PRIMED { ARGUMENTS_TOO = true; read_afresh(n); }
             let c: i64 = mem.cnt(USED_NAMES);
             let names: i64 = grab(c + 1);
             let mut i: i64 = 0;
             while i < c { st(names + i * 8, mem.at(USED_NAMES, i)); i = i + 1; }
             st(p + 32, c / 2); st(p + 40, names);
-            st(p, n); st(p + 8, READS); st(p + 16, READS_NEXT); st(p + 24, if REFUSED { 1 } else { 0 });
+            st(p, n); st(p + 8, READS); st(p + 16, READS_NEXT); st(p + 24, (if REFUSED { 1 } else { 0 }) + OWNED + (if NAME_PRIMED { 8 } else { 0 }));
         }
         p
     }
 }
+fn read_afresh(n: i64) {
+    @unsafe {
+        READS = 0; READS_NEXT = 0; REFUSED = false; OWNED = 0; INSIDE = false;
+        mem.cut(MET, 0); mem.cut(USED_NAMES, 0);
+        read(n, false);
+    }
+}
+pub fn primes_a_name(n: i64) -> bool { (ld(text_of(n) + 24) & 8) != 0 }
 fn changes(p: i64) -> bool {
     p == resolve.P_PRINT || p == resolve.P_PRINTT || p == resolve.P_TIME || p == resolve.P_GET || p == resolve.P_SET || p == resolve.P_RANDOM || p == resolve.P_ANY || p >= resolve.P_CRASH
         || p == resolve.P_ENABLED || p >= resolve.P_CDOT && p <= resolve.P_WHILE
@@ -59,12 +72,15 @@ fn read(n: i64, primed: bool) {
     @unsafe {
         if n == 0 { return; }
         let k: i64 = kind(n);
+        // Without a prime it stands for what was put in, also inside ENABLED.
+        if ld(n + parse.OWN) != 0 { OWNED = OWNED | (if primed { 6 } else { 2 }); }
         if k == R_VAR {
             if na(n) > 61 { REFUSED = true; }
             else if primed { READS_NEXT = READS_NEXT | (1 << na(n)); } else { READS = READS | (1 << na(n)); }
             return;
         }
         if k == N_PRIME { read(na(n), true); return; }
+        if primed && (k == R_LOCAL || k == R_PARAM || k == R_OPER && na(n) == R_PARAM) { NAME_PRIMED = true; }
         // A definition of a LET is found by its address. Its own names are looked up among those that it was bound with.
         let own: bool = k == R_LETREF && nn(n) == 0;
         if !INSIDE && (own || k == R_LOCAL || k == R_PARAM || k == N_AT || k == R_OPER && na(n) == R_PARAM) {
@@ -87,7 +103,8 @@ fn read(n: i64, primed: bool) {
             INSIDE = inside;
         }
         let mut i: i64 = 0;
-        while resolve.part(n, i) != -1 { read(resolve.part(n, i), primed); i = i + 1; }
+        let given: bool = ARGUMENTS_TOO && (k == R_CALL || k == R_LETREF || k == R_PARAM);
+        while resolve.part(n, i) != -1 { read(resolve.part(n, i), primed); if given && !primed { read(resolve.part(n, i), true); } i = i + 1; }
     }
 }
 
@@ -108,7 +125,7 @@ static mut WIRES: i64 = 0;
 fn collect(j: i64, n: i64, e: i64, primed: bool) -> bool {
     // The next text may take the place of this one, so nothing is read from there once that can happen.
     let t: i64 = text_of(n);
-    let refused: bool = ld(t + 24) == 1; let reads: i64 = ld(t + 8); let reads_next: i64 = ld(t + 16);
+    let refused: bool = (ld(t + 24) & 1) == 1 || (ld(t + 24) & (if primed || @unsafe { code.PRIMED } { 6 } else { 4 })) != 0 && code.may_be_own(); let reads: i64 = ld(t + 8); let reads_next: i64 = ld(t + 16);
     let count: i64 = ld(t + 32); let names: i64 = ld(t + 40);
     if refused || primed && reads_next != 0 { return false; }
     if primed { st(j + J_NEXT, ld(j + J_NEXT) | reads); }
@@ -120,6 +137,8 @@ fn collect(j: i64, n: i64, e: i64, primed: bool) -> bool {
         let how: i64 = ld(names + i * 16 + 8);
         if b != 0 && !primed && (how & 1) != 0 && !take(j, b, false) { return false; }
         if b != 0 && (primed || (how & 2) != 0) && !take(j, b, true) { return false; }
+        // What an operator that was passed on puts under a prime is given to it here, where no text shows it.
+        if b != 0 && ld(b + 8) == H_OPER && ld(b + 16) != 0 && primes_a_name(ld(b + 16)) { return false; }
         // An operator that was passed on has the @ of the place where it is applied.
         let a: i64 = if b != 0 && ld(b + 8) == H_OPER { code.find(e, 0) } else { 0 };
         if a != 0 && !take(j, a, primed || (how & 2) != 0) { return false; }
@@ -144,7 +163,7 @@ fn take(j: i64, b: i64, primed: bool) -> bool {
     let p: i64 = place_of(j, b);
     @unsafe { mem.add(WIRES, if p == 0 { ld(j + J_COUNT) } else { (p - j - J_LIST) / 24 }); }
     if p != 0 {
-        if !primed || ld(p + 8) == FIXED || ld(p + 8) == AS_IS && ld(p + 16) == 1 { return true; }
+        if !primed || ld(p + 8) == FIXED && (ld(b + 8) == H_VALUE || !code.may_be_own()) || ld(p + 8) == AS_IS && ld(p + 16) == 1 { return true; }
         if ld(b + B_MARK) == DESCRIBED { return false; }
         let read: bool = ld(p + 8) == AS_IS;
         st(p + 8, AS_IS); st(p + 16, 1);
@@ -153,11 +172,14 @@ fn take(j: i64, b: i64, primed: bool) -> bool {
     if ld(j + J_COUNT) == MOST_NAMES { return false; }
     let how: i64 = ld(b + 8);
     if how == H_VALUE { note(j, b, FIXED, ld(b + 16)); return true; }
+    // Under a prime a constant may stand for a variable of an instance.
+    let own: bool = (primed || @unsafe { code.PRIMED }) && code.may_be_own();
     if ld(b + B_MARK) == DESCRIBED { if primed { return false; } note(j, b, IN_KEY, ld(b + B_WHAT)); return true; }
     let n: i64 = ld(b + 16);
     if n == 0 { return false; }
     if how == H_LATER {
-        if code.name_known(b) {
+        if own { }
+        else if code.name_known(b) {
             let v: i64 = code.closed(n, ld(b + 24));
             if v != code.FAILED && v != NONE { note(j, b, FIXED, v); return true; }
         }

@@ -1,0 +1,27 @@
+// Only the parser, for levels.py: parser FOLDER MODULE LIBRARY [FAULT]. Ends with 150 when it refuses the module. It is built in 20 seconds.
+mod mem;
+mod lex;
+mod parse;
+mod config;
+mod resolve;
+mod levels;
+use mem.{ldb, say, keep, quit};
+fn folder(a: &str) { let p: i64 = keep(a); let n: i64 = str_len(a); let q: i64 = mem.grab(n / 8 + 2); let mut i: i64 = 0; while i < n { mem.stb(q + i, ldb(p + i)); i = i + 1; } mem.stb(q + n, 47); resolve.add_dir(q, n + 1); }
+fn fault(a: &str) {}
+fn main() -> i32 {
+    mem.deep_stack();
+    lex.setup();
+    parse.setup();
+    resolve.setup();
+    @unsafe { resolve.LEVELS = levels.check; }
+    folder(args_get(1));
+    folder(args_get(3));
+    if args_count() > 4 { fault(args_get(4)); }
+    let m: &str = args_get(2);
+    mem.begin();
+    config.read(keep(" "), 0);
+    resolve.parse_all(lex.name_of(keep(m), str_len(m)));
+    say("parsed\n");
+    quit(0);
+    0
+}

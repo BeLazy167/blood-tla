@@ -2,14 +2,14 @@
 
 blood-tla is a model checker for [TLA+](https://lamport.azurewebsites.net/tla/tla.html), written in [Blood](https://github.com/jkindrix/blood). It reads a `.tla` module and a TLC `.cfg` file, and it prints TLC's result lines and exit statuses. It turns the spec into x86-64 machine code inside its own process and then searches breadth first with one thread.
 
-On the 25 models of [tlabench](https://github.com/BeLazy167/tlabench) it gives TLC's answer every time. In its published run it is 162 times as fast as TLC with one worker, as a geometric mean.
+On the 25 models of [tlabench](https://github.com/BeLazy167/tlabench) it gives TLC's answer every time. In its published run version 0.1.0 is 162 times as fast as TLC with one worker, as a geometric mean.
 
 ## Install
 
 Download the program for Linux on x86-64 from the [releases](https://github.com/BeLazy167/blood-tla/releases). It is one static file and needs no libraries.
 
 ```bash
-curl -fsSLO https://github.com/BeLazy167/blood-tla/releases/download/v0.1.0/blood-tla-linux-x64.tar.gz
+curl -fsSLO https://github.com/BeLazy167/blood-tla/releases/download/v0.2.0/blood-tla-linux-x64.tar.gz
 tar xzf blood-tla-linux-x64.tar.gz
 ./blood-tla -config Spec.cfg Spec.tla
 ```
@@ -20,55 +20,88 @@ The processor needs BMI1, BMI2 and POPCNT, which Intel has had since 2013 and AM
 
 | Option | Meaning |
 |---|---|
-| `-config FILE` | The config file. Without it, the module's name with `.cfg`. |
+| `-config FILE` | The config file, with or without `.cfg`. Without it, the module's name with `.cfg`. |
 | `-deadlock` | Do not report deadlocks, as in TLC. |
-| `-DTLA-Library=A:B` | More folders to look for modules in, such as the CommunityModules. |
-| `-workers 1` | Accepted for TLC's sake. Any other number is refused. |
+| `-DTLA-Library=A:B` | More folders to look for modules in. |
+| `-workers N`, `-workers auto` | Accepted. One worker searches, and a line of output says so. |
+| `-nowarning` | Print no warnings, as in TLC. |
+| `-tool` | Put each message between two lines with TLC's code for it, for programs that read the output. |
+| `-dump dot,actionlabels FILE` | Write the state graph for GraphViz, with the name of the action at each step. Not with an `ALIAS`. |
 | `-engine=off` | Search without machine code. |
 | `-stats` | Print what the search did. |
 
+Options of TLC that change nothing here are accepted: `-fp`, `-fpbits`, `-fpmem`, `-lncheck` (but not `off`), `-metadir`, `-checkpoint`, `-cleanup`, `-gzip`, `-seed`, `-aril`, `-modelcheck`, `-noGenerateSpecTE`, `-terse` unless the spec prints a set or a function, and `-maxSetSize` from 1,000,000 on. An option that would change the answer, such as `-simulate` or `-continue`, ends with its name and status 75.
+
+The program can stand in for Java: `blood-tla -Xmx4g -cp tla2tools.jar tlc2.TLC -workers auto Spec.tla` checks `Spec.tla`. The classes `tla2sany.SANY` and `tla2sany.xml.XMLExporter` parse a module. The XML has names, kinds, numbers of arguments and levels, but no expressions.
+
+The [CommunityModules](https://github.com/tlaplus/CommunityModules) are inside the program. A module in the folder where you start it, beside the spec or in `-DTLA-Library` comes before the one inside, as in TLC.
+
+## Checking a recorded run
+
+`blood-tla conform` says whether a logged run of a real program is a behaviour of the spec. The log has one JSON object for each observation:
+
+```bash
+$ cat run.jsonl
+{"state": {"big": 0, "small": 0}}
+{"action": "FillBigJug", "state": {"big": 5}}
+{"action": "BigToSmall", "state": {"big": 2, "small": 3}}
+$ blood-tla conform -trace run.jsonl -config DieHard.cfg DieHard.tla
+Parsing module DieHard
+Trace conforms: 3 observations matched; the recorded run is a behaviour of DieHard.
+```
+
+The action, its params and any variable may be left out. `-hidden N` allows steps that were not logged. The exit status is 0 when the run conforms and
+20 when it does not. The options and the format are those of `everystate conform`. [docs/conform.md](docs/conform.md) defines when a run conforms, and
+`blood-tla conform -help` lists the options.
+
 ## Times
 
-These are medians of whole processes on one cloud VM with an AMD Zen 4 processor, taken on 2026-12-22 with version 0.1.0. TLC 1.8.0 ran in the same session with one worker. Another session can differ by up to 30% for a single model. The times come from a script of this project, not from tlabench's published run.
+These are medians of whole processes on one cloud VM with an AMD Zen 5 processor, taken on 2026-12-24 with version 0.2.0 and tlabench's own harness: 15 runs for blood-tla (3 for PaxosCommit and Philosophers7) and 3 for TLC 1.8.0 with one worker. Over all 25 models the geometric mean is 160 times as fast as TLC. Version 0.1.0 takes the same time on these models. Another session can differ by up to 30% for a single model.
 
 | Model | blood-tla | TLC | Times as fast |
 |---|---:|---:|---:|
-| GameOfLife | 12.3 ms | 14.9 s | 1,214 |
-| CoffeeCan1000 | 90.7 ms | 57.5 s | 634 |
-| DieHard | 1.6 ms | 0.7 s | 476 |
-| PaxosCommit | 434 ms | 164 s | 379 |
-| Sailfish | 174 ms | 58.0 s | 334 |
-| Commit | 37.6 ms | 8.3 s | 220 |
-| Philosophers7 | 2.18 s | 257 s | 118 |
-| EWD998PCal | 797 ms | 51.2 s | 64 |
-| MultiPaxosSmall | 557 ms | 25.7 s | 46 |
+| GameOfLife | 8.0 ms | 8.4 s | 1,043 |
+| CoffeeCan1000 | 61.8 ms | 30.1 s | 487 |
+| PaxosCommit | 272 ms | 91.3 s | 336 |
+| Sailfish | 99.0 ms | 29.4 s | 297 |
+| Commit | 28.4 ms | 4.8 s | 168 |
+| DieHard | 2.4 ms | 0.3 s | 143 |
+| Philosophers7 | 1.30 s | 137.1 s | 105 |
+| EWD998PCal | 476 ms | 29.7 s | 62 |
+| MultiPaxosSmall | 315 ms | 12.8 s | 41 |
 
 MultiPaxosSmall is the slowest of the 25 compared with TLC.
 
 ## What it does not do
 
 - It searches with one worker.
-- It has no simulation mode, no coverage report, no state graph export and no PlusCal translation. Translate PlusCal with TLC's tools first.
+- It has no simulation mode, no coverage report and no PlusCal translation. Translate PlusCal with TLC's tools first.
 - It checks temporal properties once, at the end of the search, as TLC does with `-lncheck final`.
-- It refuses `RandomElement`, `TLCGet` and `TLCSet`. A construct that it does not support ends with a message and status 75 or 150.
+- It refuses the operators of the CommunityModules that read or write files, start programs, draw pictures or do statistics, and `CausalOrder`. They belong to `IOUtils`, `CSV`, `CBOR`, `Json`, `SVG`, `GraphViz`, `Statistics` and `VectorClocks`.
+- It refuses `RandomElement`, `TLCSet`, and `TLCGet` with anything but `"distinct"`. A construct that it does not support ends with a message and status 75 or 150.
 
 ## Where it differs from TLC
 
 - TLC stops when it has to list a set of more than 1,000,000 elements. blood-tla goes on.
 - After an evaluation error the exit status or the printed counts can differ, because TLC works out some parts again.
 - The counterexample for a temporal property can be another one than TLC's.
-- Many error messages use other words.
+- A `Print` in a constant definition of an instance can come in another order, or fewer times, before the search begins.
+- `Print` can write a range as a set: `{0, 1}` where TLC writes `0..1`.
+- `[f EXCEPT ![m] = e]` with a model value `m` outside the domain is refused as unsupported when what the config names can make both a record, a tuple or a function on `a..b`, and another function, because TLC treats the two differently.
+- Many error messages use other words. With `-tool` they have TLC's code, but not its list of nested expressions.
 
 [docs/engine.md](docs/engine.md) lists the known cases.
 
 ## How it is tested
 
-TLC is the reference for all checks. For version 0.1.0:
+TLC is the reference for all checks. For version 0.2.0:
 
-- 3,637 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
+- 3,926 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
 - The 25 models of tlabench and 66 variants of them agree with TLC. Some variants break a property on purpose.
-- In 2,400 random specs of this project's generators and 1,344 of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening) that ran to an end, no verdict was wrong.
-- The tests notice all 605 mistakes that were planted in the program on purpose.
+- In 1,800 random specs of this project's generators, run against TLC, no verdict was wrong. One spec was refused as unsupported.
+- Of 5,898 specs of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening), 5,895 give TLC's answer. The other three give the same error with another exit status, count or printed line.
+- 4,000 random modules are accepted or refused as TLC's own parser does it.
+- The tests notice all 642 mistakes that were planted in the compiler on purpose.
 
 This does not prove the checker correct. Reviews found wrong answers in earlier versions that thousands of passing specs had not shown. If a result matters, run TLC as well. If the two disagree, please open an issue with the spec.
 
