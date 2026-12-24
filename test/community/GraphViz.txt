@@ -1,0 +1,1 @@
+refused DotDiGraph([node |-> {1}, edge |-> {}], LAMBDA v: "a", LAMBDA e: "b")

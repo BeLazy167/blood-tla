@@ -1,0 +1,5 @@
+---- MODULE M ----
+CONSTANT c
+THEOREM ENABLED TRUE
+Foo == c
+====

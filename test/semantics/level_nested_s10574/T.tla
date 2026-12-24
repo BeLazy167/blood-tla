@@ -1,0 +1,14 @@
+---- MODULE T ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Ap(Op(_), v) == Op(v) + Op(1)
+I(p, q) == INSTANCE M1 WITH c <- (LET l4981(a1, b1) == ((IF \E q5813 \in 0..2 : q5813 > x THEN q ELSE a1) * (LET l5763(a3, b3) == x IN l5763(p, x) + l5763(1, q))) IN l4981(q, q) + l4981(1, (LET l6372(a2, b2) == (x + x) IN l6372((p * q), (LET l1963(a3, b3) == a3 IN l1963(x, y) + l1963(1, x))) + l6372(1, (q - y))))), d <- (((LET l1983(a3, b3) == y IN l1983(p, 2) + l1983(1, x)) - (LET l3483(a3, b3) == a3 IN l3483(1, 0) + l3483(1, p))) + p)
+Init == x = 0 /\ y = 1
+Next == \E k \in 0..2 : x' = I(Ap(LAMBDA m2 : (LET l8443(a3, b3) == y IN l8443(y, k) + l8443(1, k)), [f3483 \in 0..2 |-> 1][0]), x)!O0(x, x) % 5 /\ y' = I(k, (LET l5042(a2, b2) == (LET l8463(a3, b3) == b3 IN l8463(x, 0) + l8463(1, a2)) IN l5042((LET z1223 == y IN z1223 + z1223), [f9553 \in 0..2 |-> 1][1]) + l5042(1, (LET z8303 == k IN z8303 + z8303))))!O0(y, ((LET l1023(a3, b3) == b3 IN l1023(y, x) + l1023(1, x)) - (LET l4033(a3, b3) == k IN l4033(k, x) + l4033(1, x)))) % 3
+Spec == Init /\ [][Next]_<<x, y>>
+P1 == PrintT(<<x, y, I(y, 3)!O9(y), I([f1772 \in 0..2 |-> f1772][0], (IF \E q2352 \in 0..2 : q2352 > (q2352 * x) THEN (0 + x) ELSE x))!O0([f6632 \in 0..2 |-> (LET l3313(a3, b3) == b3 IN l3313(x, y) + l3313(1, x))][0], (LET l3602(a2, b2) == x IN l3602((x + 2), x) + l3602(1, (IF \E q7693 \in 0..2 : q7693 > 0 THEN y ELSE x))))>>)
+P2 == \A p \in 0..1 : I((LET l7862(a2, b2) == (IF \E q8533 \in 0..2 : q8533 > b2 THEN p ELSE p) IN l7862((y + x), y) + l7862(1, (LET l5013(a3, b3) == p IN l5013(p, x) + l5013(1, x)))), (IF \E q7562 \in 0..2 : q7562 > (LET l5763(a3, b3) == a3 IN l5763(x, 0) + l5763(1, p)) THEN (LET l3903(a3, b3) == x IN l3903(p, 3) + l3903(1, p)) ELSE (1 + y)))!O9((LET l6062(a2, b2) == (p - 1) IN l6062((LET l7813(a3, b3) == p IN l7813(p, x) + l7813(1, 3)), (LET l8543(a3, b3) == p IN l8543(y, x) + l8543(1, y))) + l6062(1, 2))) # 12
+Con == x \in -9..9 /\ I((LET l8482(a2, b2) == (LET l1453(a3, b3) == a2 IN l1453(b2, 2) + l1453(1, a2)) IN l8482((LET l2003(a3, b3) == y IN l2003(x, y) + l2003(1, x)), (y * x)) + l8482(1, y)), (LET l2252(a2, b2) == (LET l6853(a3, b3) == y IN l6853(b2, b2) + l6853(1, x)) IN l2252((LET l9033(a3, b3) == y IN l9033(3, x) + l9033(1, y)), [f8253 \in 0..2 |-> x][0]) + l2252(1, x)))!O9(1) # 13
+V == <<x, y, I((LET l6142(a2, b2) == (LET l8923(a3, b3) == b3 IN l8923(y, y) + l8923(1, a2)) IN l6142([f6813 \in 0..2 |-> y][1], (LET l6123(a3, b3) == x IN l6123(3, 0) + l6123(1, x))) + l6142(1, (LET z5673 == 0 IN z5673 + z5673))), 0)!O0((LET l8112(a2, b2) == x IN l8112(1, (LET l6283(a3, b3) == x IN l6283(x, y) + l6283(1, y))) + l8112(1, (LET l5373(a3, b3) == x IN l5373(x, 0) + l5373(1, x)))), y)>>
+Pr == [][I(y, (LET l8142(a2, b2) == x IN l8142(y, 0) + l8142(1, (LET l2243(a3, b3) == a3 IN l2243(1, 2) + l2243(1, 2)))))!O0((LET z7432 == (x - 0) IN z7432 + z7432), x) # 14]_<<x, y>>
+====

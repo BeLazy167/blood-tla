@@ -1,0 +1,2 @@
+QuorumSystem({1, 2})
+Cardinality(QuorumSystem(S123))

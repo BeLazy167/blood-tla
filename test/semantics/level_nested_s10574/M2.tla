@@ -1,0 +1,10 @@
+---- MODULE M2 ----
+EXTENDS Integers
+VARIABLES c, d
+Ap(Op(_), v) == Op(v) + Op(1)
+RECURSIVE Rec(_, _)
+Rec(n, y) == IF n <= 0 THEN (y * (LET l6082(a2, b2) == (LET z1003 == d IN z1003 + z1003) IN l6082((LET l7723(a3, b3) == b3 IN l7723(3, 3) + l7723(1, y)), (y - y)) + l6082(1, (y - y)))) ELSE LET g(u) == ((LET l1983(a3, b3) == d IN l1983(0, n) + l1983(1, d)) * u) IN g(n) - Rec(n - 1, g(y) % 3)
+O0(p, b) == ((LET l1340(a0, b0) == (IF \E q4391 \in 0..2 : q4391 > (LET l1802(a2, b2) == b0 IN l1802([f5343 \in 0..2 |-> 1][0], (LET l3573(a3, b3) == a0 IN l3573(b, p) + l3573(1, d))) + l1802(1, (LET l1553(a3, b3) == d IN l1553(b, a0) + l1553(1, q4391)))) THEN (LET l2082(a2, b2) == (LET l9013(a3, b3) == 2 IN l9013(a2, 3) + l9013(1, 1)) IN l2082([f4993 \in 0..2 |-> b][1], 3) + l2082(1, (LET z1343 == 3 IN z1343 + z1343))) ELSE (LET l6412(a2, b2) == (c + p) IN l6412((d - d), (b + b0)) + l6412(1, (LET l3583(a3, b3) == b3 IN l3583(d, p) + l3583(1, c))))) IN l1340((LET l9471(a1, b1) == b1 IN l9471(Ap(LAMBDA m2 : (LET z5573 == m2 IN z5573 + z5573), p), ((LET z1323 == p IN z1323 + z1323) * (LET l6653(a3, b3) == a3 IN l6653(0, 1) + l6653(1, p)))) + l9471(1, c)), (LET l7341(a1, b1) == b IN l7341(p, Ap(LAMBDA m2 : (LET z1643 == 2 IN z1643 + z1643), (LET l4613(a3, b3) == c IN l4613(c, d) + l4613(1, d)))) + l7341(1, (LET l7062(a2, b2) == (b2 - b2) IN l7062((b - b), 2) + l7062(1, 1))))) + l1340(1, (((LET l4263(a3, b3) == c IN l4263(p, c) + l4263(1, b)) * (LET l3823(a3, b3) == c IN l3823(c, d) + l3823(1, c))) + (LET l2902(a2, b2) == (b - c) IN l2902((LET l7243(a3, b3) == b IN l7243(b, c) + l7243(1, b)), (LET z8543 == b IN z8543 + z8543)) + l2902(1, (d * d))))))) % 11
+O1(a, b) == ((LET l8580(a0, b0) == (IF \E q5861 \in 0..2 : q5861 > (O0(a0, b0) * O0(c, d)) THEN a0 ELSE O0((IF \E q4573 \in 0..2 : q4573 > a THEN a0 ELSE b0), O0(a, b))) IN l8580(((LET z6972 == (d - c) IN z6972 + z6972) * (IF \E q4522 \in 0..2 : q4522 > (q4522 + b) THEN (LET l1033(a3, b3) == a3 IN l1033(a, 3) + l1033(1, b)) ELSE O0(1, 2))), O0(3, (IF \E q6822 \in 0..2 : q6822 > O0(c, a) THEN 2 ELSE Ap(LAMBDA m3 : d, 1)))) + l8580(1, O0(d, d)))) % 11
+O9(a) == Rec(a % 3, c) % 7
+====

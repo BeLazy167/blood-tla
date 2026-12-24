@@ -238,7 +238,7 @@ FAULTS = [
     ("a product with members that are no tuples", "        same = numbered(y) && n == size(s);", "        same = n == size(s);"),
     ("a product with a record", "        if !numbered(y) && !all_numbers(b_of(y)) { ask(Q_KINDS); return; }\n", ""),
     ("<=> on a value that is no boolean", 'if !is_boolean(a) || !is_boolean(b) { ask(Q_BOOLEAN); return; }', ''),
-    ("a tuple changed at a value that is no number", 'if lazy(a_of(x)) || !fits_in(a_of(x), b_of(g)) || numbered(g) && kind_of(a_of(x)) != value.INT { return ask(Q_KINDS); }', 'if lazy(a_of(x)) || !fits_in(a_of(x), b_of(g)) { return ask(Q_KINDS); }'),
+    ("a tuple changed at a model value", 'if lazy(a_of(x)) || !fits_in(a_of(x), b_of(g)) || kind_of(a_of(x)) == value.MODEL { return ask(Q_KINDS); }', 'if lazy(a_of(x)) || !fits_in(a_of(x), b_of(g)) { return ask(Q_KINDS); }'),
     ("a function of several arguments outside its domain", 'while i < nn(n) { go_member(part(f, i), ld(sets + i * 8), false, no); i = i + 1; }', ''),
     ("an operator that is passed and reads something", 'if b != 0 && ld(b + B_MARK) != DESCRIBED && (ld(b + 8) == H_LATER || ld(b + 8) == H_OPER) && first_time(b) { read_text(ld(b + 16), ld(b + 24)); }', 'if b != 0 && ld(b + B_MARK) != DESCRIBED && ld(b + 8) == H_LATER && first_time(b) { read_text(ld(b + 16), ld(b + 24)); }'),
     ("one member taken for each", 'env = bind_bound(item(nb(n), j), known(elem(p, left % size(p))), env);', 'env = bind_bound(item(nb(n), j), known(elem(p, 0)), env);'),
@@ -275,6 +275,10 @@ VARIABLES = {
 # Sets that hold the first value of a variable but not all that a step can give it
 NARROW = {"x": "0..3", "s": '{"a", "b"}', "p": "{m1, m2}", "S": "SUBSET (0..2)", "Q": "SUBSET {m1, m2}", "f": "[Procs -> 0..1]", "g": '[0..2 -> {"b", "a"}]', "r": "[n : 0..2, t : Names, q : SUBSET Procs]",
           "h": "[Procs -> SUBSET {m1, m2}]", "u": "(0..2) \\X {m1, m2}", "k": "[Procs -> [0..1 -> 0..1]]", "rz": "[a : SUBSET (0..3), b : 0..1]", "t": "(SUBSET (0..3)) \\X (0..1)", "e": "{m1, 1}", "W": "SUBSET (0..66)"}
+
+
+def int_names(variables):
+    return [v for v in variables if v in "xy"]
 
 
 class Maker:
@@ -351,7 +355,25 @@ class Maker:
                          lambda: f"({v('int')} * {self.r.randint(0, 3)})", lambda: f"({v('int')} % {self.r.randint(1, 5)})", lambda: f"({v('int')} \\div {self.r.randint(1, 3)})",
                          lambda: f"{v('procint')}[{v('proc')}]", lambda: f"{v('record')}.n", lambda: f"{v('pair')}[1]", lambda: f"Cardinality({v('ints')})",
                          lambda: f"Cardinality({v('procs')})", lambda: self.of_two(d), lambda: f"({v('int')} {self.r.choice(['%', '\\div'])} Max(1, {v('int')}))", lambda: f"Max({v('int')}, {v('int')})", lambda: f"{v('nested')}[{v('proc')}][{self.small(d)}]",
-                         lambda: f"[j \\in 0..2 |-> {self.with_name('int', lambda n: self.value('int', d - 1).replace(n, 'j'))}][{self.small(d)}]")
+                         lambda: f"[j \\in 0..2 |-> {self.with_name('int', lambda n: self.value('int', d - 1).replace(n, 'j'))}][{self.small(d)}]",
+                         *[lambda: self.inst_call(d)] * 3)
+
+    def inst_call(self, d):
+        """A call into an INSTANCE with a non-plain WITH expression, exercising LET, quantifiers, recursion, and operator arguments."""
+        a = self.small(d)
+        # One, two and nested parameters, with a WITH that reads a variable or does not. A constant one leaves parts of an
+        # operator that can be worked out ahead, although the whole call reads the state.
+        inst = self.r.choice(["Inst({})", "Inst({})", "Two({}, {})", "Two({}, {})", "Far({})!Near({})", "Far({})!Near({})"]).format(self.r.choice(["0", "1", self.small(d)]), self.r.choice(["1", "2", self.small(d)]))
+        # Half of them have a part that can be worked out ahead beside one that reads the state.
+        if self.r.random() < 0.5: return f"{inst}!{self.r.choice(['SubOpen', 'SubWithin'])}(({self.r.choice(int_names(self.variables) or ['1'])} + {a}) % 3)"
+        return self.r.choice([
+            f"{inst}!SubPlain({a})",
+            f"{inst}!SubParam({a})",
+            f"{inst}!SubPass({a})",
+            f"{inst}!SubRec(2)",
+            f"(IF {inst}!SubQuant(0..1) THEN {a} ELSE 0)",
+            f"{inst}!SubOpen({a})", f"{inst}!SubWithin({a})",
+        ])
 
     def of_two(self, d):
         """A function of two arguments, applied to them, seldom outside its domain."""
@@ -662,7 +684,31 @@ class Maker:
         lines = ["---- MODULE T ----", "EXTENDS Integers, FiniteSets" + (", Sequences" if self.definitions() else "") + (", TLC" if self.with_keys else ""), "CONSTANTS m1, m2, m3", f"VARIABLES {', '.join(self.variables)}",
                  'Procs == {m1, m2, m3}', f"Names == {{{', '.join(NAMES)}}}", "Max(m, n) == IF m < n THEN n ELSE m",
                  "Id(o) == o", "Test(Op(_), o) == Op(o)", "Some(o, l) == o \\/ l", "Both(o, l) == o /\\ l",
-                 'Messages == [k : {"vote"}, from : Procs] \\cup [k : {"go", "stop"}]']
+                 'Messages == [k : {"vote"}, from : Procs] \\cup [k : {"go", "stop"}]',
+                 "---- MODULE Sub ----",
+                 "EXTENDS Integers",
+                 "VARIABLE sub_w",
+                 "SubPlain(sub_a) == LET sub_g == sub_a + sub_w[1] IN (sub_g + sub_w[2]) % 4",
+                 "SubParam(sub_a) == LET sub_g(sub_b) == sub_a + sub_b + sub_w[1] IN (sub_g(2) + sub_g(sub_w[2])) % 4",
+                 "SubQuant(sub_S) == \\A sub_a \\in sub_S : LET sub_g(sub_b) == sub_a + sub_b + sub_w[1] IN sub_g(1) >= sub_a + sub_w[1]",
+                 "SubAp(SubH(_), sub_v) == SubH(sub_v) + sub_w[1]",
+                 "SubPass(sub_a) == LET sub_g(sub_b) == sub_a * 10 + sub_b + sub_w[1] IN SubAp(sub_g, 2) % 4",
+                 "RECURSIVE SubRec(_)",
+                 "SubRec(sub_a) == LET sub_g(sub_b) == sub_a * 10 + sub_b + sub_w[1] IN (IF sub_a = 0 THEN sub_g(1) ELSE sub_g(SubRec(sub_a - 1) % 10)) % 4",
+                 "SubOpen(sub_a) == LET sub_g(sub_b) == sub_b + sub_w[1] IN (sub_a + sub_g(1) + sub_g(2)) % 4",
+                 "SubWithin(sub_a) == LET sub_g(sub_b) == LET sub_h(sub_c) == sub_b + sub_c + sub_w[2] IN sub_h(1) + sub_h(sub_w[1]) IN IF \\E sub_k \\in 0..2 : sub_g(sub_k) = sub_a THEN sub_g(1) % 4 ELSE sub_a",
+                 "====",
+                 "---- MODULE Between ----",
+                 "EXTENDS Integers",
+                 "VARIABLE sub_v",
+                 "Near(sub_r) == INSTANCE Sub WITH sub_w <- <<sub_v + sub_r, 1>>",
+                 "===="]
+        int_var = next((v for v in self.variables if self.VARIABLES[v][0] == "int"), None)
+        w_expr = f"<<{int_var} + sub_q, 2>>" if int_var else "<<sub_q + 1, 2>>"
+        lines.append(f"Inst(sub_q) == INSTANCE Sub WITH sub_w <- {w_expr}")
+        read = f" + {int_var}" if int_var and self.r.random() < 0.3 else ""
+        lines.append(f"Two(sub_q, sub_r) == INSTANCE Sub WITH sub_w <- <<sub_q * 3 + sub_r{read}, 2>>")
+        lines.append(f"Far(sub_q) == INSTANCE Between WITH sub_v <- sub_q * 2{read}")
         lines += self.definitions()
         first = self.first()
         kinds = self.r.sample(KINDS, 2)
@@ -680,12 +726,13 @@ class Maker:
         if self.r.random() < 0.8: config.append("CHECK_DEADLOCK FALSE")
         bounds = [f"{v} \\in -9..9" for v in self.variables if self.VARIABLES[v][0] == "int"]
         if self.names > 60: bounds.append("TRUE")
+        if self.r.random() < 0.3: bounds.append(f"{self.inst_call(1)} >= 0")
         lines.append("Small == " + (" /\\ ".join(bounds) or "TRUE"))
         config.append("CONSTRAINT Small")
         v = self.r.choice(self.variables)
         lines.append(f"Limit == {self.truth(2)} \\/ {self.truth(1)} \\/ {v} # {v}")
         if self.r.random() < 0.3: config.append("CONSTRAINT Limit")
-        lines.append(f"Kept == TRUE \\/ {self.truth(2)}\nLikely == {self.truth(2)} \\/ {self.truth(1)} \\/ {self.truth(1)}")
+        lines.append(f"Kept == TRUE \\/ {self.truth(2)}\nLikely == ({self.inst_call(1)} >= 0) /\\ ({self.truth(2)} \\/ {self.truth(1)} \\/ {self.truth(1)})")
         typed = [f"{v} \\in {s}" for v, s in ((v, self.VARIABLES[v][1]) for v in self.variables) if s and self.r.random() < 0.4 and v not in "xy"]
         lines.append("Typed == " + (" /\\ ".join(typed) or "TRUE"))
         # Conditions that each read one or two variables: a step has to test only those that it can change.
@@ -699,7 +746,7 @@ class Maker:
             self.r.shuffle(parts)
             if (narrow := [f"{v} \\in {NARROW[v]}" for v in self.variables if v in NARROW]) and self.r.random() < 0.4: parts = [self.r.choice(narrow)]
             lines.append(f"{name} == " + " \\/ ".join(parts))
-        config.append("INVARIANTS Kept" + "".join(f" {n}" for n, share in (("Typed", 0.3), ("Likely", 0.4), ("Little", 0.5), ("Least", 0.4)) if self.r.random() < share))
+        config.append("INVARIANTS Kept" + "".join(f" {n}" for n, share in (("Typed", 0.3), ("Likely", 0.6), ("Little", 0.5), ("Least", 0.4)) if self.r.random() < share))
         if self.r.random() < 0.3: config.append("CONSTRAINT Less")
         if self.with_keys: self.keys(lines, config)
         self.primed = set(self.variables)

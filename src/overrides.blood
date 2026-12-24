@@ -1,0 +1,75 @@
+// The operators of the CommunityModules that TLC works out with Java code instead of their definition, as its classes in tlc2.overrides
+// name them. TLC goes by the name of the module, the name of the operator and the number of arguments, wherever the module was found.
+
+mod lex;
+use lex.name;
+
+// Built-in operators from 100 on are worked out by community.blood.
+pub const J_SETTOSEQ: i64 = 100; pub const J_SETTOSEQS: i64 = 101; pub const J_CONTAINS: i64 = 102; pub const J_COMMON: i64 = 103;
+pub const J_FOLDSEQ: i64 = 104; pub const J_FOLDLEFT: i64 = 105; pub const J_FOLDRIGHT: i64 = 106; pub const J_LEFTDOMAIN: i64 = 107;
+pub const J_RIGHTDOMAIN: i64 = 108; pub const J_ISPREFIX: i64 = 109; pub const J_SELECT: i64 = 110; pub const J_SELECTSUB: i64 = 111;
+pub const J_LAST: i64 = 112; pub const J_LASTSUB: i64 = 113; pub const J_REMOVE: i64 = 114; pub const J_REMOVEMATCH: i64 = 115;
+pub const J_SUFFIXES: i64 = 116; pub const J_SUBSEQS: i64 = 117; pub const J_QUANTIFY: i64 = 118; pub const J_KSUBSET: i64 = 119;
+pub const J_FOLDSET: i64 = 120; pub const J_INJECTIVE: i64 = 121; pub const J_ANTI: i64 = 122; pub const J_FOLDON: i64 = 123;
+pub const J_FOLDBAG: i64 = 124; pub const J_AND: i64 = 125; pub const J_OR: i64 = 126; pub const J_XOR: i64 = 127; pub const J_NOT: i64 = 128;
+pub const J_SHIFT: i64 = 129; pub const J_CHOOSE: i64 = 130; pub const J_REDUCE: i64 = 131; pub const J_PATHS: i64 = 132;
+pub const J_CONNECTED: i64 = 133; pub const J_STRONGLY: i64 = 134; pub const J_UPATHS: i64 = 135; pub const J_UCONNECTED: i64 = 136;
+pub const J_COMPONENTS: i64 = 137; pub const J_ATOI: i64 = 138;
+// These two are for strings only. With other arguments TLC goes on to the definition.
+pub const J_REPLACE: i64 = 139; pub const J_REPLACEALL: i64 = 140; pub const J_STRINGS: i64 = 141;
+// TLC has it in Java and this program does not have it.
+pub const J_REFUSED: i64 = 142;
+
+static mut WANTED: i64 = 0; static mut ARGUMENTS: i64 = 0; static mut FOUND: i64 = 0;
+fn java(s: &str, k: i64, id: i64) { @unsafe { if FOUND == 0 && k == ARGUMENTS && WANTED == name(s) { FOUND = id; } } }
+
+// What stands for the operator s of module m with k arguments, or 0.
+pub fn find(m: i64, s: i64, k: i64) -> i64 {
+    @unsafe { WANTED = s; ARGUMENTS = k; FOUND = 0; }
+    if m == name("SequencesExt") {
+        java("SetToSeq", 1, J_SETTOSEQ); java("SetToSeqs", 1, J_SETTOSEQS); java("Contains", 2, J_CONTAINS);
+        java("LongestCommonPrefix", 1, J_COMMON); java("FoldSeq", 3, J_FOLDSEQ); java("FoldLeft", 3, J_FOLDLEFT);
+        java("FoldRight", 3, J_FOLDRIGHT); java("FoldLeftDomain", 3, J_LEFTDOMAIN); java("FoldRightDomain", 3, J_RIGHTDOMAIN);
+        java("IsPrefix", 2, J_ISPREFIX); java("SelectInSeq", 2, J_SELECT); java("SelectInSubSeq", 4, J_SELECTSUB);
+        java("SelectLastInSeq", 2, J_LAST); java("SelectLastInSubSeq", 4, J_LASTSUB); java("RemoveFirst", 2, J_REMOVE);
+        java("RemoveFirstMatch", 2, J_REMOVEMATCH); java("Suffixes", 1, J_SUFFIXES); java("AllSubSeqs", 1, J_SUBSEQS);
+        java("ReplaceFirstSubSeq", 3, J_REPLACE); java("ReplaceAllSubSeqs", 3, J_REPLACEALL);
+    }
+    else if m == name("FiniteSetsExt") { java("Quantify", 2, J_QUANTIFY); java("kSubset", 2, J_KSUBSET); java("FoldSet", 3, J_FOLDSET); }
+    else if m == name("Functions") {
+        java("IsInjective", 1, J_INJECTIVE); java("AntiFunction", 1, J_ANTI); java("FoldFunction", 3, J_FOLDSEQ);
+        java("FoldFunctionOnSet", 4, J_FOLDON);
+    }
+    else if m == name("BagsExt") { java("FoldBag", 3, J_FOLDBAG); }
+    else if m == name("Bitwise") {
+        java("And", 4, J_AND); java("Or", 4, J_OR); java("Xor", 4, J_XOR); java("Not", 1, J_NOT); java("shiftR", 2, J_SHIFT);
+    }
+    // factorial is a function there, so TLC does not put its Java operator in.
+    else if m == name("Combinatorics") { java("choose", 2, J_CHOOSE); java("factorial", 1, J_REFUSED); }
+    else if m == name("DyadicRationals") { java("Reduce", 1, J_REDUCE); }
+    else if m == name("Graphs") { java("SimplePath", 1, J_PATHS); java("AreConnectedIn", 3, J_CONNECTED); java("IsStronglyConnected", 1, J_STRONGLY); }
+    else if m == name("UndirectedGraphs") {
+        java("SimplePath", 1, J_UPATHS); java("AreConnectedIn", 3, J_UCONNECTED); java("ConnectedComponents", 1, J_COMPONENTS);
+    }
+    // Its order depends on the fingerprints of the values, and so on the number after -fp, which TLC draws.
+    else if m == name("VectorClocks") { java("CausalOrder", 4, J_REFUSED); }
+    else if m == name("Statistics") { java("ChiSquare", 3, J_REFUSED); }
+    else if m == name("GraphViz") { java("DotDiGraph", 3, J_REFUSED); }
+    else if m == name("IOUtils") {
+        java("atoi", 1, J_ATOI);
+        java("IODeserialize", 2, J_REFUSED); java("IOSerialize", 3, J_REFUSED); java("IOEnv", 0, J_REFUSED); java("IOExec", 1, J_REFUSED);
+        java("IOEnvExec", 2, J_REFUSED); java("IOExecTemplate", 2, J_REFUSED); java("IOEnvExecTemplate", 3, J_REFUSED);
+        java("Serialize", 3, J_REFUSED); java("Deserialize", 2, J_REFUSED);
+    }
+    else if m == name("CSV") {
+        java("CSVWriteRecord", 4, J_REFUSED); java("CSVWrite", 3, J_REFUSED); java("CSVRead", 3, J_REFUSED); java("CSVRecords", 1, J_REFUSED);
+    }
+    else if m == name("CBOR") {
+        java("ToCBOR", 1, J_REFUSED); java("FromCBOR", 1, J_REFUSED); java("CBORSerialize", 2, J_REFUSED); java("CBORDeserialize", 1, J_REFUSED);
+    }
+    else if m == name("SVG") {
+        java("SVGElemToString", 1, J_REFUSED); java("NodeOfRingNetwork", 5, J_REFUSED); java("NodesOfDirectedMultiGraph", 3, J_REFUSED);
+        java("PointOnLine", 3, J_REFUSED);
+    }
+    @unsafe { FOUND }
+}

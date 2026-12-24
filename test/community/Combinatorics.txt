@@ -1,0 +1,10 @@
+[n \in 0..10 |-> factorial[n]]
+[n \in 0..7 |-> [k \in 0..8 |-> choose(n, k)]]
+<<choose(33, 16), choose(70, 3), choose(100000, 1), choose(46000, 2), choose(100, 98), choose(62, 5), choose(61, 4), choose(100000, 99999)>>
+fails choose(65000, 2)
+fails choose(40, 20)
+fails choose(-1, 0)
+fails choose(4, -1)
+fails choose("a", 1)
+fails factorial[13]
+fails factorial[-1]

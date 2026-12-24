@@ -63,11 +63,16 @@ if grep -E '^ *(%[^ ]+ = )?(load|store) .*, align [248]' "$W/fixed.ll"; then ech
 # Blood manages. Every other call fails the build, so a new one is looked at before it is allowed.
 ALLOWED="str_len args_count args_get panic blood_panic_div_zero
   blood_get_generation blood_validate_generation blood_perform_ntr blood_stale_reference_panic
-  mmap mremap memcpy open read write _exit getrlimit setrlimit mprotect madvise munmap clock_gettime"
+  blood_tla_modules mmap mremap memcpy open creat read write _exit getrlimit setrlimit mprotect madvise munmap clock_gettime"
 awk -v allowed="$(echo $ALLOWED)" -f tools/runtime_calls.awk "$W/fixed.ll" | sort > "$W/calls.txt"
 if [ -s "$W/calls.txt" ]; then echo "calls into Blood's runtime that build.sh does not allow:"; cat "$W/calls.txt"; exit 1; fi
 
+# The CommunityModules go into the program as they are: a line with the name and the length of each, an empty line, and their text.
+{ for f in modules/*.tla; do echo "$(basename "$f" .tla) $(wc -c < "$f")"; done; echo; cat modules/*.tla; } > "$W/modules.txt"
+sed "s|FILE|$W/modules.txt|" tools/modules.S > "$W/modules.S"
+"$CLANG" -c "$W/modules.S" -o "$W/modules.o"
+
 # Static, so the program runs on any Linux and starts 0.4 ms sooner, a fifth of the time of the smallest models.
-"$CLANG" -O3 -static -Wno-override-module -x ir "$W/fixed.ll" -x none "$BLOOD_RUST_RUNTIME" \
+"$CLANG" -O3 -static -Wno-override-module -x ir "$W/fixed.ll" -x none "$W/modules.o" "$BLOOD_RUST_RUNTIME" \
   -Wl,--allow-multiple-definition -lm -lpthread -ldl -o "$OUT"
 echo "built $OUT"

@@ -1,0 +1,7 @@
+LET S == 1..3 L == [p \in S \X S |-> p[1] <= p[2]] IN <<IsReflexive(L, S), IsIrreflexive(L, S), IsSymmetric(L, S), IsAntiSymmetric(L, S), IsAsymmetric(L, S), IsTransitive(L, S)>>
+LET S == 1..3 L == [p \in S \X S |-> p[1] < p[2]] IN <<IsStrictlyPartiallyOrdered(L, S), IsPartiallyOrdered(L, S), IsStrictlyTotallyOrdered(L, S), IsTotallyOrdered(L, S)>>
+<<IsReflexiveUnder(<=, S123), IsIrreflexiveUnder(<, S123), IsSymmetricUnder(=, S123), IsAntiSymmetricUnder(<=, S123), IsAsymmetricUnder(<, S123), IsTransitiveUnder(<, S123)>>
+<<IsStrictlyPartiallyOrderedUnder(<, S123), IsPartiallyOrderedUnder(<=, S123), IsStrictlyTotallyOrderedUnder(<, S123), IsTotallyOrderedUnder(<=, S123), IsTotallyOrderedUnder(<, S123)>>
+TransitiveClosure([p \in S123 \X S123 |-> p[2] = p[1] + 1], S123)
+ReflexiveTransitiveClosure([p \in S123 \X S123 |-> p[2] = p[1] + 1], S123)
+<<IsConnected([p \in S123 \X S123 |-> p[2] = p[1] + 1], S123), IsConnected([p \in S123 \X S123 |-> p[2] = (p[1] % 3) + 1], S123)>>

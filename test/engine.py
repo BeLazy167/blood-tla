@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import compiled
-import driver
+import driver, repeat
 import liveness
 import keys
 import recalled
@@ -180,7 +180,7 @@ DRIVER_FAULTS = [
     ("strings that stay known after an ask", "drive", "            lex.forget_ranks(ld(p + link.SAVED));\n", ""),
     ("a state that a drain moves", "drive", "    set(ctx.STATE, state(c(ctx.FIRST) + c(ctx.AT)));\n", "    if c(ctx.AT) == 0 { set(ctx.STATE, state(c(ctx.FIRST))); }\n"),
     ("a trace that takes empty functions for <<>>", "drive", "mem.put(search.SHAPES, n, kept(x));", "mem.put(search.SHAPES, n, 0);"),
-    ("a source with an empty function that generated code sees", "drive", "let end: i64 = hidden_source(first, n);", "let end: i64 = n;"),
+    ("a source with an empty function that generated code sees", "drive", "let hidden: i64 = hidden_source(first, n);", "let hidden: i64 = n;"),
     ("empty functions kept for a known state", "drive", "if SHAPED && c(ctx.COUNT) > count {", "if SHAPED {"),
     ("no ask at an empty function", "compare", "if effects() || !eval.ALIKE && search.is_shaped() {", "if effects() {"),
     ("output that is repeated after a restart", "drive", "RESTARTS_WRITTEN + 1; }\n        mem.again(BEGUN);\n", "RESTARTS_WRITTEN + 1; }\n"),
@@ -273,7 +273,7 @@ PROPERTY_FAULTS = [("property: " + what, *rest) for what, *rest in [
     ("a list of true parts", "formula", "if ld(list) == 0 { return constant(k == AND); }", "if ld(list) == 0 { return constant(k != AND); }"),
     ("again and again of one of two", "formula", "if ld(often) > 1 { give(always(eventually(joined(OR, often)))); }", "if ld(often) > 1 { give(always(eventually(ld(often + 8)))); }"),
     ("cases that are all the first", "formula", "part(x, (c / each) % count(x))", "part(x, 0)"),
-    ("actions where TLC allows none", "formula", "    if acts(l) { say(\"Error: Temporal formulas containing actions must be of forms <>[]A or []<>A.\\n\"); quit(255); }\n", "    if acts(l) { return OFTEN_STEP; }\n"),
+    ("actions where TLC allows none", "formula", "    if acts(l) { mem.message(2214, 1); say(\"Temporal formulas containing actions must be of forms <>[]A or []<>A.\\n\"); quit(255); }\n", "    if acts(l) { return OFTEN_STEP; }\n"),
     ("two formulas that are taken for one", "formula", "    if count(a) != count(b) { return false; }\n    let mut i: i64 = 0;", "    let mut i: i64 = 1;"),
     ("a node without what [] asks of it", "formula", "        if kind(x) == ALL || kind(x) == AND {\n", "        if kind(x) == AND {\n"),
     ("a promise that is only put off", "formula", "                close(added(t, a));\n", ""),
@@ -282,8 +282,8 @@ PROPERTY_FAULTS = [("property: " + what, *rest) for what, *rest in [
     ("nodes that are the same when they are as large", "formula", "while i <= ld(a) { if !has(b, ld(a + i * 8)) { return false; } i = i + 1; }", ""),
     ("a promise inside a promise", "formula", "find_promises(part(l, 0)); find_promises(part(l, 1)); } else { find_promises(what(l)); }", "find_promises(part(l, 0)); find_promises(part(l, 1)); }"),
     ("an accepting node that asks for something", "formula", "    ld(ld(n)) == 0 && ld(ld(n + NODE_NEXT)) == 1", "    ld(ld(n + NODE_NEXT)) == 1"),
-    ("no ask for the properties of a state", "code", "            ask_as(ASKS_OF_STATE);\n", ""),
-    ("no ask for a step that stays", "code", "            ask_as(ASKS_OF_STAYING);\n", ""),
+    ("no ask for the properties of a state", "code", "            ask_by_calls(ASKS_OF_STATE);\n", ""),
+    ("no ask for a step that stays", "code", "            ask_by_calls(ASKS_OF_STAYING);\n", ""),
     ("a label with the bit of another predicate", "code", "eval_at(live.predicate(i), 0), i % live.IN_A_WORD); }", "eval_at(live.predicate(i), 0), i / 2 % live.IN_A_WORD); }"),
     ("a fact about another step", "code", "if PAIR_A != live.A || PAIR_B != live.B || PAIR_GROUP != group {", "if PAIR_A != live.A || PAIR_GROUP != group {"),
     ("an earlier finite behaviour that an error hides", "search", "live.stops(f(), INITIALS) { report_loop(); }", "false { report_loop(); }"),
@@ -313,8 +313,8 @@ PROPERTY_FAULTS = [("property: " + what, *rest) for what, *rest in [
     ("a step that stays and is not tested", "code", "        if !tape.known(step) || tape.oc(step) != 0 { same = false; }\n", ""),
     ("ENABLED that wants every variable", "code", "if POSSIBLE != 0 { go(POSSIBLE); } else { finish(); }", "if POSSIBLE != 0 { let mut z: i64 = 0; while z < search.VARS { if ld(NXT + z * 8) == 0 { ask(Q_UNSET); return; } z = z + 1; } go(POSSIBLE); } else { finish(); }"),
     ("ENABLED in the state before", "code", "            CUR = NXT;\n            STATES = STATES + 1; STATE = STATES;\n", ""),
-    ("no ask for the properties of the next state", "code", "if live.ON { ask_as(if INITIALLY { ASKS_OF_FIRST } else { ASKS_OF_NEXT }); }", ""),
-    ("no ask for a fair step", "code", "if live.ON && !INITIALLY { ask_as(ASKS_OF_STEP); }", ""),
+    ("no ask for the properties of the next state", "code", "if live.ON && INITIALLY { ask_as(ASKS_OF_FIRST); } else if live.ON && !APART { ask_here(ASKS_OF_NEXT); }", ""),
+    ("no ask for a fair step", "code", "if live.ON && !INITIALLY && !APART { ask_here(ASKS_OF_STEP); }", ""),
     ("the last round of a loop left out", "code", "int(at(ROUNDS, i + 1)), at(ROUNDS, i + 2));", "int(at(ROUNDS, i + 1) - 1), at(ROUNDS, i + 2));"),
     ("a loop with an error that the evaluator finds first", "code", "            if !good { return false; }\n", ""),
     ("a status that a second error does not change", "search", "else if FAILED == W_STEP { 13 } else if FAILED == W_INVARIANT { 76 } else { 255 }", "else { ERROR_CODE }"),
@@ -374,10 +374,90 @@ PROPERTY_FAULTS = [("property: " + what, *rest) for what, *rest in [
 ]]
 
 
+# What fairness and properties ask about each step, in one function for all entries. --faults apart: plants these. Three more would not
+# show, because they change no answer: a question written as for a step (what the evaluator cannot work out then leaves the step at once, and
+# the same state asks), the code of a try that is not the last (a later one takes its place, or it asks where its text ends), and a late
+# label without a look whether its value is stored (that is an ENABLED, which is never remembered).
+APART_FAULTS = [("property: apart: " + what, *rest) for what, *rest in [
+    ("an entry outside the constraints", "code", "tape.branch(tape.NE, two(tape.AND, tape.emit(tape.AT, ENTRY_AT, 0, drive.W * 8), int(ctx.OUTSIDE)), int(0), past);", "tape.branch(tape.NE, two(tape.AND, tape.emit(tape.AT, ENTRY_AT, 0, drive.W * 8), int(0)), int(0), past);"),
+    ("a source without entries", "code", "tape.branch(tape.GTU, tape.emit(tape.AT, two(tape.ADD, tape.load(tape.B_CTX, ctx.ENDS)", "tape.branch(tape.GEU, tape.emit(tape.AT, two(tape.ADD, tape.load(tape.B_CTX, ctx.ENDS)"),
+    ("the words of the first source", "code", "        tape.emit(tape.BUMP, tape.B_STATE, 0, drive.W * 8);\n        tape.jump(ahead);", "        tape.jump(ahead);"),
+    ("only the first entry", "code", "ENTRY_AT = tape.emit(tape.ADD, entry, int(0), 0);", "ENTRY_AT = tape.emit(tape.LD, tape.B_CTX, 0, ctx.NEXT);"),
+    ("the source that is expanded for the one that is looked up", "drive", "set(ctx.STATE, state(c(ctx.FIRST) + c(ctx.SOURCE)));\n            let r", "set(ctx.STATE, state(c(ctx.FIRST) + c(ctx.AT)));\n            let r"),
+    ("sources that are not complete", "drive", "else { first }); set(ctx.CLOSED, open);", "else { first }); set(ctx.CLOSED, open + 1);"),
+    ("a drain that asks nothing", "drive", "{ first_bad(c(ctx.OUT), c(ctx.AT)) };", "{ work_out_keys(c(ctx.OUT)) };"),
+    ("an answer that nobody takes", "drive", "if asks != 0 { asks } else { work_out_keys(end) }", "work_out_keys(end)"),
+    ("the last entry left out", "drive", "set(ctx.KEYED, if first == 0 { end } else { first });", "set(ctx.KEYED, (if first == 0 { end } else { first }) - SIZE);"),
+    ("the evaluator at the first entry of all", "drive", "if r != ctx.DONE { first = c(ctx.KEYING); }", "if r != ctx.DONE { first = c(ctx.NEXT); }"),
+    ("the state behind a step taken for the source", "code", "if of_step { NXT = ENTRY_ROW; } else { CUR = ENTRY_ROW; }", "if of_step { NXT = ENTRY_ROW; }"),
+    ("no question about the state behind a step", "code", "while i < cnt(ASKS_OF_NEXT) && good {", "while i < 0 {"),
+    ("no question about the step", "code", "while i < cnt(ASKS_OF_STEP) && good {", "while i < 0 {"),
+    ("only the first condition", "drive", "while i < cnt(ASKERS) && c(ctx.NEXT) < (if first == 0 { end } else { first }) {", "while i < 1 && i < cnt(ASKERS) && c(ctx.NEXT) < (if first == 0 { end } else { first }) {"),
+    ("the last condition that asks in place of the first entry", "drive", "set(ctx.KEYED, if first == 0 { end } else { first }); set(ctx.CLOSED, open);", "set(ctx.KEYED, end); set(ctx.CLOSED, open);"),
+    ("an own variable that a table does not know", "recall", "if ld(n + parse.OWN) != 0 { OWNED = OWNED | (if primed { 6 } else { 2 }); }", ""),
+    ("an own variable behind a name under a prime", "recall", "(if primed || @unsafe { code.PRIMED } { 6 } else { 4 })", "0"),
+    ("a function about the source whose answer nobody takes", "code", "ask_if(tape.NE, tape.emit(tape.CODE_CALL, 0, 0, code), int(0), Q_APART);", "tape.emit(tape.CODE_CALL, 0, 0, code);"),
+    ("one function for all questions about the source", "code", "if at(QUESTIONS_WRITTEN, i) == n { return at(QUESTIONS_WRITTEN, i + 1); } i = i + 2; }", "return at(QUESTIONS_WRITTEN, 1); }"),
+    ("a question without a function that nobody asks", "code", "if ld(code) == 0 { ask(Q_APART); return; }", "if ld(code) == 0 { return; }"),
+    ("a condition without a function that nobody asks", "code", "        if !good {\n", "        if false {\n"),
+    ("proofs of invariants in the room of the step", "code", "        LOOKS = 0; LOOKS_ALLOWED = MOST_PROVING - PROVING;\n        let holds: bool = found_to_hold(list, i);\n        PROVING = PROVING + LOOKS;\n        LOOKS = looks; LOOKS_ALLOWED = allowed; PASSED_SIZE = passed;\n", "        let holds: bool = found_to_hold(list, i);\n"),
+    ("a stored condition taken for true", "code", "if x != 0 && ld(x) == RAW { opened(hand_row(R_TRUTH, x, 0)) } else { x }", "if x != 0 && ld(x) == RAW { truth(true) } else { x }"),
+    ("an own variable that stands under a prime around it", "recall", "(if primed || @unsafe { code.PRIMED } { 6 } else { 4 })) != 0 && code.may_be_own(); let reads", "(if primed { 6 } else { 4 })) != 0 && code.may_be_own(); let reads"),
+    ("copies that are never too long", "code", "if ASKING_OPERATIONS > MOST_ASKING { ASKING_LONG = true; }", ""),
+    ("no functions apart without the letter", "code", "if may_be_apart() { APART = true; }\n            else { SHARING", "if false { APART = true; }\n            else { SHARING"),
+    ("an ENABLED that is tried again and again", "code", "{ add(LARGE_ENABLED, item(list, 0)); }", "{ }"),
+    ("no end to the work for functions apart", "code", "fn room_apart() -> bool { @unsafe { APART_OPERATIONS < MOST_APART } }", "fn room_apart() -> bool { true }"),
+    ("the evaluator behind the sources that were expanded ahead", "drive", "                if done && end < hidden { continue; }\n", ""),
+    ("a function of an operator that uses itself without a limit on room", "calls", "x64.assemble_if_short();", "x64.assemble();"),
+    ("the whole area for functions that can be replaced", "x64", "assemble_before(@unsafe { CODE + FOR_SHORT })", "assemble_before(@unsafe { CODE + SPACE })"),
+    ("a label without code that is taken for done", "code", "    tape.start();\n    tape.emit(tape.LEAVE, 0, 0, ctx.ASK);\n    x64.assemble()", "    tape.start();\n    tape.emit(tape.LEAVE, 0, 0, ctx.DONE);\n    x64.assemble()"),
+]]
+PROPERTY_FAULTS += APART_FAULTS
+
+
 def property_specs():
-    """The specs of test/semantics with a property, with ENABLED, with a large set of initial states or with entries outside, and those of
-    test/engine/apart, which are refused or which TLC answers in another way: there only the two searches must agree."""
-    return driver.folders(REPO / "test/engine/apart") + [d for d in driver.folders(REPO / "test/semantics") if d.name.startswith(("enabled_", "init_", "outside_")) or re.search(r"^\s*PROPERT", (d / "T.cfg").read_text(), re.M)]
+    """The specs of test/semantics with a property, with ENABLED, with an instance's own variables, with a large set of initial states or
+    with entries outside, and those of test/engine/apart, which are refused or which TLC answers in another way: there only the two searches must agree."""
+    return driver.folders(REPO / "test/engine/apart") + [d for d in driver.folders(REPO / "test/semantics") if d.name.startswith(("enabled_", "init_", "outside_", "own_")) or re.search(r"^\s*PROPERT", (d / "T.cfg").read_text(), re.M)]
+
+
+# How many states the evaluator expands and how many entries it checks with the questions in functions of their own (the way ica).
+# More than here is no wrong answer, but a question that is asked where it need not be.
+APART_RULES = {
+    "apart_both_states_read": (1, 0), "apart_error_in_first_successor": (1, 0), "apart_error_in_third_successor": (1, 0), "apart_first_of_two_errors": (1, 0),
+    "apart_last_of_two_errors": (1, 0), "apart_many_choices": (0, 0), "apart_outside_is_not_asked": (0, 0), "apart_second_condition": (1, 0),
+    "apart_step_that_stays_holds": (0, 0), "apart_too_long_before": (0, 0), "own_beside_plain_operator": (0, 0), "label_of_stored_condition": (0, 0),
+    # Every state with a successor goes to the evaluator, because the condition has no function.
+    "apart_too_large_and_fails": (7, 0), "apart_two_enabled_at_the_end": (1, 0),
+}
+
+
+# What a spec shows of the work that the compiler does, in the way beside it: [number that -stats prints, the least, the most]. A mistake
+# there gives no wrong answer, only more work or less code that runs. Each run gives the same numbers, see repeat.py. The bounds leave
+# room for changes in the compiler, and a comment says what crosses them.
+WORK_RULES = {
+    "apart_too_long_before": ("ic", ("asks", 0, 0), ("looks", 1, 90000)),                 # 29 without functions apart, 120,587 when the first try goes on to its end
+    "apart_by_itself_and_fails": ("ic", ("asks", 1, 1)),                                 # 12 without functions apart
+    "apart_goes_on_behind_an_ask": ("ica", ("asks", 4, 4)),                              # 6 when the evaluator also does a source behind those that were expanded
+    "apart_too_much_together": ("ic", ("looks", 1, 4000000)),                            # 9.5 million without an end to the work
+    "apart_many_choices": ("icab", ("asks", 219, 219)),                                  # 0 when functions take the room of the others
+    "deep_many_calls": ("icb", ("helpers", 6, 6)),                                       # 0 when an operator that uses itself has a function all the same
+    "enabled_too_large": ("ic", ("asks", 0, 0), ("looks", 1, 600000)),                   # 807,570 when it is tried again
+    "invariant_large_for_each_entry": ("ic", ("asks", 0, 0)),                            # 40 when looking whether it holds counts against the step
+}
+NUMBERS = {"asks": rb"^Engine: (\d+) states expanded", "looks": rb"(\d+) looks", "operations": rb"; (\d+) operations", "bytes": rb"(\d+) bytes", "helpers": rb"(\d+) helper calls,"}
+
+
+def work(program, more=""):
+    """The rules of WORK_RULES that do not hold, as lines."""
+    wrong = []
+    for name, (way, *bounds) in WORK_RULES.items():
+        _, text = driver.run(Path(program).resolve(), REPO / "test/semantics" / name, [f"-engine={way}{more}", "-stats"], 20)
+        for number, least, most in bounds:
+            m = re.search(NUMBERS[number], text, re.M)
+            if not m or not least <= int(m[1]) <= most:
+                wrong.append(f"{name}: {m and int(m[1])} {number}, not {least} to {most}")
+    return wrong
 
 
 def property_noticed(program, more=""):
@@ -385,7 +465,11 @@ def property_noticed(program, more=""):
     old = REPO / "bin/blood-tla"
     if wrong := compiled.rules(program, way="ic" + more):
         return f"{len(wrong)} rules, the first {wrong[0]}"
-    for way in ("ic", "ictp", "f1tp"):
+    if wrong := compiled.rules(program, APART_RULES, "ica" + more):
+        return f"{len(wrong)} rules for questions apart, the first {wrong[0]}"
+    if wrong := work(program, more):
+        return f"{len(wrong)} rules for the work, the first {wrong[0]}"
+    for way in ("ic", "ictp", "f1tp", "ica", "icat", "1ica", "icab"):
         if different := driver.compare(program, property_specs(), [way + more], 1, 10, old, first=True)[0]:
             return " ".join(different[0])
     with tempfile.TemporaryDirectory() as folder:
@@ -509,7 +593,7 @@ def plant_together(maker, name, text, base, pool):
     if not chosen:
         return []
     folder, specs = Path(base) / name, Path(base) / f"{name}_specs"
-    for part in ("src", "tools"):
+    for part in ("src", "tools", "modules"):
         shutil.copytree(REPO / part, folder / part)
     shutil.copy(REPO / "build.sh", folder)
     if missing := maker.faulty(folder):
@@ -536,7 +620,7 @@ def plant_properties(text, base, pool):
     if not chosen:
         return []
     folder = Path(base) / "properties"
-    for part in ("src", "tools"):
+    for part in ("src", "tools", "modules"):
         shutil.copytree(REPO / part, folder / part)
     shutil.copy(REPO / "build.sh", folder)
     if missing := compiled.faulty(folder, PROPERTY_FAULTS):
@@ -561,21 +645,20 @@ def plant_search(text, base, pool):
     if not any(text in part for fault in every for part in fault):
         return [], []
     folder = Path(base) / "search"
-    for part in ("src", "tools"):
+    for part in ("src", "tools", "modules"):
         shutil.copytree(REPO / part, folder / part)
     shutil.copy(REPO / "build.sh", folder)
     missing = compiled.faulty(folder, every)
     alone = [fault for fault in every if any(line.startswith(fault[0] + ": ") for line in missing)]
-    source, option = folder / "src/main.blood", '        else if same(a, "-stats")'
+    source, option = folder / "src/options.blood", '            else if same(a, "-stats")'
     whole = source.read_text()
     assert whole.count(option) == 1
-    source.write_text(whole.replace(option, """        else if same(a, "-fault") {
-            i = i + 1;
-            let v: &str = args_get(i);
-            let p: i64 = keep(v);
-            let mut j: i64 = 0;
-            @unsafe { mem.FAULT = 0; while j < str_len(v) { mem.FAULT = mem.FAULT * 10 + ldb(p + j) - 48; j = j + 1; } }
-        }
+    source.write_text(whole.replace(option, """            else if same(a, "-fault") {
+                let v: &str = next("a fault number is missing.");
+                let p: i64 = keep(v);
+                let mut j: i64 = 0;
+                @unsafe { mem.FAULT = 0; while j < str_len(v) { mem.FAULT = mem.FAULT * 10 + ldb(p + j) - 48; j = j + 1; } }
+            }
 """ + option))
     good, log = build(folder, folder / "blood-tla", ())
     if not good:
@@ -598,7 +681,7 @@ def plant_parts(text, base, pool, programs):
     if not chosen:
         return [], []
     folder = Path(base) / "parts"
-    for part in ("src", "test/engine", "tools"):
+    for part in ("src", "test/engine", "tools", "modules"):
         shutil.copytree(REPO / part, folder / part)
     shutil.copy(REPO / "build.sh", folder)
     missing = compiled.faulty(folder, every)
@@ -663,7 +746,7 @@ def noticed_in_search(program, fault):
 def plant(number, fault, base, programs):
     what, name, old, new = fault if len(fault) == 4 else (None, *fault)
     folder = Path(base) / f"fault{number}"
-    for part in ("src", "test/engine", "tools"):
+    for part in ("src", "test/engine", "tools", "modules"):
         shutil.copytree(REPO / part, folder / part)
     shutil.copy(REPO / "build.sh", folder)
     source = folder / "src" / f"{name}.blood"
@@ -728,6 +811,7 @@ def main():
             compared = [pool.submit(drive_compiled, [way]) for way in compiled.WAYS]
             compared += [pool.submit(drive_compiled, [compiled.WAYS[i % len(compiled.WAYS)]], 1 + i * 200) for i in range(5)]
             compared += [pool.submit(drive_compiled, [compiled.WAYS[i % len(compiled.WAYS)]], 5001 + i * 200, with_properties) for i in range(5)]
+            compared += [pool.submit(drive_compiled, [way], 7001 + i * 200, with_properties) for i, way in enumerate(("ica", "icatp", "1ica", "icab"))]
             compared += [pool.submit(drive_compiled, [way], 1 + i * 200, sequences.write) for i, way in enumerate(sequences.WAYS)]
             compared += [pool.submit(drive_compiled, [way], 1 + i * 200, sets.write) for i, way in enumerate(sets.WAYS)]
             compared += [pool.submit(drive_compiled, [way], 1 + i * 200, recalled.write) for i, way in enumerate(recalled.WAYS)]
@@ -742,6 +826,12 @@ def main():
             results += shown([(not different, "apart      " + (" ".join(different[0]) if different else "the specs that are refused or that TLC answers in another way"))])
             wrong = compiled.rules(REPO / "bin/blood-tla")
             results += shown([(not wrong, f"{'compiled':10s} " + (wrong[0] if wrong else f"the rules of order in {len(compiled.RULES)} specs"))])
+            wrong, counted = repeat.compare(REPO / "bin/blood-tla", repeat.specs(), max(1, args.jobs - 1))
+            results += shown([(not wrong and counted > 0, f"{'repeat':10s} " + (wrong[0] if wrong else f"two runs do the same work in {counted} specs"))])
+            wrong = compiled.rules(REPO / "bin/blood-tla", APART_RULES, "ica")
+            results += shown([(not wrong, f"{'apart':10s} " + (wrong[0] if wrong else f"the number of asks in {len(APART_RULES)} specs"))])
+            wrong = work(REPO / "bin/blood-tla")
+            results += shown([(not wrong, f"{'work':10s} " + (wrong[0] if wrong else f"what the compiler does in {len(WORK_RULES)} specs"))])
             wrong = sequences.rules(REPO / "bin/blood-tla")
             results += shown([(not wrong, f"{'sequences':10s} " + (wrong[0] if wrong else f"the rules in {len(sequences.RULES)} specs, with sequences packed and held"))])
             wrong = sets.rules(REPO / "bin/blood-tla")

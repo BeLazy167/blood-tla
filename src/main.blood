@@ -1,40 +1,22 @@
 // blood-tla: checks a TLA+ module against a TLC configuration file.
 
 mod mem;
+mod options;
 mod lex;
 mod parse;
 mod config;
 mod resolve;
 mod value;
 mod eval;
+mod community;
 mod search;
 mod show_shapes;
 mod drive;
+mod levels;
+mod sany;
 mod compare;
+mod conform;
 use mem.{ld, st, ldb, say, num, ch, keep, quit};
-
-fn usage() {
-    say("usage: blood-tla [-config file.cfg] [-deadlock] [-workers 1] [-engine=off] [-engine[=WAYS]] [-compare[=WAYS]] [-stats] [-shapes print|find|check] [-DTLA-Library=folder[:folder]] module.tla\n");
-    quit(1);
-}
-
-fn same(a: &str, b: &str) -> bool {
-    let n: i64 = str_len(a);
-    if n != str_len(b) { return false; }
-    starts(a, b)
-}
-fn starts(a: &str, b: &str) -> bool {
-    let n: i64 = str_len(b);
-    if str_len(a) < n { return false; }
-    let p: i64 = keep(a);
-    let q: i64 = keep(b);
-    let mut i: i64 = 0;
-    while i < n {
-        if ldb(p + i) != ldb(q + i) { return false; }
-        i = i + 1;
-    }
-    true
-}
 
 fn add_folders(p: i64, n: i64) {
     let mut from: i64 = 0;
@@ -54,86 +36,117 @@ fn add_folders(p: i64, n: i64) {
     }
 }
 
-fn main() -> i32 {
-    let mut module_path: i64 = 0;
-    let mut module_len: i64 = 0;
-    let mut config_path: i64 = 0;
-    let mut config_len: i64 = 0;
-    let mut library: i64 = 0;
-    let mut library_len: i64 = 0;
-    let mut no_deadlock: bool = false;
-    let mut ways: i64 = 0;
-    let mut compared: bool = false;
-    let mut shapes: bool = false;
-    let count: i32 = args_count();
-    let mut i: i32 = 1;
-    while i < count {
-        let a: &str = args_get(i);
-        if same(a, "-deadlock") { no_deadlock = true; }
-        else if same(a, "-config") || same(a, "-workers") || same(a, "-shapes") {
-            i = i + 1;
-            if i >= count { usage(); }
-            let v: &str = args_get(i);
-            if same(a, "-config") { config_path = keep(v); config_len = str_len(v); }
-            else if same(a, "-shapes") { shapes = true; show_shapes.ask(if same(v, "print") { show_shapes.PRINT } else if same(v, "find") { show_shapes.FIND } else if same(v, "check") { show_shapes.CHECK } else if same(v, "names") { show_shapes.NAMES } else { usage(); 0 }); }
-            else if !same(v, "1") {
-                say("Error: unsupported: more than 1 worker.\n");
-                quit(75);
-            }
-        }
-        else if starts(a, "-engine") || starts(a, "-compare") {
-            // What follows the = is explained in compare.blood.
-            let checked: bool = starts(a, "-compare");
-            let from: i64 = if checked { 8 } else { 7 };
-            if str_len(a) > from && ldb(keep(a) + from) != 61 { usage(); }
-            ways = keep(a) + from;
-            compared = checked;
-        }
-        else if same(a, "-stats") { @unsafe { drive.STATS = true; } }
-        else if starts(a, "-DTLA-Library=") { library = keep(a) + 14; library_len = str_len(a) - 14; }
-        else if starts(a, "-") || module_path != 0 { usage(); }
-        else { module_path = keep(a); module_len = str_len(a); }
-        i = i + 1;
+// TLC looks for a module in the folder it was started in and then beside the spec, or only beside a spec with a whole path. After them
+// come the folders of the library. Returns the module's name.
+fn folders() -> i64 {
+    @unsafe {
+        let p: i64 = options.MODULE;
+        let mut slash: i64 = options.MODULE_LEN;
+        while slash > 0 && ldb(p + slash - 1) != 47 { slash = slash - 1; }
+        FOLDER = slash;
+        if slash > 0 && ldb(p) != 47 { resolve.add_dir(p, 0); }
+        resolve.add_dir(p, slash);
+        resolve.BESIDE = p; resolve.BESIDE_LEN = slash;
+        let mut i: i64 = 0;
+        while options.FOLDERS != 0 && i < mem.cnt(options.FOLDERS) { add_folders(mem.at(options.FOLDERS, i), mem.at(options.FOLDERS, i + 1)); i = i + 2; }
+        if options.LIBRARY != 0 { add_folders(options.LIBRARY, options.LIBRARY_LEN); }
+        lex.name_of(p + slash, options.MODULE_LEN - slash)
     }
-    if module_path == 0 { usage(); }
+}
+static mut FOLDER: i64 = 0;     // the length of the folder in the module's path
+
+// The text of the config file, found in the same way, or 0. Last comes the path as it is given.
+fn config_text() -> i64 {
+    @unsafe {
+        let p: i64 = options.MODULE;
+        if options.CONFIG == 0 { return load(p, 0, p, options.MODULE_LEN); }
+        let whole: bool = ldb(options.CONFIG) == 47;
+        if !whole && ldb(p) == 47 {
+            let r: i64 = load(p, FOLDER, options.CONFIG, options.CONFIG_LEN);
+            if r != 0 { return r; }
+        }
+        let r: i64 = load(p, 0, options.CONFIG, options.CONFIG_LEN);
+        if r != 0 || whole || FOLDER == 0 { return r; }
+        load(p, FOLDER, options.CONFIG, options.CONFIG_LEN)
+    }
+}
+fn load(folder: i64, n: i64, file: i64, k: i64) -> i64 {
+    let m: i64 = mem.hold();
+    let mut i: i64 = 0;
+    while i < n { ch(ldb(folder + i)); i = i + 1; }
+    i = 0;
+    while i < k { ch(ldb(file + i)); i = i + 1; }
+    say(".cfg");
+    let text: i64 = mem.load_file(m);
+    mem.out_cut(m);
+    mem.release();
+    text
+}
+
+// tla2sany.SANY and tla2sany.xml.XMLExporter need no config.
+fn only_parse(name: i64) {
+    config.read(keep(" "), 0);
+    let m: i64 = mem.hold();
+    if mem.CLASS == mem.SANY { say("\n****** SANY of blood-tla\n\n"); }
+    resolve.parse_all(name);
+    if mem.CLASS == mem.XML { mem.out_cut(m); sany.write(); }
+    quit(0);
+}
+
+fn make_graph() {
+    let m: i64 = mem.hold();
+    let mut i: i64 = 0;
+    while i < options.DUMP_LEN { ch(ldb(options.DUMP + i)); i = i + 1; }
+    say(".dot");
+    let n: i64 = mem.out_len() - m;
+    let p: i64 = mem.grab(n / 8 + 1);
+    i = 0;
+    while i < n { mem.stb(p + i, mem.out_byte(m + i)); i = i + 1; }
+    mem.out_cut(m);
+    mem.release();
+    if !mem.make_file(p, n) { say("Error: Given file name for dumping states invalid.\n"); quit(1); }
+    @unsafe { search.DUMP = true; }
+}
+
+fn main() -> i32 {
+    options.read();
     mem.deep_stack();
     lex.setup();
     parse.setup();
     resolve.setup();
+    @unsafe { resolve.LEVELS = levels.check; }
     value.setup();
     eval.setup();
+    community.setup();
     search.setup();
+    let mut ways: i64 = @unsafe { options.WAYS };
+    let compared: bool = @unsafe { options.COMPARED };
+    let shapes: i64 = @unsafe { options.SHAPES };
+    if shapes != 0 { show_shapes.ask(if ldb(shapes) == 112 { show_shapes.PRINT } else if ldb(shapes) == 102 { show_shapes.FIND } else if ldb(shapes) == 110 { show_shapes.NAMES } else { show_shapes.CHECK }); }
     // Compiled code on inferred shapes does the search, unless the evaluator is asked for or shapes are only looked at.
-    if ways == 0 && !shapes { ways = keep("=ic"); }
+    if ways == 0 && shapes == 0 && !@unsafe { options.CONFORMING } { ways = keep("=ic"); }
     else if ways != 0 && ldb(ways) == 61 && ldb(ways + 1) == 111 && ldb(ways + 2) == 102 && ldb(ways + 3) == 102 && ldb(ways + 4) == 0 && !compared { ways = 0; }
     if ways != 0 {
         drive.choose();
-        if !compare.choose(ways, compared) { usage(); }
+        if !compare.choose(ways, compared) { say("Error: -engine and -compare do not know these ways.\n"); quit(1); }
     }
-
-    // The module's folder comes first, then the library.
-    if module_len > 4 && ldb(module_path + module_len - 4) == 46 && ldb(module_path + module_len - 1) == 97 { module_len = module_len - 4; }
-    let mut slash: i64 = module_len;
-    while slash > 0 && ldb(module_path + slash - 1) != 47 { slash = slash - 1; }
-    resolve.add_dir(module_path, slash);
-    if library != 0 { add_folders(library, library_len); }
-    let name: i64 = lex.name_of(module_path + slash, module_len - slash);
-
-    let m: i64 = mem.hold();
-    let mut j: i64 = 0;
-    if config_path != 0 { while j < config_len { ch(ldb(config_path + j)); j = j + 1; } }
-    else { while j < module_len { ch(ldb(module_path + j)); j = j + 1; } say(".cfg"); }
-    let text: i64 = mem.load_file(m);
-    mem.out_cut(m);
-    mem.release();
+    @unsafe { drive.STATS = options.STATS; }
+    let name: i64 = folders();
+    if mem.CLASS != mem.TLC { only_parse(name); }
+    mem.begin();
+    options.say_workers();
+    if options.DUMP != 0 { make_graph(); }
+    let text: i64 = config_text();
     if text == 0 {
-        say("Error: TLC encountered the following error when trying to read the configuration file:\nFile not found.\n");
+        mem.message(2228, 1); say("TLC encountered the following error when trying to read the configuration file:\nFile not found.\n");
         quit(151);
     }
     config.read(ld(text), ld(text + 8));
+    if @unsafe { options.CONFORMING } { conform.prepare(); }
+    if mem.TOOL { mem.message(2220, 0); say("Starting SANY...\n"); mem.end_message(); }
     resolve.run(name);
     show_shapes.show_names();
-    search.run(@unsafe { if no_deadlock { 0 } else { config.DEADLOCK } });
+    search.run(@unsafe { if options.NO_DEADLOCK { 0 } else { config.DEADLOCK } });
     quit(0);
     0
 }

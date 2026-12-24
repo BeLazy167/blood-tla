@@ -110,6 +110,7 @@ pub fn within(c: i64) -> i64 {
     }
 }
 
+pub static mut ASSERTING: bool = false;     // the error that is about to be written comes from Assert
 pub static mut FAIL_HOOK: fn() -> i64 = no_hook;
 pub static mut FAIL_CLASS: i64 = 0;
 pub static mut FORCE_HOOK: fn() -> i64 = no_hook;
@@ -393,25 +394,51 @@ pub fn same(x: i64, y: i64) -> bool {
         if n != size(b) { return false; }
         let mut i: i64 = 0;
         while i < n {
-            if !same(elem(a, i), elem(b, i)) { return false; }
+            let ea: i64 = elem(a, i);
+            let eb: i64 = elem(b, i);
+            if ea != eb || lazy(ea) { if !same(ea, eb) { return false; } }
             i = i + 1;
         }
         return true;
     }
-    whole(a);
-    whole(b);
-    let n: i64 = length(a);
-    if n != length(b) { return false; }
-    if kind_of(a) == FCN || kind_of(b) == FCN {
+    let ka2: i64 = kind_of(a);
+    let kb2: i64 = kind_of(b);
+    if ka2 == CLOSURE { whole(a); }
+    if kb2 == CLOSURE { whole(b); }
+    let n: i64 = if ka2 == FCN { size(a) / 2 } else { size(a) };
+    let nb: i64 = if kb2 == FCN { size(b) / 2 } else { size(b) };
+    if n != nb { return false; }
+    if ka2 == FCN && kb2 == FCN {
         let mut i: i64 = 0;
         while i < n {
-            if !same(argument(a, i), argument(b, i)) { return false; }
+            let ea: i64 = elem(a, i);
+            let eb: i64 = elem(b, i);
+            if ea != eb || lazy(ea) { if !same(ea, eb) { return false; } }
+            i = i + 1;
+        }
+        i = 0;
+        while i < n {
+            let ea: i64 = elem(a, n + i);
+            let eb: i64 = elem(b, n + i);
+            if ea != eb || lazy(ea) { if !same(ea, eb) { return false; } }
+            i = i + 1;
+        }
+        return true;
+    }
+    if ka2 == FCN || kb2 == FCN {
+        let mut i: i64 = 0;
+        while i < n {
+            let ea: i64 = argument(a, i);
+            let eb: i64 = argument(b, i);
+            if ea != eb || lazy(ea) { if !same(ea, eb) { return false; } }
             i = i + 1;
         }
     }
     let mut i: i64 = 0;
     while i < n {
-        if !same(result(a, i), result(b, i)) { return false; }
+        let ea: i64 = result(a, i);
+        let eb: i64 = result(b, i);
+        if ea != eb || lazy(ea) { if !same(ea, eb) { return false; } }
         i = i + 1;
     }
     true
@@ -460,28 +487,31 @@ pub fn direct(f: i64, x: i64) -> i64 {
 }
 
 pub fn position(f: i64, x: i64) -> i64 {
+    let r: i64 = row(f);
+    let len: i64 = ld(r);
     if kind_of(f) == TUP {
         if kind_of(x) != INT { return -1; }
         let i: i64 = load(x) - 1;
-        return if i >= 0 && i < size(f) { i } else { -1 };
+        return if i >= 0 && i < len { i } else { -1 };
     }
-    let n: i64 = size(f) / 2;
+    let n: i64 = len / 2;
+    let p: i64 = r + 16;
     if n <= 16 {
         let mut i: i64 = 0;
         while i < n {
-            if elem(f, i) == x { return i; }
+            if ld(p + i * 8) == x { return i; }
             i = i + 1;
         }
+        if n == 0 || (kind_of(x) <= STR && kind_of(ld(p)) == kind_of(x)) { return -1; }
     }
-    search(row(f) + 16, n, x)
+    search(p, n, x)
 }
 
 // Binary search in an ordered row.
-fn search(p: i64, n: i64, x: i64) -> i64 {
+fn search_from(base: i64, lo0: i64, hi0: i64, x: i64) -> i64 {
     // Comparing may store values and move the rows, so the row is found again each time.
-    let base: i64 = @unsafe { p - ld(ROWS) };
-    let mut lo: i64 = 0;
-    let mut hi: i64 = n - 1;
+    let mut lo: i64 = lo0;
+    let mut hi: i64 = hi0;
     while lo <= hi {
         let mid: i64 = (lo + hi) / 2;
         let c: i64 = compare(x, ld(@unsafe { ld(ROWS) } + base + mid * 8));
@@ -489,6 +519,47 @@ fn search(p: i64, n: i64, x: i64) -> i64 {
         if c < 0 { hi = mid - 1; } else { lo = mid + 1; }
     }
     -1
+}
+fn search(p: i64, n: i64, x: i64) -> i64 {
+    let kx: i64 = kind_of(x);
+    let mut lo: i64 = 0;
+    let mut hi: i64 = n - 1;
+    if kx == INT {
+        while lo <= hi {
+            let mid: i64 = (lo + hi) / 2;
+            let y: i64 = ld(p + mid * 8);
+            if x == y { return mid; }
+            if kind_of(y) == INT {
+                if x < y { hi = mid - 1; } else { lo = mid + 1; }
+                continue;
+            }
+            let base: i64 = @unsafe { p - ld(ROWS) };
+            let c: i64 = compare(x, y);
+            if c == 0 { return mid; }
+            if c < 0 { hi = mid - 1; } else { lo = mid + 1; }
+            return search_from(base, lo, hi, x);
+        }
+        return -1;
+    }
+    if kx == STR {
+        let rx: i64 = rank(load(x));
+        while lo <= hi {
+            let mid: i64 = (lo + hi) / 2;
+            let y: i64 = ld(p + mid * 8);
+            if x == y { return mid; }
+            if kind_of(y) == STR {
+                if rx < rank(load(y)) { hi = mid - 1; } else { lo = mid + 1; }
+                continue;
+            }
+            let base: i64 = @unsafe { p - ld(ROWS) };
+            let c: i64 = compare(x, y);
+            if c == 0 { return mid; }
+            if c < 0 { hi = mid - 1; } else { lo = mid + 1; }
+            return search_from(base, lo, hi, x);
+        }
+        return -1;
+    }
+    search_from(@unsafe { p - ld(ROWS) }, lo, hi, x)
 }
 
 // Makes a function from pairs of argument and value between base and the top.
@@ -1080,6 +1151,9 @@ pub fn keep(place: i64, v: i64) -> bool {
 
 fn too_large(s: i64) -> i64 { fail("unsupported: TLC can go through this set, but it is too large to list here.", E_UNSUPPORTED) }
 
+// The function with an empty domain. On a range such as 1..0 TLC has one that takes numbers only, as <<>> does.
+pub fn nowhere(domain: i64) -> i64 { if kind_of(domain) == RANGE { EMPTY_TUP } else { EMPTY_FCN } }
+
 fn listing(k: i64, v: i64) -> i64 {
     let b: i64 = top();
     if k == RANGE {
@@ -1092,7 +1166,7 @@ fn listing(k: i64, v: i64) -> i64 {
     if k == POWER { return power(shaped(elem(v, 0))); }
     if k == FSET || k == PROD || k == RSET {
         if empty(v) { return EMPTY_SET; }
-        if k == FSET && empty(elem(v, 0)) { return make1(SET, EMPTY_FCN); }
+        if k == FSET && empty(elem(v, 0)) { return make1(SET, nowhere(elem(v, 0))); }
         if card(v) > 100000000 { return too_large(v); }
         return if k == FSET { choices(elem(v, 0), elem(v, 1)) } else { choices(v, 0) };
     }
@@ -1235,17 +1309,20 @@ fn not_in(x: i64, s: i64, what: &str, class: i64) -> bool {
 pub fn member(v: i64, s: i64) -> bool {
     let k: i64 = kind_of(s);
     if k == SET {
-        let n: i64 = size(s);
+        let r: i64 = row(s);
+        let n: i64 = ld(r);
         if n == 0 { return false; }
         let x: i64 = plain(v);
+        let p: i64 = row(s) + 16;
         if n <= 16 {
             let mut i: i64 = 0;
             while i < n {
-                if elem(s, i) == x { return true; }
+                if ld(p + i * 8) == x { return true; }
                 i = i + 1;
             }
+            if kind_of(x) <= STR && kind_of(ld(p)) == kind_of(x) { return false; }
         }
-        return search(row(s) + 16, n, x) >= 0;
+        return search(p, n, x) >= 0;
     }
     let kv: i64 = kind_of(v);
     if !is_set(s) { failing(); say("Attempted to check membership in a value that is not a set:\n"); show_wide(s); failed(E_SPEC); }
@@ -1262,9 +1339,9 @@ pub fn member(v: i64, s: i64) -> bool {
         @unsafe { FORCE_ITEM = v; }
         return force(s) == TRUE;
     }
+    if k == RANGE && elem(s, 0) > elem(s, 1) { return false; }
     if kv == MODEL { return if typed(v) == 0 { false } else { not_in(v, s, "the typed model value", E_SPEC) }; }
     if k == RANGE {
-        if elem(s, 0) > elem(s, 1) { return false; }
         if kv != INT { return not_in(v, s, "the value", E_SPEC); }
         return v >= elem(s, 0) && v <= elem(s, 1);
     }
@@ -1301,22 +1378,7 @@ pub fn member(v: i64, s: i64) -> bool {
         }
         return true;
     }
-    if k == FSET {
-        let d: i64 = plain(elem(s, 0));
-        if kind_of(d) != SET { clash("check equality of", arguments(f), d); }
-        if n != size(d) { return false; }
-        let mut i: i64 = 0;
-        while i < n {
-            if !same(argument(f, i), elem(d, i)) { return false; }
-            i = i + 1;
-        }
-        i = 0;
-        while i < n {
-            if !member(result(f, i), elem(s, 1)) { return false; }
-            i = i + 1;
-        }
-        return true;
-    }
+    if k == FSET { return member_fset(f, elem(s, 0), elem(s, 1)); }
     // RSET
     if n > 0 && kind_of(argument(f, 0)) != STR { return not_in(v, s, "non-record", E_SPEC); }
     if n != size(s) / 2 { return false; }
@@ -1328,6 +1390,32 @@ pub fn member(v: i64, s: i64) -> bool {
     i = 0;
     while i < n {
         if !member(result(f, i), elem(s, n + i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn member_fset(f: i64, dom: i64, rset: i64) -> bool {
+    let n: i64 = length(f);
+    if kind_of(f) == TUP && kind_of(dom) == RANGE {
+        let lo: i64 = load(elem(dom, 0));
+        let hi: i64 = load(elem(dom, 1));
+        if !(if lo > hi { n == 0 } else { lo == 1 && hi == n }) { return false; }
+    } else {
+        let d: i64 = plain(dom);
+        if kind_of(d) != SET { clash("check equality of", arguments(f), d); }
+        if n != size(d) { return false; }
+        let mut i: i64 = 0;
+        while i < n {
+            let a: i64 = argument(f, i);
+            let b: i64 = elem(d, i);
+            if a != b || lazy(a) { if !same(a, b) { return false; } }
+            i = i + 1;
+        }
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        if !member(result(f, i), rset) { return false; }
         i = i + 1;
     }
     true

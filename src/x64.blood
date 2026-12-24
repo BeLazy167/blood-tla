@@ -12,7 +12,7 @@ use tape.{what, oa, ob, oc, uses_a, uses_b};
 const RAX: i64 = 0; const RCX: i64 = 1; const RDX: i64 = 2; const RSP: i64 = 4; const RSI: i64 = 6; const RDI: i64 = 7;
 const KEPT: i64 = 13;           // the first of the registers that a call keeps
 const NOWHERE: i64 = 0;
-const SPACE: i64 = 16777216;    // bytes of code
+const SPACE: i64 = 33554432;    // bytes of code. The first half is for functions that the evaluator can replace, see assemble_if_short
 
 static mut LAST: i64 = 0;       // by value: the last operation that needs it, 0 when none does
 static mut WORTH: i64 = 0;      // by value: its uses, each inside a loop counted eight times
@@ -665,6 +665,15 @@ fn begin() -> i64 { @unsafe { while (P & 15) != 0 { b1(204); } P } }
 
 // Writes the function that the list of operations describes and returns its address, for link.run.
 pub fn assemble() -> i64 {
+    let start: i64 = assemble_before(@unsafe { CODE + SPACE });
+    if start == 0 { mem.say("Error: the generated code is too long.\n"); mem.quit(1); }
+    start
+}
+// The same for one that the caller can do without: 0 when it would end in the second half. So these never take the room of the
+// others, without which there is no search.
+pub static mut FOR_SHORT: i64 = 16777216;       // a test leaves them no room at all
+pub fn assemble_if_short() -> i64 { assemble_before(@unsafe { CODE + FOR_SHORT }) }
+fn assemble_before(end: i64) -> i64 {
     @unsafe {
         simplify();
         registers();
@@ -675,7 +684,7 @@ pub fn assemble() -> i64 {
         let mut i: i64 = 1;
         while i < n {
             // The longest operation is a call with five arguments from the frame, about 150 bytes.
-            if P + 256 > CODE + SPACE { mem.say("Error: the generated code is too long.\n"); mem.quit(1); }
+            if P + 256 > end { P = start; return 0; }
             if ldb(DEAD + i) == 0 {
                 let k: i64 = what(i);
                 if k > tape.BASE { write_effect(i, k); }

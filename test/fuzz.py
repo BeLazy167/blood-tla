@@ -106,8 +106,10 @@ def generate(args, stage):
         sys.exit(f"FuzzTLA did not complete: {args.out / 'fuzztla.log'}")
     # The names come from the texts, so a run with the same seed gives every spec the same name.
     written = list((args.out / "written").iterdir())
-    if len(written) != args.entries:
-        sys.exit(f"FuzzTLA wrote {len(written)} specs, not {args.entries}")
+    # Its own parser refuses a few of the entries, and those reach no checker.
+    passed = re.search(r"^GENERIC\n\s+Queued: 0\n\s+Pass (\d+)$", (args.out / "fuzztla.log").read_text(), re.M)
+    if not passed or len(written) != int(passed[1]) or len(written) < 0.99 * args.entries:
+        sys.exit(f"FuzzTLA gave {passed and passed[1]} of {args.entries} specs to the checker, and {len(written)} were written")
     for d in written:
         text = b"".join(f.read_bytes() for f in sorted(d.iterdir()))
         spec = args.out / "specs" / hashlib.sha256(text).hexdigest()[:16]

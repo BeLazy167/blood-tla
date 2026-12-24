@@ -1,0 +1,4 @@
+---- MODULE E ----
+CONSTANT c
+LOCAL Act == ENABLED TRUE
+====

@@ -12,7 +12,7 @@ use parse.{kind, na, nb, nc, nn, item, new_node};
 use parse.{N_INT, N_STR, N_CONJ, N_DISJ, N_ALL, N_EX, N_CHOOSE, N_FILTER, N_MAP, N_ENUM, N_FCN, N_FSET};
 use parse.{N_REC, N_RSET, N_TUP, N_PROD, N_EXCEPT, N_AT, N_APPLY, N_DOT, N_IF, N_CASE, N_LET, N_PRIME, N_SQUARE, N_ANGLE, N_LAMBDA};
 use parse.{R_LOCAL, R_VAR, R_CALL, R_LETREF, R_PRIM, R_PARAM, R_OPER, R_MODEL};
-use resolve.{F_NAME, F_PARAMS, F_COUNT, F_OUTER, F_BODY, F_CACHED, F_VALUE};
+use resolve.{F_NAME, F_PARAMS, F_COUNT, F_OUTER, F_BODY, F_CACHED, F_VALUE, F_ROOT, F_SUB};
 use value.{INT, BOOL, STR, MODEL, SET, FCN, TUP, RANGE, POWER, FSET, RSET, PROD, SEQS, CUP, CAP, DIFF, CLOSURE, FILTER, UNIONS};
 use value.{NONE, FALSE, TRUE, NAT, INTS, STRINGS, EMPTY_TUP, EMPTY_FCN, E_SPEC, E_VALUE, E_ASSERT, E_UNSUPPORTED};
 use value.{kind_of, lazy, load, int, bool_of, str_of, held, size, elem, top, drop_to, push_word, make, make1, make2};
@@ -25,6 +25,8 @@ const H_VALUE: i64 = 0;     // x is the value
 const H_LATER: i64 = 1;     // x is an expression, worked out when first used
 const H_LETDEF: i64 = 2;    // x is a definition
 const H_OPER: i64 = 3;      // x is an R_OPER or N_LAMBDA node
+const H_SUB: i64 = 4;       // x is a WITH substitution definition of an opened instance
+const H_INST: i64 = 5;      // s is an opened instance root, marking the start of its H_SUB chain
 const BINDING: i64 = 64;
 
 // Bindings, closures and continuations live in one area that empties between states.
@@ -129,12 +131,16 @@ fn sourced(n: i64, e: i64) -> bool {
         let k: i64 = kind(n);
         if k == R_CALL || k == R_LETREF && nn(n) > 0 {
             if ld(na(n) + F_CACHED) == 1 { return false; }
+            if ld(na(n) + F_SUB) == 1 {
+                let sub: i64 = find_sub(e, na(n));
+                if sub != 0 { return sourced(body(na(n), n), ld(sub + 24)); }
+            }
             let b: i64 = open_call(n, e);
             return b == 0 || sourced(b, OPENED);
         }
         if k == R_LOCAL || k == R_LETREF {
             let mut b: i64 = e;
-            while b != 0 && ld(b) != na(n) { b = ld(b + 32); }
+            while b != 0 && !(ld(b) == na(n) && ld(b + 8) < H_SUB) { b = ld(b + 32); }
             // A name of the set {x : y \in S} that is looked into is bound to a member of S.
             if b == 0 { let s: i64 = set_of_name(na(n)); return s == 0 || from_set(s, e); }
             if ld(b + 8) == H_LATER { return sourced(ld(b + 16), ld(b + 24)); }
@@ -188,10 +194,17 @@ fn from_set(n: i64, e: i64) -> bool {
         }
         if k == N_FILTER { return from_set(ld(item(nb(n), 0) + 8), e); }
         if k == N_MAP { let old: i64 = MAPPED; MAPPED = n; let r: bool = sourced(na(n), e); MAPPED = old; return r; }
-        if (k == R_CALL && ld(na(n) + F_CACHED) != 1 || k == R_LETREF && nn(n) > 0) && ld(na(n) + F_BODY) != 0 { let b: i64 = open_call(n, e); return b != 0 && from_set(b, OPENED); }
+        if (k == R_CALL && ld(na(n) + F_CACHED) != 1 || k == R_LETREF && nn(n) > 0) && ld(na(n) + F_BODY) != 0 {
+            if ld(na(n) + F_SUB) == 1 {
+                let sub: i64 = find_sub(e, na(n));
+                if sub != 0 { return from_set(body(na(n), n), ld(sub + 24)); }
+            }
+            let b: i64 = open_call(n, e);
+            return b != 0 && from_set(b, OPENED);
+        }
         if k == R_LETREF && nn(n) == 0 || k == R_LOCAL {
             let mut b: i64 = e;
-            while b != 0 && ld(b) != na(n) { b = ld(b + 32); }
+            while b != 0 && !(ld(b) == na(n) && ld(b + 8) < H_SUB) { b = ld(b + 32); }
             if b != 0 && ld(b + 8) == H_LATER { return from_set(ld(b + 16), ld(b + 24)); }
             if b != 0 && ld(b + 8) == H_LETDEF { return from_set(ld(ld(b + 16) + F_BODY), ld(b + 24)); }
         }
@@ -245,7 +258,14 @@ fn value_given(n: i64, v: i64, e: i64) -> i64 {
             }
         }
         if k == N_LET { return value_given(na(n), v, let_env(n, e, true)); }
-        if k == R_CALL && ld(na(n) + F_BODY) != 0 { let b: i64 = open_call(n, e); return value_given(b, v, OPENED); }
+        if k == R_CALL && ld(na(n) + F_BODY) != 0 {
+            if ld(na(n) + F_SUB) == 1 {
+                let sub: i64 = find_sub(e, na(n));
+                if sub != 0 { return value_given(body(na(n), n), v, ld(sub + 24)); }
+            }
+            let b: i64 = open_call(n, e);
+            return value_given(b, v, OPENED);
+        }
         if k == R_PRIM && (na(n) == resolve.P_EQ || na(n) == resolve.P_IN) && kind(item(nb(n), 0)) == R_VAR && na(item(nb(n), 0)) == v {
             let x: i64 = item(nb(n), 1);
             let made: bool = if na(n) == resolve.P_EQ { sourced(x, e) } else { from_set(x, e) };
@@ -273,6 +293,11 @@ pub fn from_value() -> bool {
 fn no_hook() -> i64 { 0 }
 pub static mut EMIT: fn() -> i64 = no_hook;     // called for every successor
 
+// AST-keyed inline caches for record field indices, pure literals, and UNCHANGED variable lists.
+static mut DOT_CACHE: i64 = 0;      // 4096 * 16: [node, field_idx]
+static mut LIT_CACHE: i64 = 0;      // 4096 * 16: [node, val or NONE if not pure literal]
+static mut UNCH_CACHE: i64 = 0;     // 4096 * 16: [node, var_list or -1]
+
 pub fn setup() {
     @unsafe {
         AREA = mem.pages(536870912);
@@ -280,6 +305,9 @@ pub fn setup() {
         FREE = AREA;
         value.SCRATCH = AREA;
         value.SCRATCH_END = AREA_END;
+        DOT_CACHE = mem.pages(4096 * 16);
+        LIT_CACHE = mem.pages(4096 * 16);
+        UNCH_CACHE = mem.pages(4096 * 16);
         BOOLEANS = make2(SET, FALSE, TRUE);
         ARG_NAMES = grab(4);
         ARG_NODES = grab(4);
@@ -314,7 +342,7 @@ pub fn bind_value(s: i64, v: i64, rest: i64) -> i64 { bind(s, H_VALUE, v, 0, res
 fn find(e: i64, s: i64) -> i64 {
     let mut b: i64 = e;
     while b != 0 {
-        if ld(b) == s { return b; }
+        if ld(b) == s && ld(b + 8) < H_SUB { return b; }
         b = ld(b + 32);
     }
     failing();
@@ -351,7 +379,8 @@ fn say_place(n: i64) { resolve.say_place(n); }
 
 fn unsupported(n: i64, what: &str) -> i64 {
     failing();
-    say("unsupported: "); say(what); ch(10); say_place(n);
+    say("unsupported: "); say(what);
+    if n != 0 { ch(10); say_place(n); }
     failed(E_UNSUPPORTED)
 }
 
@@ -459,6 +488,7 @@ fn list_values(n: i64, e: i64, d: i64, p: i64) -> i64 {
                 i = i + 1;
             }
         }
+        if k == 0 && kind_of(d) == RANGE { return EMPTY_TUP; }
         function(b)
     }
 }
@@ -503,7 +533,7 @@ fn no_argument(f: i64, x: i64) -> i64 {
 
 fn not_a_number(x: i64) -> i64 { fail_with("Attempted to access tuple at a non integral index: ", x, "", E_SPEC) }
 
-fn apply(f: i64, x: i64) -> i64 {
+pub fn apply(f: i64, x: i64) -> i64 {
     if kind_of(f) == CLOSURE {
         let v: i64 = plain(x);
         let p: i64 = load(f);
@@ -563,10 +593,10 @@ fn force_closure() -> i64 {
 
 // ---------- calls ----------
 
-fn bind_args(params: i64, args: i64, n: i64, e: i64, rest: i64) -> i64 {
+fn bind_range(params: i64, args: i64, from: i64, to: i64, e: i64, rest: i64) -> i64 {
     let mut env: i64 = rest;
-    let mut i: i64 = 0;
-    while i < n {
+    let mut i: i64 = from;
+    while i < to {
         let s: i64 = item(params, 2 * i);
         let a: i64 = item(args, i);
         let k: i64 = kind(a);
@@ -578,11 +608,165 @@ fn bind_args(params: i64, args: i64, n: i64, e: i64, rest: i64) -> i64 {
                 env = bind(s, H_OPER, ld(b + 16), ld(b + 24), env);
             } else { env = bind(s, H_OPER, a, e, env); }
         }
-        else if k == R_LOCAL && ld(find(e, na(a)) + 8) == H_VALUE { env = bind_value(s, ld(find(e, na(a)) + 16), env); }
+        else if k == R_LOCAL {
+            let b: i64 = find(e, na(a));
+            if ld(b + 8) == H_VALUE { env = bind_value(s, ld(b + 16), env); }
+            else { env = bind(s, H_LATER, a, e, env); }
+        }
         else { env = bind(s, H_LATER, a, e, env); }
         i = i + 1;
     }
     env
+}
+
+fn bind_args(params: i64, args: i64, n: i64, e: i64, rest: i64) -> i64 { bind_range(params, args, 0, n, e, rest) }
+
+// ---------- opened instances ----------
+
+// The names of an instance's parameters are bindings like all others, and what a WITH puts in is a definition with those parameters. So
+// everything can be worked out without knowing which instances are open. H_INST and H_SUB only save work: they keep what a WITH
+// expression gave. A place that forgets them costs time and never an answer. docs/engine.md, section 19, has the rule. This part is
+// the only one that makes or looks for these bindings.
+
+// The binding of this kind for key in e, or 0. It only counts while nothing nearer binds one of the n parameters in names again, or
+// the LET definition d, which would be another round of an operator that uses itself. d is 0 for a search that begins at that LET.
+fn nearest(e: i64, key: i64, how: i64, names: i64, n: i64, d: i64) -> i64 {
+    if CHECKED && @unsafe { PLAIN } { return 0; }
+    let mut b: i64 = e;
+    while b != 0 {
+        let s: i64 = ld(b);
+        if ld(b + 8) >= H_SUB { if s == key && ld(b + 8) == how { return b; } }
+        else {
+            if s == d { return 0; }
+            let mut i: i64 = 0;
+            while i < n { if item(names, 2 * i) == s { return 0; } i = i + 1; }
+        }
+        b = ld(b + 32);
+    }
+    0
+}
+fn find_inst(e: i64, r: i64, d: i64) -> i64 { nearest(e, r, H_INST, resolve.root_names(r), resolve.root_outer(r), d) }
+fn find_sub(e: i64, d: i64) -> i64 { nearest(e, d, H_SUB, ld(d + F_PARAMS), ld(d + F_OUTER), d) }
+
+// Whether the first n arguments of a call are the parameters of the instances around it, passed on.
+fn passed_on(params: i64, args: i64, n: i64) -> bool {
+    let mut i: i64 = 0;
+    while i < n {
+        let s: i64 = item(params, 2 * i);
+        let a: i64 = item(args, i);
+        let k: i64 = kind(a);
+        if !(k == R_LOCAL && na(a) == s || k == R_OPER && na(a) == R_PARAM && nb(a) == s) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+// The names inside the instance r, whose parameters are the first of args. reuse: an instance that is open already will do.
+fn enter_inst(r: i64, d: i64, args: i64, e: i64, around: i64, kept: bool, reuse: bool) -> i64 {
+    let params: i64 = ld(d + F_PARAMS);
+    let to: i64 = resolve.root_outer(r);
+    if reuse && passed_on(params, args, to) {
+        // Behind the LET itself stand the instances that it is in.
+        if find_inst(around, r, 0) != 0 { return around; }
+        let open: i64 = find_inst(e, r, d);
+        if open != 0 { return open; }
+    }
+    let parent: i64 = resolve.root_parent(r);
+    let from: i64 = if parent == 0 { 0 } else { resolve.root_outer(parent) };
+    let outside: i64 = if parent == 0 || !resolve.root_has_subs(parent) { bind_range(params, args, 0, from, e, around) }
+        else { enter_inst(parent, d, args, e, around, kept, true) };
+    let own: i64 = bind_range(params, args, from, to, e, outside);
+    let subs: i64 = resolve.root_subs(r);
+    let mut chain: i64 = own;
+    let mut i: i64 = 0;
+    while subs != 0 && i < cnt(subs) {
+        chain = bind(at(subs, i), H_SUB, at(subs, i), own, chain);
+        if !kept { st(chain + 56, AGAIN); }
+        i = i + 1;
+    }
+    bind(r, H_INST, 0, 0, chain)
+}
+
+// The names for the body of the definition d, which the node n calls with count arguments from among the names e. behind are the names
+// that a LET definition stands in, else 0. Every body of a definition that is worked out gets its names here or in open_operator.
+fn names_for(d: i64, n: i64, args: i64, count: i64, e: i64, behind: i64, kept: bool, need_at: bool) -> i64 {
+    let own: i64 = own_instance(d, count);
+    // The @ comes before the instance is opened, because its WITH may have one too.
+    let around: i64 = if need_at { with_at(e, behind) } else { behind };
+    if own == 0 { return checked(d, bind_args(ld(d + F_PARAMS), args, count, e, around)); }
+    // What stands in the WITH of an instance belongs to the instance around that one.
+    let deeper: bool = resolve.root_outer(own) < ld(d + F_OUTER);
+    let inside: i64 = open_for(own, d, args, e, around, kept, deeper || n != 0 && nc(n) == 0);
+    checked(d, bind_range(ld(d + F_PARAMS), args, resolve.root_outer(own), count, e, if need_at { with_at(e, inside) } else { inside }))
+}
+// The names for a definition without parameters of an instance in a LET, when the call n of it stands in that instance or in one around
+// it, or 0. The LET has them all too, but there every WITH expression would be worked out again.
+fn still_open(n: i64, e: i64) -> i64 {
+    let d: i64 = na(n);
+    if ld(d + F_ROOT) == 0 { return 0; }
+    let mut r: i64 = own_instance(d, 0);
+    while r != 0 && find_inst(e, r, d) == 0 { r = resolve.root_parent(r); if r != 0 && !resolve.root_has_subs(r) { r = 0; } }
+    if r == 0 { 0 } else { names_for(d, n, 0, 0, e, let_of(e, d), true, false) }
+}
+// The names of the LET that has the definition d. What b + 24 holds may have an instance opened in front of them, see let_env.
+fn let_of(e: i64, d: i64) -> i64 {
+    let mut b: i64 = ld(find(e, d) + 24);
+    while ld(b + 8) >= H_SUB { b = ld(b + 32); }
+    b
+}
+fn open_for(r: i64, d: i64, args: i64, e: i64, around: i64, kept: bool, reuse: bool) -> i64 {
+    if resolve.root_outer(r) == 0 && find_inst(around, r, 0) != 0 { around } else { enter_inst(r, d, args, e, around, kept, reuse) }
+}
+// The instance that a call of d with count arguments opens, or 0. Only here it is decided that an instance's parameters are taken from
+// arguments: d has to have all of them as its own first parameters, and the call has to give them. A definition of a LET inside an
+// instance has not. It finds them among the names around it.
+fn own_instance(d: i64, count: i64) -> i64 {
+    let r: i64 = ld(d + F_ROOT);
+    if r == 0 || !resolve.root_has_subs(r) || CHECKED && @unsafe { PLAIN } { return 0; }
+    if resolve.root_outer(r) <= ld(d + F_OUTER) && resolve.root_outer(r) <= count { r } else { 0 }
+}
+
+// The build that checks the rule: test/opened.py sets CHECKED. It then ends with status 99 when the names of a body lack a parameter of
+// its instance, or when a kept WITH value is not the one that comes out without H_INST and H_SUB, as in version 0.1.0.
+const CHECKED: bool = false;
+static mut PLAIN: bool = false;     // while it is worked out in that way
+fn broken(d: i64, what: &str) {
+    say("CHECK: "); say(what); say(" "); say_name(ld(d + F_NAME)); ch(10);
+    quit(99);
+}
+fn checked(d: i64, env: i64) -> i64 {
+    if CHECKED && ld(d + F_ROOT) != 0 {
+        let r: i64 = ld(d + F_ROOT);
+        let mut i: i64 = 0;
+        while i < resolve.root_outer(r) {
+            let mut b: i64 = env;
+            while b != 0 && !(ld(b) == item(resolve.root_names(r), 2 * i) && ld(b + 8) < H_SUB) { b = ld(b + 32); }
+            if b == 0 { broken(d, "a parameter of the instance is lost in"); }
+            i = i + 1;
+        }
+    }
+    env
+}
+// The value of a WITH expression that is open; n names it among the names e.
+fn put_in(b: i64, n: i64, e: i64) -> i64 {
+    let v: i64 = value_of(b, n);
+    if CHECKED { compare_plain(b, v, n, e); }
+    v
+}
+fn compare_plain(b: i64, v: i64, n: i64, e: i64) {
+    @unsafe {
+        let d: i64 = ld(b);
+        if PLAIN { return; }
+        let read: i64 = READ; let prints: i64 = PRINTS; let printed: i64 = PRINTED; let patience: i64 = value.PATIENCE;
+        let m: i64 = mem.hold();
+        PLAIN = true;
+        value.PATIENCE = 9223372036854775807;
+        let w: i64 = enter(body(d, n), bind_args(ld(d + F_PARAMS), nb(n), nn(n), e, with_at(ld(b + 24), if kind(n) == R_LETREF { let_of(e, d) } else { 0 })), n);
+        PLAIN = false;
+        READ = read; PRINTS = prints; PRINTED = printed; value.PATIENCE = patience;
+        mem.out_cut(m); mem.release();
+        if !lazy(v) && !lazy(w) && v != w { broken(d, "another value was kept for"); }
+    }
 }
 
 static mut OPENED: i64 = 0;     // the environment open_call leaves for the body it returns
@@ -603,22 +787,21 @@ fn passes_operator(args: i64, n: i64) -> bool {
     while i < n { let k: i64 = kind(item(args, i)); if k == R_OPER || k == N_LAMBDA { return true; } i = i + 1; }
     false
 }
-fn open_call(n: i64, e: i64) -> i64 {
+fn open_call(n: i64, e: i64) -> i64 { open_call_as(n, e, false) }
+fn open_call_as(n: i64, e: i64, kept: bool) -> i64 {
     @unsafe {
         let k: i64 = kind(n);
+        let d: i64 = na(n);
         if k == R_CALL {
-            let d: i64 = na(n);
-            OPENED = bind_args(ld(d + F_PARAMS), nb(n), nn(n), e, if passes_operator(nb(n), nn(n)) { with_at(e, 0) } else { 0 });
+            OPENED = names_for(d, n, nb(n), nn(n), e, 0, kept, passes_operator(nb(n), nn(n)));
             return body(d, n);
         }
         if k == R_LETREF {
-            let d: i64 = na(n);
-            let rest: i64 = ld(find(e, d) + 24);
-            OPENED = bind_args(ld(d + F_PARAMS), nb(n), nn(n), e, if nn(n) > 0 { with_at(e, rest) } else { rest });
+            OPENED = names_for(d, n, nb(n), nn(n), e, ld(find(e, d) + 24), kept, nn(n) > 0);
             return body(d, n);
         }
         let b: i64 = find(e, na(n));
-        open_operator(ld(b + 16), ld(b + 24), nb(n), nn(n), e, n)
+        open_operator(ld(b + 16), ld(b + 24), nb(n), nn(n), e, n, kept)
     }
 }
 
@@ -633,7 +816,7 @@ fn body(d: i64, n: i64) -> i64 {
     b
 }
 
-fn open_operator(o: i64, oe: i64, args: i64, n: i64, e: i64, place: i64) -> i64 {
+fn open_operator(o: i64, oe: i64, args: i64, n: i64, e: i64, place: i64, kept: bool) -> i64 {
     @unsafe {
         if kind(o) == N_LAMBDA {
             OPENED = bind_args(nb(o), args, n, e, with_at(e, oe));
@@ -641,13 +824,17 @@ fn open_operator(o: i64, oe: i64, args: i64, n: i64, e: i64, place: i64) -> i64 
         }
         if na(o) == R_PRIM { return 0; }
         let d: i64 = nb(o);
-        OPENED = bind_args(ld(d + F_PARAMS), args, n, e, with_at(e, if na(o) == R_LETREF { ld(find(oe, d) + 24) } else { 0 }));
+        let around: i64 = with_at(e, if na(o) == R_LETREF { ld(find(oe, d) + 24) } else { 0 });
+        // Its instance has no parameters: resolve.refer passes one that has them on as a LAMBDA.
+        let r: i64 = own_instance(d, 0);
+        let inside: i64 = if r == 0 { around } else { open_for(r, d, args, oe, around, kept, true) };
+        OPENED = checked(d, bind_args(ld(d + F_PARAMS), args, n, e, with_at(e, inside)));
         body(d, place)
     }
 }
 
 // Calls an operator argument with one or two values. TLC does so outside any application f[x].
-fn call_values(o: i64, e: i64, k: i64, x: i64, y: i64) -> i64 {
+pub fn call_values(o: i64, e: i64, k: i64, x: i64, y: i64) -> i64 {
     @unsafe {
         let kept: i64 = KEEP;
         KEEP = 0;
@@ -669,7 +856,7 @@ fn call_with(o: i64, e: i64, k: i64, x: i64, y: i64) -> i64 {
         // The @ is that of the EXCEPT around the built-in operator.
         let mut env: i64 = bind_value(ld(ARG_NAMES), x, with_at(e, 0));
         if k == 2 { env = bind_value(ld(ARG_NAMES + 8), y, env); }
-        let q: i64 = open_operator(node, oe, ARG_NODES, k, env, o);
+        let q: i64 = open_operator(node, oe, ARG_NODES, k, env, o, true);
         if q == 0 { return prim(nb(node), ARG_NODES, env, o); }
         eval(q, OPENED)
     }
@@ -692,7 +879,8 @@ fn value_of(b: i64, n: i64) -> i64 {
     @unsafe {
         let how: i64 = ld(b + 8);
         if how == H_VALUE { return ld(b + 16); }
-        let old_outside: bool = step_out(b);
+        // A WITH substitution is applied in place by TLC, so it does not step out of ENABLED's mark.
+        let old_outside: bool = if how == H_SUB { OUTSIDE } else { step_out(b) };
         // The value without a prime may not be the one of a variable of an instance with it.
         let own: bool = PRIMED == 1 && marked();
         if own { let v: i64 = if how == H_LATER { enter(ld(b + 16), ld(b + 24), n) } else if how == H_OPER { unsupported(n, "an operator used as a value") } else { enter(body(ld(b + 16), n), ld(b + 24), n) }; OUTSIDE = old_outside; return v; }
@@ -708,7 +896,7 @@ fn value_of(b: i64, n: i64) -> i64 {
         let old_keep: i64 = KEEP;
         let prints: i64 = PRINTS;
         if PRIMED == 0 && ld(b + 56) > 0 && holds_still(ld(b + 56)) { KEEP = 1; }
-        step_out(b);
+        if how != H_SUB { step_out(b); }
         let v: i64 = if how == H_LATER { enter(ld(b + 16), ld(b + 24), n) } else { enter(body(ld(b + 16), n), ld(b + 24), n) };
         OUTSIDE = old_outside;
         KEEP = old_keep;
@@ -717,6 +905,8 @@ fn value_of(b: i64, n: i64) -> i64 {
         let same_again: bool = ld(b + 56) != AGAIN || !lazy(v) && PRINTS == prints;
         if same_again && (READ == 0 || (READ == 1 && PRIMED == 0)) {
             if value.keep(b + 40, v) { st(b + 48, if READ == 0 { 0 } else { STATE }); }
+            // A constant without a Print is the same in every opening.
+            if how == H_SUB && READ == 0 && ld(ld(b) + F_COUNT) == 0 && kind(n) == R_CALL && value.keep(ld(b) + F_VALUE, v) { value.keep(ld(b) + F_CACHED, 2); }
         }
         if KEEP == 1 && PRIMED == 0 && kind_of(v) == CLOSURE && ld(b + 56) != AGAIN { st(b + 56, STATE); }
         READ = READ | before;
@@ -724,12 +914,16 @@ fn value_of(b: i64, n: i64) -> i64 {
     }
 }
 
-fn definition(d: i64, n: i64) -> i64 {
+fn definition(d: i64, n: i64, e: i64) -> i64 {
     @unsafe {
         if ld(d + F_CACHED) != 0 && !(PRIMED == 1 && marked() && resolve.def_uses_own(d)) { return ld(d + F_VALUE); }
+        if ld(d + F_SUB) == 1 {
+            let b: i64 = find_sub(e, d);
+            if b != 0 { return put_in(b, n, e); }
+        }
         let before: i64 = READ;
         READ = 0;
-        let v: i64 = enter(body(d, n), 0, n);
+        let v: i64 = enter(body(d, n), names_for(d, n, 0, 0, e, 0, true, false), n);
         if READ == 0 && value.keep(d + F_VALUE, v) { value.keep(d + F_CACHED, 2); }
         READ = READ | before;
         v
@@ -738,11 +932,22 @@ fn definition(d: i64, n: i64) -> i64 {
 
 // Before the search TLC works out every definition that is constant by its rules and keeps the value,
 // lazy or not. It sees no state. What it is made of moves out of the scratch memory first.
+// What a WITH puts in is no definition of TLC's, which works it out for each opening. When it prints, it is not kept, and what it
+// wrote here is taken back.
+pub fn keep_put_in(d: i64) {
+    @unsafe {
+        let prints: i64 = PRINTS; let printed: i64 = PRINTED;
+        let m: i64 = mem.hold();
+        keep_constant(d);
+        if PRINTS != prints { mem.out_cut(m); PRINTS = prints; PRINTED = printed; st(d + F_CACHED, 0); }
+        mem.release();
+    }
+}
 pub fn keep_constant(d: i64) {
     let b: i64 = ld(d + F_BODY);
     if ld(d + F_CACHED) == 0 {
         @unsafe { value.RULES_WANTED = true; value.LAST_SET = 0; }
-        let v: i64 = enter(b, 0, b);
+        let v: i64 = enter(b, names_for(d, 0, 0, 0, 0, 0, true, false), b);
         @unsafe { value.SCRATCH = FREE; }
         value.keep(d + F_VALUE, v);
         value.keep_rules(v);
@@ -765,6 +970,18 @@ fn loop_bounds(n: i64, i: i64, sets: i64, e: i64, what: i64, stop: i64) -> bool 
         let s: i64 = ld(sets + i * 8);
         let k: i64 = size(s);
         let b: i64 = item(nb(n), i);
+        if what == 0 && ld(b) == 0 && value.NOTES == 0 && k > 0 {
+            let slot: i64 = bind_value(ld(b + 24), NONE, e);
+            let m: i64 = FREE;
+            let mut j: i64 = 0;
+            while j < k {
+                st(slot + 16, elem(s, j));
+                if loop_bounds(n, i - 1, sets, slot, 0, stop) { return true; }
+                area_back(m);
+                j = j + 1;
+            }
+            return false;
+        }
         let mut j: i64 = 0;
         while j < k {
             let m: i64 = FREE;
@@ -801,6 +1018,50 @@ fn push_sets(n: i64, e: i64, what: &str) -> i64 {
 }
 
 fn quantified(n: i64, e: i64, stop: i64) -> i64 {
+    @unsafe {
+        if nn(n) == 1 && value.NOTES == 0 {
+            let bd: i64 = item(nb(n), 0);
+            if ld(bd) == 0 {
+                let sn: i64 = ld(bd + 8);
+                if sn == 0 { unsupported(n, "a quantifier without a set"); }
+                let sv: i64 = eval(sn, e);
+                if kind_of(sv) == RANGE {
+                    let lo: i64 = load(elem(sv, 0));
+                    let hi: i64 = load(elem(sv, 1));
+                    if lo > hi { return FALSE + TRUE - stop; }
+                    let slot: i64 = bind_value(ld(bd + 24), NONE, e);
+                    let m: i64 = FREE;
+                    let mut j: i64 = lo;
+                    while j <= hi {
+                        st(slot + 16, int(j));
+                        if bool_of(truth(eval(na(n), slot), n)) == stop { return stop; }
+                        area_back(m);
+                        j = j + 1;
+                    }
+                    return FALSE + TRUE - stop;
+                }
+                let s: i64 = if kind_of(sv) == SET { sv } else {
+                    let old: i64 = value.WITHIN;
+                    if is_set(sv) && kind_of(sv) != value.ALL { look_into(sv, sn, e); }
+                    let r: i64 = elements(sv, "quantifier bound");
+                    value.WITHIN = old;
+                    r
+                };
+                let k: i64 = size(s);
+                if k == 0 { return FALSE + TRUE - stop; }
+                let slot: i64 = bind_value(ld(bd + 24), NONE, e);
+                let m: i64 = FREE;
+                let mut j: i64 = 0;
+                while j < k {
+                    st(slot + 16, elem(s, j));
+                    if bool_of(truth(eval(na(n), slot), n)) == stop { return stop; }
+                    area_back(m);
+                    j = j + 1;
+                }
+                return FALSE + TRUE - stop;
+            }
+        }
+    }
     let b: i64 = push_sets(n, e, "quantifier bound");
     let hit: bool = loop_bounds(n, nn(n) - 1, b, e, 0, stop);
     drop_to(b);
@@ -879,7 +1140,7 @@ pub fn ordered_by(s: i64) -> i64 {
     if k == CAP { return ordered_by(elem(s, value.listed_side(s))); }
     if k == DIFF { ordered_by(elem(s, 0)) } else { s }
 }
-fn turns_of(s: i64) -> i64 { if own_order(s) { in_turn(s) } else { elements(s, "set") } }
+pub fn turns_of(s: i64) -> i64 { if own_order(s) { in_turn(s) } else { elements(s, "set") } }
 // The members in that order, as a tuple.
 pub fn in_turn(s: i64) -> i64 {
     let t: i64 = top();
@@ -933,7 +1194,7 @@ fn push_products(s: i64, k: i64) {
         let b: i64 = top();
         i = 0;
         while i < n { if k != PROD { push_word(elem(names, i)); } push_word(elem(ld(parts + i * 16), ld(parts + i * 16 + 8))); i = i + 1; }
-        let v: i64 = if k == PROD { make(TUP, b) } else { function(b) };
+        let v: i64 = if k == PROD { make(TUP, b) } else if n == 0 && k == FSET { value.nowhere(elem(s, 0)) } else { function(b) };
         push_word(v);
         i = n - 1;
         while i >= 0 {
@@ -1014,7 +1275,24 @@ fn note_update(n: i64, idle: bool) {
 }
 fn is_idle(n: i64) -> bool { @unsafe { let mut i: i64 = 0; while IDLE != 0 && i < cnt(IDLE) { if at(IDLE, i) == n { return true; } i = i + 1; } false } }
 
+// An EXCEPT that finds no place leaves a function as it is. A model value without a type is no argument of a record or of a tuple, and
+// there TLC refuses it. Where the specification makes both, nobody knows which one f is.
+fn stays(f: i64, x: i64) {
+    // One with a type cannot be compared with the arguments, which is found before or after this.
+    if kind_of(x) != MODEL || value.typed(x) != 0 || size(f) == 0 { return; }
+    let tuple: bool = kind_of(f) == TUP;
+    if !tuple && kind_of(elem(f, 0)) != STR { return; }
+    let others: bool = resolve.makes() & (if tuple { resolve.MAKES_ON_SETS } else { resolve.MAKES_ON_STRINGS }) != 0;
+    if resolve.makes() & (if tuple { resolve.MAKES_TUPLES } else { resolve.MAKES_RECORDS }) == 0 { return; }
+    @unsafe { APPLIED = 0; }
+    value.within(value.C_VALUE);
+    if others { fail_with("unsupported: TLC refuses an EXCEPT for a record or a tuple with this model value as the argument, and leaves another function as it is. This program cannot tell which one it is here: ", x, "", E_UNSUPPORTED); }
+    if tuple { not_a_number(x); }
+    fail_with("Attempted to access record by a non-string argument: ", x, "", E_SPEC);
+}
+
 fn changed(f: i64, x: i64, u: i64, j: i64, e: i64) -> i64 {
+    if kind_of(f) == TUP && kind_of(x) == MODEL && value.typed(x) == 0 && size(f) > 0 { stays(f, x); return f; }
     if kind_of(f) == TUP && kind_of(x) != INT {
         if size(f) == 0 && @unsafe { ALIKE } { let unsure: fn() -> i64 = @unsafe { UNSURE }; unsure(); }
         @unsafe { APPLIED = 0; }
@@ -1022,13 +1300,16 @@ fn changed(f: i64, x: i64, u: i64, j: i64, e: i64) -> i64 {
         return not_a_number(x);
     }
     let i: i64 = position(f, x);
-    if i < 0 { return f; }
+    if i < 0 { stays(f, x); return f; }
     let v: i64 = updated(result(f, i), u, j + 1, e);
-    let n: i64 = size(f);
+    let r: i64 = value.row(f);
+    let n: i64 = ld(r);
     let p: i64 = if kind_of(f) == FCN { n / 2 + i } else { i };
+    if v == ld(r + 16 + p * 8) { return f; }
     let b: i64 = top();
+    let src: i64 = r + 16;
     let mut k: i64 = 0;
-    while k < n { push_word(if k == p { v } else { elem(f, k) }); k = k + 1; }
+    while k < n { push_word(if k == p { v } else { ld(src + k * 8) }); k = k + 1; }
     make(kind_of(f), b)
 }
 
@@ -1042,6 +1323,14 @@ fn let_env(n: i64, e: i64, kept: bool) -> i64 {
     // Every definition sees all of them, so RECURSIVE ones can call each other.
     let mut b: i64 = env;
     while b != e { st(b + 24, env); if !kept { st(b + 56, AGAIN); } b = ld(b + 32); }
+    // A definition without parameters of an instance opens that instance for itself. Only a Print shows whether it does, so without
+    // one they all share what the LET keeps.
+    b = if resolve.PRINTING { env } else { e };
+    while b != e {
+        let d: i64 = ld(b + 16);
+        if ld(d + F_COUNT) == 0 && own_instance(d, 0) != 0 { st(b + 24, names_for(d, 0, 0, 0, env, env, kept, false)); }
+        b = ld(b + 32);
+    }
     env
 }
 
@@ -1070,24 +1359,222 @@ fn variable(i: i64) -> i64 {
     }
 }
 
+// Pure literal value of a node (N_INT, N_STR, P_TRUE, P_FALSE, R_MODEL), or NONE.
+fn lit_item(n: i64) -> i64 {
+    let k: i64 = kind(n);
+    if k == N_INT { return int(na(n)); }
+    if k == N_STR { return str_of(na(n)); }
+    if k == R_MODEL { return value.model(na(n)); }
+    if k == R_PRIM && na(n) == resolve.P_TRUE { return TRUE; }
+    if k == R_PRIM && na(n) == resolve.P_FALSE { return FALSE; }
+    NONE
+}
+
+// Cached value of a pure-literal N_ENUM (all one kind <= STR) or N_TUP, or NONE.
+fn const_lit_node(n: i64, k: i64) -> i64 {
+    @unsafe {
+        if value.NOTES != 0 || value.RULES_WANTED { return NONE; }
+        let slot: i64 = LIT_CACHE + ((n >> 4) & 4095) * 16;
+        if ld(slot) == n { return ld(slot + 8); }
+        let c: i64 = nn(n);
+        let mut ok: bool = c > 0;
+        let mut first_k: i64 = -1;
+        let mut i: i64 = 0;
+        while ok && i < c {
+            let v: i64 = lit_item(item(nb(n), i));
+            if v == NONE { ok = false; }
+            else if k == N_ENUM {
+                let vk: i64 = kind_of(v);
+                if vk > STR { ok = false; }
+                else if first_k < 0 { first_k = vk; }
+                else if vk != first_k { ok = false; }
+            }
+            i = i + 1;
+        }
+        let mut res: i64 = NONE;
+        if ok {
+            let b: i64 = top();
+            i = 0;
+            while i < c { push_word(lit_item(item(nb(n), i))); i = i + 1; }
+            res = if k == N_ENUM { set(b) } else { make(TUP, b) };
+        }
+        st(slot, n); st(slot + 8, res);
+        res
+    }
+}
+
+// Collects variable indices of a pure-variable expression (R_VAR, N_TUP, or 0-arg R_CALL) into out.
+fn collect_vars(n: i64, out: i64, depth: i64) -> bool {
+    if depth > 16 || ld(n + parse.OWN) != 0 { return false; }
+    let k: i64 = kind(n);
+    if k == R_VAR { add(out, na(n)); return true; }
+    if k == N_TUP {
+        let mut i: i64 = 0;
+        while i < nn(n) { if !collect_vars(item(nb(n), i), out, depth + 1) { return false; } i = i + 1; }
+        return true;
+    }
+    if k == R_CALL && nn(n) == 0 && nc(n) == 0 {
+        let d: i64 = na(n);
+        if ld(d + F_CACHED) == 0 && ld(d + F_SUB) == 0 && ld(d + F_BODY) != 0
+            && !(ld(d + F_ROOT) != 0 && resolve.root_has_subs(ld(d + F_ROOT))) {
+            return collect_vars(ld(d + F_BODY), out, depth + 1);
+        }
+    }
+    false
+}
+
+// Cached flat array [count, v0, v1, ...] of variable indices for UNCHANGED, or -1.
+fn unchanged_vars(n: i64) -> i64 {
+    @unsafe {
+        let slot: i64 = UNCH_CACHE + ((n >> 4) & 4095) * 16;
+        if ld(slot) == n { return ld(slot + 8); }
+        let tmp: i64 = arr(16);
+        let mut res: i64 = -1;
+        if collect_vars(n, tmp, 0) && cnt(tmp) > 0 {
+            let c: i64 = cnt(tmp);
+            let p: i64 = grab(c + 1);
+            st(p, c);
+            let mut i: i64 = 0;
+            while i < c { st(p + 8 + i * 8, at(tmp, i)); i = i + 1; }
+            res = p;
+        }
+        st(slot, n); st(slot + 8, res);
+        res
+    }
+}
+
+// Evaluates UNCHANGED x without building tuples when x is a pure variable/tuple-of-variables expression.
+fn eval_unchanged(x: i64, e: i64) -> bool {
+    @unsafe {
+        if PRIMED == 0 && !marked() {
+            let vs: i64 = unchanged_vars(x);
+            if vs > 0 {
+                let c: i64 = ld(vs);
+                let mut i: i64 = 0;
+                while i < c {
+                    let v: i64 = ld(vs + 8 + i * 8);
+                    let a: i64 = ld(NXT + v * 8);
+                    let b: i64 = ld(CUR + v * 8);
+                    if a == NONE || b == NONE || lazy(a) || lazy(b) {
+                        return same(primed(x, e), eval(x, e));
+                    }
+                    if a != b {
+                        // Ensure no remaining variable is unset (primed(x) would fail first in TLC).
+                        let mut j: i64 = i + 1;
+                        while j < c {
+                            let vj: i64 = ld(vs + 8 + j * 8);
+                            if ld(NXT + vj * 8) == NONE || ld(CUR + vj * 8) == NONE {
+                                return same(primed(x, e), eval(x, e));
+                            }
+                            j = j + 1;
+                        }
+                        if !(kind_of(a) == kind_of(b) && kind_of(a) <= STR) {
+                            if same(a, b) { i = i + 1; continue; }
+                        }
+                        READ = READ | 3;
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                READ = READ | 3;
+                return true;
+            }
+        }
+        same(primed(x, e), eval(x, e))
+    }
+}
+
 pub fn eval(n: i64, e: i64) -> i64 {
     @unsafe {
         let k: i64 = kind(n);
         if PRIMED == 1 && ld(n + parse.OWN) != 0 { let v: i64 = own_place(n); if v >= 0 { return variable(v); } }
-        if k == R_LOCAL { return value_of(find(e, na(n)), n); }
-        if k == R_VAR { return variable(na(n)); }
+        if k == R_LOCAL {
+            if e != 0 && ld(e) == na(n) && ld(e + 8) == H_VALUE { return ld(e + 16); }
+            let b: i64 = find(e, na(n));
+            if ld(b + 8) == H_VALUE { return ld(b + 16); }
+            return value_of(b, n);
+        }
+        if k == R_VAR {
+            let v: i64 = ld((if PRIMED == 1 { NXT } else { CUR }) + na(n) * 8);
+            if v != NONE { READ = READ | (PRIMED + 1); return v; }
+            return variable(na(n));
+        }
         if k == N_INT { return int(na(n)); }
         if k == N_STR { return str_of(na(n)); }
         if k == R_PRIM {
+            let p: i64 = na(n);
+            if p == resolve.P_EQ || p == resolve.P_NE {
+                let a: i64 = eval(item(nb(n), 0), e);
+                let b: i64 = eval(item(nb(n), 1), e);
+                if a == b && !lazy(a) { return bool_of(p == resolve.P_EQ); }
+                if kind_of(a) == kind_of(b) && kind_of(a) <= STR { return bool_of(p == resolve.P_NE); }
+                let old: i64 = value.WITHIN;
+                look_into(a, item(nb(n), 0), e);
+                let r: i64 = bool_of(same(a, b) == (p == resolve.P_EQ));
+                value.WITHIN = old;
+                return r;
+            }
+            if p >= resolve.P_LT && p <= resolve.P_GE {
+                let a: i64 = eval(item(nb(n), 0), e);
+                let b: i64 = eval(item(nb(n), 1), e);
+                if kind_of(a) == INT && kind_of(b) == INT {
+                    if p == resolve.P_LT { return bool_of(a < b); }
+                    if p == resolve.P_GT { return bool_of(a > b); }
+                    if p == resolve.P_LE { return bool_of(a <= b); }
+                    return bool_of(a >= b);
+                }
+                let old: i64 = value.WITHIN;
+                let r: i64 = arithmetic(p, a, b);
+                value.WITHIN = old;
+                return r;
+            }
+            if p == resolve.P_ADD || p == resolve.P_SUB {
+                let a: i64 = eval(item(nb(n), 0), e);
+                let b: i64 = eval(item(nb(n), 1), e);
+                if kind_of(a) == INT && kind_of(b) == INT {
+                    let x: i64 = if p == resolve.P_ADD { load(a) + load(b) } else { load(a) - load(b) };
+                    if x >= -2147483648 && x <= 2147483647 { return int(x); }
+                }
+                let old: i64 = value.WITHIN;
+                let r: i64 = arithmetic(p, a, b);
+                value.WITHIN = old;
+                return r;
+            }
             let old: i64 = value.WITHIN;
-            let v: i64 = operate(na(n), nb(n), e, n);
+            let v: i64 = operate(p, nb(n), e, n);
             value.WITHIN = old;
             return v;
         }
-        if k == R_CALL && nn(n) == 0 { return definition(na(n), n); }
-        if k == R_LETREF && nn(n) == 0 { return value_of(find(e, na(n)), n); }
+        if k == R_CALL && nn(n) == 0 { return definition(na(n), n, e); }
+        if k == R_LETREF && nn(n) == 0 {
+            // What the WITH of an instance in a LET puts in belongs to each opening of that instance, not to the LET.
+            let sub: i64 = if ld(na(n) + F_SUB) == 1 { find_sub(e, na(n)) } else { 0 };
+            if sub != 0 { return put_in(sub, n, e); }
+            let open: i64 = still_open(n, e);
+            return if open != 0 { enter(body(na(n), n), open, n) } else { value_of(find(e, na(n)), n) };
+        }
         if k == R_CALL || k == R_LETREF || k == R_PARAM {
-            let b: i64 = open_call(n, e);
+            if k == R_CALL && nn(n) == 1 {
+                let d: i64 = na(n);
+                if ld(d + F_SUB) == 0 && ld(d + F_ROOT) == 0 && ld(d + F_BODY) != 0 && at_in(e) == 0 {
+                    let a: i64 = item(nb(n), 0);
+                    let ak: i64 = kind(a);
+                    let mut val: i64 = NONE;
+                    if ak == R_LOCAL && ld(a + parse.OWN) == 0 {
+                        let lb: i64 = find(e, na(a));
+                        if ld(lb + 8) == H_VALUE { val = ld(lb + 16); }
+                    } else if ak == N_INT { val = int(na(a)); }
+                    else if ak == N_STR { val = str_of(na(a)); }
+                    if val != NONE {
+                        return enter(ld(d + F_BODY), bind_value(item(ld(d + F_PARAMS), 0), val, 0), n);
+                    }
+                }
+            }
+            if (k == R_CALL || k == R_LETREF) && ld(na(n) + F_SUB) == 1 {
+                let sub: i64 = find_sub(e, na(n));
+                if sub != 0 { return put_in(sub, n, e); }
+            }
+            let b: i64 = open_call_as(n, e, true);
             if b == 0 { return prim(nb(ld(find(e, na(n)) + 16)), nb(n), e, n); }
             return enter(b, OPENED, n);
         }
@@ -1102,17 +1589,36 @@ pub fn eval(n: i64, e: i64) -> i64 {
             return FALSE;
         }
         if k == N_APPLY {
-            let kept: i64 = KEEP;
-            KEEP = 1;
-            let f: i64 = eval(na(n), e);
-            KEEP = kept;
-            let x: i64 = eval(nc(n), e);
+            let fn_node: i64 = na(n);
+            let mut f: i64 = NONE;
+            if kind(fn_node) == R_VAR && !(PRIMED == 1 && ld(fn_node + parse.OWN) != 0) {
+                f = ld((if PRIMED == 1 { NXT } else { CUR }) + na(fn_node) * 8);
+                if f != NONE { READ = READ | (PRIMED + 1); }
+            }
+            if f == NONE {
+                let kept: i64 = KEEP;
+                KEEP = 1;
+                f = eval(fn_node, e);
+                KEEP = kept;
+            }
+            let arg_node: i64 = nc(n);
+            let ak: i64 = kind(arg_node);
+            let mut x: i64 = NONE;
+            if ak == R_LOCAL && !(PRIMED == 1 && ld(arg_node + parse.OWN) != 0) {
+                if e != 0 && ld(e) == na(arg_node) && ld(e + 8) == H_VALUE { x = ld(e + 16); }
+                else {
+                    let lb: i64 = find(e, na(arg_node));
+                    if ld(lb + 8) == H_VALUE { x = ld(lb + 16); }
+                }
+            } else if ak == N_INT { x = int(na(arg_node)); }
+            else if ak == N_STR { x = str_of(na(arg_node)); }
+            if x == NONE { x = eval(arg_node, e); }
             if kind_of(f) == CLOSURE { return apply(f, x); }
             if kind_of(f) == FCN || kind_of(f) == TUP { let y: i64 = value.direct(f, x); if y != NONE { return y; } }
             // TLC finds this itself, so the value is not to blame.
             if !is_fcn(f) { return apply(f, x); }
             let old: i64 = value.WITHIN;
-            look_into(f, na(n), e);
+            look_into(f, fn_node, e);
             let v: i64 = apply(f, x);
             value.WITHIN = old;
             return v;
@@ -1129,6 +1635,10 @@ pub fn eval(n: i64, e: i64) -> i64 {
         if k == N_EX { return quantified(n, e, TRUE); }
         if k == N_ALL { return quantified(n, e, FALSE); }
         if k == N_TUP || k == N_ENUM || k == N_PROD {
+            if k != N_PROD {
+                let cv: i64 = const_lit_node(n, k);
+                if cv != NONE { return cv; }
+            }
             let b: i64 = top();
             let mut i: i64 = 0;
             while i < nn(n) {
@@ -1154,21 +1664,80 @@ pub fn eval(n: i64, e: i64) -> i64 {
         if k == N_DOT {
             let v: i64 = eval(na(n), e);
             let f: i64 = if kind_of(v) == CLOSURE { plain(v) } else { v };
-            let i: i64 = if kind_of(f) == FCN { position(f, str_of(nc(n))) } else { -1 };
-            if i < 0 {
-                failing();
-                say("Attempted to select nonexistent field \""); say_name(nc(n)); say("\" from the record\n"); show_wide(f);
-                ch(10); say_place(n);
-                return failed(E_SPEC);
+            if kind_of(f) == FCN {
+                let r: i64 = value.row(f);
+                let half: i64 = ld(r) / 2;
+                let field: i64 = str_of(nc(n));
+                let slot: i64 = DOT_CACHE + ((n >> 4) & 4095) * 16;
+                if ld(slot) == n {
+                    let idx: i64 = ld(slot + 8);
+                    if idx < half && ld(r + 16 + idx * 8) == field { return ld(r + 16 + (half + idx) * 8); }
+                }
+                let i: i64 = position(f, field);
+                if i >= 0 {
+                    st(slot, n); st(slot + 8, i);
+                    return result(f, i);
+                }
             }
-            return result(f, i);
+            failing();
+            say("Attempted to select nonexistent field \""); say_name(nc(n)); say("\" from the record\n"); show_wide(f);
+            ch(10); say_place(n);
+            return failed(E_SPEC);
         }
         if k == N_EXCEPT {
             let mut f: i64 = eval(na(n), e);
+            let cnt_u: i64 = nn(n);
+            let before: i64 = UPDATES;
+            if cnt_u > 1 && kind_of(f) == FCN && !lazy(f) && value.NOTES == 0 {
+                let r: i64 = value.row(f);
+                let len: i64 = ld(r);
+                let half: i64 = len / 2;
+                let buf: i64 = take(len * 8);
+                let mut w: i64 = 0;
+                while w < len { st(buf + w * 8, ld(r + 16 + w * 8)); w = w + 1; }
+                let mut dirty: bool = false;
+                let mut i: i64 = 0;
+                while i < cnt_u {
+                    let u: i64 = item(nb(n), i);
+                    if ld(u + 8) != 1 { break; }
+                    let is_dot: bool = ld(u + 16) == 1;
+                    let x: i64 = if is_dot { str_of(ld(u + 24)) } else { plain(eval(ld(u + 24), e)) };
+                    let mut idx: i64 = -1;
+                    if is_dot {
+                        let slot: i64 = DOT_CACHE + ((u >> 4) & 4095) * 16;
+                        if ld(slot) == u {
+                            let ci: i64 = ld(slot + 8);
+                            if ci < half && ld(buf + ci * 8) == x { idx = ci; }
+                        }
+                        if idx < 0 {
+                            idx = position(f, x);
+                            if idx >= 0 { st(slot, u); st(slot + 8, idx); }
+                        }
+                    } else {
+                        idx = position(f, x);
+                    }
+                    if idx >= 0 {
+                        UPDATES = UPDATES + 1;
+                        let old: i64 = ld(buf + (half + idx) * 8);
+                        let v: i64 = eval(ld(u), bind_value(0, old, e));
+                        if v != old { st(buf + (half + idx) * 8, v); dirty = true; }
+                    } else { stays(f, x); }
+                    i = i + 1;
+                }
+                if dirty {
+                    let b: i64 = top();
+                    w = 0;
+                    while w < len { push_word(ld(buf + w * 8)); w = w + 1; }
+                    f = make(FCN, b);
+                }
+                if !loose(f) { area_back(buf); }
+                while i < cnt_u { f = updated(f, item(nb(n), i), 0, e); i = i + 1; }
+                note_update(n, UPDATES == before);
+                return f;
+            }
             let mut i: i64 = 0;
-            let before: i64 = @unsafe { UPDATES };
-            while i < nn(n) { f = updated(f, item(nb(n), i), 0, e); i = i + 1; }
-            note_update(n, @unsafe { UPDATES } == before);
+            while i < cnt_u { f = updated(f, item(nb(n), i), 0, e); i = i + 1; }
+            note_update(n, UPDATES == before);
             return f;
         }
         if k == N_AT { return value_of(find(e, 0), n); }
@@ -1203,7 +1772,7 @@ pub fn eval(n: i64, e: i64) -> i64 {
         if k == N_SQUARE || k == N_ANGLE {
             let a: bool = truth(eval(na(n), e), na(n));
             if a == (k == N_SQUARE) { return bool_of(a); }
-            return bool_of(same(primed(nb(n), e), eval(nb(n), e)) == (k == N_SQUARE));
+            return bool_of(eval_unchanged(nb(n), e) == (k == N_SQUARE));
         }
         if k == R_MODEL { return value.model(na(n)); }
         unsupported(n, "a temporal formula")
@@ -1273,7 +1842,7 @@ fn sequence(v: i64, form: &str) -> i64 {
     failed(E_VALUE)
 }
 
-fn domain_of(f: i64) -> i64 {
+pub fn domain_of(f: i64) -> i64 {
     let k: i64 = kind_of(f);
     if k == CLOSURE { return domain(f); }
     if k != TUP && k != FCN { return fail_with("Attempted to apply the operator DOMAIN to a non-function\n", f, "", E_SPEC); }
@@ -1281,7 +1850,7 @@ fn domain_of(f: i64) -> i64 {
 }
 
 // Text of a string value or of any value, as a new name.
-fn text_name(m: i64) -> i64 {
+pub fn text_name(m: i64) -> i64 {
     let n: i64 = mem.out_len() - m;
     value.use_up(n / 8);
     let p: i64 = grab(n / 8 + 1);
@@ -1379,10 +1948,18 @@ fn merge(a: i64, b: i64) -> i64 {
 }
 
 // TLC takes an operator whose body is just a number or a string for that value, and then refuses it.
-fn check_operator(o: i64, e: i64, which: &str, what: &str) {
-    let node: i64 = if kind(o) == R_OPER && na(o) == R_PARAM { ld(find(e, nb(o)) + 16) } else { o };
+// The operator itself where an argument passes on a parameter.
+pub fn operator_node(o: i64, e: i64) -> i64 { if kind(o) == R_OPER && na(o) == R_PARAM { ld(find(e, nb(o)) + 16) } else { o } }
+// The number or the string that an operator given as an argument is defined as, or 0. To TLC it is that value.
+pub fn stands_for_value(o: i64, e: i64) -> i64 {
+    let node: i64 = operator_node(o, e);
     let b: i64 = if kind(node) == N_LAMBDA { na(node) } else if na(node) == R_PRIM { 0 } else { ld(nb(node) + F_BODY) };
-    if b == 0 || !((kind(b) == N_INT && nc(b) == 0) || kind(b) == N_STR) { return; }
+    if b == 0 || !((kind(b) == N_INT && nc(b) == 0) || kind(b) == N_STR) { return 0; }
+    b
+}
+fn check_operator(o: i64, e: i64, which: &str, what: &str) {
+    let b: i64 = stands_for_value(o, e);
+    if b == 0 { return; }
     failing();
     say("The "); say(which); say(" argument of "); say(what); say(" should be an operator, but instead it is:\n"); show_wide(eval(b, 0));
     failed(E_VALUE);
@@ -1447,7 +2024,14 @@ fn show_rule() -> i64 {
 }
 
 // Writes a value as Print does, or on one line as ToString does.
+// With -terse TLC does not list the members of a set that it keeps as a rule. Which ones it keeps cannot be told from every value here.
+fn same_when_terse(v: i64) -> bool {
+    let k: i64 = kind_of(v);
+    if k == TUP { let mut i: i64 = 0; while i < size(v) { if !same_when_terse(elem(v, i)) { return false; } i = i + 1; } return true; }
+    k < SET || k == RANGE
+}
 fn write(v: i64, wide: bool) {
+    if @unsafe { mem.TERSE } && !same_when_terse(v) { fail("unsupported: -terse for a specification that prints a set or a function", E_UNSUPPORTED); }
     value.check_printable(v);
     @unsafe { value.WRITING = 1; }
     if wide { value.show_wide(v); } else { show(v); }
@@ -1455,7 +2039,7 @@ fn write(v: i64, wide: bool) {
 }
 
 // What prints is worked out again for every state, but once in a state when a LET names it.
-fn print(v: i64) { @unsafe { READ = READ | 1; } write(v, true); }
+fn print(v: i64) { mem.end_message(); @unsafe { READ = READ | 1; } write(v, true); }
 
 // ---------- the module Bags, by the rules of TLC's own version ----------
 
@@ -1625,11 +2209,35 @@ fn bound_set(s: i64, e: i64, what: &str) -> i64 {
     r
 }
 
+pub static mut DISTINCT: fn() -> i64 = no_hook;     // TLCGet("distinct"), or NONE where TLC has no number yet
+// What community.blood works out, and what it has to know.
+pub static mut JAVA: fn() -> i64 = no_hook;
+pub static mut JAVA_OPERATOR: i64 = 0; pub static mut JAVA_ARGS: i64 = 0; pub static mut JAVA_ENV: i64 = 0;
 fn operate(p: i64, args: i64, e: i64, n: i64) -> i64 {
     if p >= resolve.P_EQ && p <= resolve.P_SUBSETEQ {
         let x: i64 = item(args, 0);
         let y: i64 = item(args, 1);
         let a: i64 = eval(x, e);
+        if (p == resolve.P_IN || p == resolve.P_NOTIN) && kind(y) == R_PRIM && na(y) == resolve.P_RANGE {
+            let lo: i64 = eval(item(nb(y), 0), e);
+            let hi: i64 = eval(item(nb(y), 1), e);
+            number_or(lo, "first", "..", E_SPEC);
+            number_or(hi, "second", "..", E_SPEC);
+            if kind_of(a) == INT { return bool_of((lo <= hi && a >= lo && a <= hi) == (p == resolve.P_IN)); }
+            return bool_of(member(a, make2(RANGE, lo, hi)) == (p == resolve.P_IN));
+        }
+        if (p == resolve.P_IN || p == resolve.P_NOTIN) && kind(y) == N_FSET && @unsafe { value.NOTES } == 0 {
+            let d: i64 = eval(na(y), e);
+            let r: i64 = eval(nb(y), e);
+            let ka: i64 = kind_of(a);
+            if (ka == FCN || ka == TUP) && !lazy(a) && (kind_of(d) == SET || kind_of(d) == RANGE) && is_set(r) {
+                @unsafe { if value.WITHIN == value.C_NONE { APPLIED = y; APPLIED_IN = e; OTHER = 0; value.within(value.C_VALUE); } }
+                return bool_of(value.member_fset(a, d, r) == (p == resolve.P_IN));
+            }
+            let b: i64 = make2(FSET, d, r);
+            look_into(b, y, e);
+            return bool_of(member(a, b) == (p == resolve.P_IN));
+        }
         let b: i64 = eval(y, e);
         if p <= resolve.P_NE {
             if a == b && !value.lazy(a) { return bool_of(p == resolve.P_EQ); }
@@ -1654,6 +2262,14 @@ fn operate(p: i64, args: i64, e: i64, n: i64) -> i64 {
     if p == resolve.P_STRING { return STRINGS; }
     if p == resolve.P_ENABLED { return bool_of(enabled(item(args, 0), e)); }
     if p == resolve.P_CRASH { value.within(value.C_LITERAL); @unsafe { CRASHED = 1; } return fail("TLC threw an unexpected exception: the configuration file replaces an operator in a way that it cannot follow.\n", E_SPEC); }
+    if p > resolve.P_UNSUPPORTED { @unsafe { JAVA_OPERATOR = p; JAVA_ARGS = args; JAVA_ENV = e; let f: fn() -> i64 = JAVA; return f(); } }
+    if p == resolve.P_GET {
+        let what: i64 = eval(item(args, 0), e);
+        let hook: fn() -> i64 = @unsafe { DISTINCT };
+        let v: i64 = if what == str_of(name("distinct")) { hook() } else { NONE };
+        // The next time it is another number.
+        if v != NONE { @unsafe { READ = READ | 2; } return v; }
+    }
     if p == resolve.P_UNSUPPORTED || p == resolve.P_GET || p == resolve.P_SET || p == resolve.P_RANDOM || p == resolve.P_ANY
         || p == resolve.P_TIME || p == resolve.P_CDOT || p == resolve.P_LEADSTO || p == resolve.P_WHILE {
         failing();
@@ -1669,7 +2285,7 @@ fn operate(p: i64, args: i64, e: i64, n: i64) -> i64 {
         @unsafe { IN_UNION = old; value.RULES_WANTED = wanted; }
         return value.union_of(s);
     }
-    if p == resolve.P_UNCHANGED { return bool_of(same(primed(x, e), eval(x, e))); }
+    if p == resolve.P_UNCHANGED { return bool_of(eval_unchanged(x, e)); }
     let a: i64 = eval(x, e);
     if p == resolve.P_NOT { return bool_of(!truth(a, x)); }
     if p >= resolve.P_NEG && p != resolve.P_APPEND && p != resolve.P_SUBSEQ && p != resolve.P_CAT && p < resolve.P_MAPSTO { value.within(value.C_JAVA); }
@@ -1724,6 +2340,7 @@ fn operate(p: i64, args: i64, e: i64, n: i64) -> i64 {
     if p == resolve.P_PRINT { value.check_printable(b); @unsafe { PRINTED = 1; PRINTS = PRINTS + 1; } print(a); say("  "); print(b); ch(10); return b; }
     if p == resolve.P_ASSERT {
         if a == TRUE { return TRUE; }
+        @unsafe { value.ASSERTING = true; }
         failing();
         say("The first argument of Assert evaluated to FALSE; the second argument was:\n"); show_wide(b);
         return failed(E_ASSERT);
@@ -1733,11 +2350,11 @@ fn operate(p: i64, args: i64, e: i64, n: i64) -> i64 {
 
 // ---------- actions ----------
 
-// A continuation: [what, expression, environment, next]. what: 0 step it, 1 its value must
-// change, 2 its value must stay.
+// A continuation: [what, expression, environment, next, whether it is OUTSIDE, for BY_NAME what the names in it stand for].
+// what: 0 step it, 1 its value must change, 2 its value must stay, BY_NAME see below.
 fn after(what: i64, n: i64, e: i64, k: i64) -> i64 {
-    let p: i64 = take(40);
-    st(p, what); st(p + 8, n); st(p + 16, e); st(p + 24, k); st(p + 32, if @unsafe { OUTSIDE } { 1 } else { 0 });
+    let p: i64 = take(48);
+    st(p, what); st(p + 8, n); st(p + 16, e); st(p + 24, k); st(p + 32, if @unsafe { OUTSIDE } { 1 } else { 0 }); st(p + 40, 0);
     p
 }
 
@@ -1747,7 +2364,7 @@ fn complete() -> bool { @unsafe { FILLED == cnt(resolve.VARS) } }
 
 fn passes(what: i64, n: i64, e: i64) -> bool {
     if what == 0 { return holds(n, e); }
-    same(primed(n, e), eval(n, e)) == (what == 2)
+    eval_unchanged(n, e) == (what == 2)
 }
 
 fn go_on(k: i64) {
@@ -1763,6 +2380,7 @@ fn go_on(k: i64) {
             // there does not give the state twice, and stops at its first true side.
             let mut c: i64 = k;
             while c != 0 {
+                if ld(c) == BY_NAME { step_by(ld(c + 8), ld(c + 16), ld(c + 24), ld(c + 40)); return; }
                 if !passes(ld(c), ld(c + 8), ld(c + 16)) { return; }
                 c = ld(c + 24);
             }
@@ -1775,6 +2393,7 @@ fn go_on(k: i64) {
         let outside: bool = OUTSIDE;
         OUTSIDE = ld(k + 32) == 1;
         if what == 0 { step(n, e, ld(k + 24)); }
+        else if what == BY_NAME { step_by(n, e, ld(k + 24), ld(k + 40)); }
         else if what == 2 { unchanged(n, e, ld(k + 24)); }
         else if !same(primed(n, e), eval(n, e)) { go_on(ld(k + 24)); }
         OUTSIDE = outside;
@@ -1866,9 +2485,16 @@ fn variable_of(n: i64, e: i64, prime: i64) -> i64 {
         // A definition counts when it has no parameters but those of the instances around it, unless
         // the expression itself gives them, as in A(x)!B.
         if (k == R_CALL || k == R_LETREF) && nc(n) != 1 && ld(na(n) + F_COUNT) == ld(na(n) + F_OUTER) && (ld(na(n) + F_CACHED) != 1 || marked() && resolve.def_uses_own(na(n))) {
-            if nn(n) == 0 && k == R_CALL { return named_by(na(n), 0, prime, n); }
+            let d: i64 = na(n);
+            if ld(d + F_SUB) == 1 {
+                let sub: i64 = find_sub(e, d);
+                if sub != 0 { return named_by(d, ld(sub + 24), prime, n); }
+            }
+            if nn(n) == 0 && k == R_CALL {
+                return named_by(d, names_for(d, n, 0, 0, e, 0, false, false), prime, n);
+            }
             open_call(n, e);
-            return named_by(na(n), OPENED, prime, n);
+            return named_by(d, OPENED, prime, n);
         }
         -1
     }
@@ -1907,6 +2533,38 @@ fn assign(v: i64, x: i64, k: i64) {
 
 fn unchanged(n: i64, e: i64, k: i64) {
     @unsafe {
+        if INITIAL == 0 && PRIMED == 0 && !marked() {
+            let vs: i64 = unchanged_vars(n);
+            if vs > 0 {
+                let c: i64 = ld(vs);
+                let saved: i64 = top();
+                let mut ok: bool = true;
+                let mut fallback: bool = false;
+                let mut i: i64 = 0;
+                while i < c {
+                    let v: i64 = ld(vs + 8 + i * 8);
+                    let old: i64 = ld(CUR + v * 8);
+                    if old == NONE { fallback = true; ok = false; break; }
+                    let cur_nxt: i64 = ld(NXT + v * 8);
+                    if cur_nxt == NONE {
+                        st(NXT + v * 8, old);
+                        FILLED = FILLED + 1;
+                        push_word(v);
+                    } else if cur_nxt != old || lazy(cur_nxt) {
+                        if !same(cur_nxt, old) { ok = false; break; }
+                    }
+                    i = i + 1;
+                }
+                if ok { go_on(k); }
+                while top() > saved {
+                    let v: i64 = ld(top() - 8);
+                    drop_to(top() - 8);
+                    st(NXT + v * 8, NONE);
+                    FILLED = FILLED - 1;
+                }
+                if !fallback { return; }
+            }
+        }
         let q: i64 = kind(n);
         if q == N_TUP {
             let mut c: i64 = k;
@@ -1924,7 +2582,15 @@ fn unchanged(n: i64, e: i64, k: i64) {
             else if same(ld(NXT + v * 8), old) { go_on(k); }
             return;
         }
-        if q == R_CALL && nn(n) == 0 && nc(n) == 0 { unchanged(body(na(n), n), 0, k); return; }
+        if (q == R_CALL || q == R_LETREF) && nc(n) == 0 && ld(na(n) + F_SUB) == 1 {
+            let sub: i64 = find_sub(e, na(n));
+            if sub != 0 { unchanged(body(na(n), n), ld(sub + 24), k); return; }
+        }
+        if q == R_CALL && nn(n) == 0 && nc(n) == 0 {
+            let d: i64 = na(n);
+            unchanged(body(d, n), names_for(d, n, 0, 0, e, 0, false, false), k);
+            return;
+        }
         if (q == R_CALL || q == R_LETREF) && nn(n) > 0 && nc(n) == 0 && ld(na(n) + F_COUNT) == ld(na(n) + F_OUTER) {
             // Its only parameters are those of the instance around it.
             let b: i64 = open_call(n, e);
@@ -1933,6 +2599,8 @@ fn unchanged(n: i64, e: i64, k: i64) {
         }
         if q == R_LOCAL || q == R_LETREF && nn(n) == 0 && nc(n) == 0 {
             let b: i64 = find(e, na(n));
+            let open: i64 = if q == R_LETREF { still_open(n, e) } else { 0 };
+            if open != 0 { unchanged(body(na(n), n), open, k); return; }
             if ld(b + 8) == H_LATER || ld(b + 8) == H_LETDEF {
                 let outside: bool = step_out(b);
                 unchanged(if ld(b + 8) == H_LATER { ld(b + 16) } else { body(ld(b + 16), n) }, ld(b + 24), k);
@@ -1975,14 +2643,39 @@ fn all_of(n: i64, i: i64, sets: i64, e: i64, last: i64) -> i64 {
     l
 }
 
+// Whether stepping x (with INITIAL == 0 && !marked()) can only test holds(x, e) without assigning or branching.
+fn is_pure_guard(x: i64) -> bool {
+    let q: i64 = kind(x);
+    if q == R_VAR || q == N_DOT { return true; }
+    if q == R_PRIM {
+        let p: i64 = na(x);
+        if p == resolve.P_NE || p == resolve.P_NOTIN || p == resolve.P_NOT || p == resolve.P_EQUIV
+            || (p >= resolve.P_LT && p <= resolve.P_GE) { return true; }
+        if p == resolve.P_EQ || p == resolve.P_IN || p == resolve.P_SUBSETEQ {
+            let lk: i64 = kind(item(nb(x), 0));
+            return lk == N_APPLY || lk == N_DOT || lk == R_VAR || lk == N_INT || lk == N_STR || lk == R_PRIM;
+        }
+    }
+    false
+}
+
 pub fn step(n: i64, e: i64, k: i64) {
     @unsafe {
         let q: i64 = kind(n);
         if q == N_CONJ {
+            let cnt_n: i64 = nn(n);
+            let mut start: i64 = 0;
+            if INITIAL == 0 && !marked() {
+                while start < cnt_n && is_pure_guard(item(nb(n), start)) {
+                    if !holds(item(nb(n), start), e) { return; }
+                    start = start + 1;
+                }
+                if start == cnt_n { go_on(k); return; }
+            }
             let mut c: i64 = k;
-            let mut i: i64 = nn(n) - 1;
-            while i > 0 { c = after(0, item(nb(n), i), e, c); i = i - 1; }
-            step(item(nb(n), 0), e, c);
+            let mut i: i64 = cnt_n - 1;
+            while i > start { c = after(0, item(nb(n), i), e, c); i = i - 1; }
+            step(item(nb(n), start), e, c);
             return;
         }
         if q == N_DISJ {
@@ -1996,6 +2689,48 @@ pub fn step(n: i64, e: i64, k: i64) {
             return;
         }
         if q == N_EX {
+            if nn(n) == 1 && value.NOTES == 0 {
+                let bd: i64 = item(nb(n), 0);
+                if ld(bd) == 0 {
+                    let sn: i64 = ld(bd + 8);
+                    if sn == 0 { unsupported(n, "a quantifier without a set"); }
+                    let sv: i64 = eval(sn, e);
+                    if kind_of(sv) == RANGE {
+                        let lo: i64 = load(elem(sv, 0));
+                        let hi: i64 = load(elem(sv, 1));
+                        if lo > hi { return; }
+                        let slot: i64 = bind_value(ld(bd + 24), NONE, e);
+                        let m: i64 = FREE;
+                        let mut j: i64 = lo;
+                        while j <= hi && STOP == 0 {
+                            st(slot + 16, int(j));
+                            step(na(n), slot, k);
+                            area_back(m);
+                            j = j + 1;
+                        }
+                        return;
+                    }
+                    let s: i64 = if kind_of(sv) == SET { sv } else {
+                        let old: i64 = value.WITHIN;
+                        if is_set(sv) && kind_of(sv) != value.ALL { look_into(sv, sn, e); }
+                        let r: i64 = elements(sv, "quantifier bound");
+                        value.WITHIN = old;
+                        r
+                    };
+                    let c: i64 = size(s);
+                    if c == 0 { return; }
+                    let slot: i64 = bind_value(ld(bd + 24), NONE, e);
+                    let m: i64 = FREE;
+                    let mut j: i64 = 0;
+                    while j < c && STOP == 0 {
+                        st(slot + 16, elem(s, j));
+                        step(na(n), slot, k);
+                        area_back(m);
+                        j = j + 1;
+                    }
+                    return;
+                }
+            }
             let b: i64 = push_sets(n, e, "quantifier bound");
             step_bounds(n, nn(n) - 1, b, e, k);
             drop_to(b);
@@ -2015,6 +2750,8 @@ pub fn step(n: i64, e: i64, k: i64) {
         if q == N_LET { step(na(n), let_env(n, e, SEARCHING == 1), k); return; }
         if q == R_LOCAL || q == R_LETREF && nn(n) == 0 {
             let b: i64 = find(e, na(n));
+            let open: i64 = if q == R_LETREF { still_open(n, e) } else { 0 };
+            if open != 0 { step(body(na(n), n), open, k); return; }
             if ld(b + 8) == H_LATER || ld(b + 8) == H_LETDEF {
                 let outside: bool = step_out(b);
                 step(if ld(b + 8) == H_LATER { ld(b + 16) } else { body(ld(b + 16), n) }, ld(b + 24), k);
@@ -2025,7 +2762,37 @@ pub fn step(n: i64, e: i64, k: i64) {
         // TLC works out a constant definition once, as a value.
         else if q == R_CALL && ld(na(n) + F_CACHED) == 1 { if holds(n, e) { go_on(k); } return; }
         else if q == R_CALL || q == R_LETREF || q == R_PARAM {
-            let b: i64 = open_call(n, e);
+            if q == R_CALL && nn(n) == 1 {
+                let d: i64 = na(n);
+                if ld(d + F_SUB) == 0 && ld(d + F_ROOT) == 0 && ld(d + F_BODY) != 0 && at_in(e) == 0 {
+                    let a: i64 = item(nb(n), 0);
+                    let ak: i64 = kind(a);
+                    let mut val: i64 = NONE;
+                    if ak == R_LOCAL && ld(a + parse.OWN) == 0 {
+                        let lb: i64 = find(e, na(a));
+                        if ld(lb + 8) == H_VALUE { val = ld(lb + 16); }
+                    } else if ak == N_INT { val = int(na(a)); }
+                    else if ak == N_STR { val = str_of(na(a)); }
+                    if val != NONE {
+                        DEPTH = DEPTH + 1;
+                        if DEPTH > 20000 { too_deep(n); }
+                        step(ld(d + F_BODY), bind_value(item(ld(d + F_PARAMS), 0), val, 0), k);
+                        DEPTH = DEPTH - 1;
+                        return;
+                    }
+                }
+            }
+            if (q == R_CALL || q == R_LETREF) && ld(na(n) + F_SUB) == 1 {
+                let sub: i64 = find_sub(e, na(n));
+                if sub != 0 {
+                    DEPTH = DEPTH + 1;
+                    if DEPTH > 20000 { too_deep(n); }
+                    step(body(na(n), n), ld(sub + 24), k);
+                    DEPTH = DEPTH - 1;
+                    return;
+                }
+            }
+            let b: i64 = open_call_as(n, e, false);
             if b != 0 {
                 DEPTH = DEPTH + 1;
                 if DEPTH > 20000 { too_deep(n); }
@@ -2155,7 +2922,8 @@ pub fn run_parts(n: i64, e: i64) {
         if q == N_LET { run_parts(na(n), let_env(n, e, false)); return; }
         if q == R_CALL && ld(na(n) + F_BODY) != 0 {
             let old_name: i64 = PART_NAME; let old_env: i64 = PART_ENV; let old_count: i64 = PART_COUNT;
-            PART_NAME = ld(na(n) + F_NAME);
+            // An operator of an instance has the name by which it is called, such as M!Jump.
+            PART_NAME = if ld(n + parse.WRITTEN) != 0 { ld(n + parse.WRITTEN) } else { ld(na(n) + F_NAME) };
             let mut fixed: bool = true;
             let mut i: i64 = 0;
             while i < nn(n) {
@@ -2164,7 +2932,12 @@ pub fn run_parts(n: i64, e: i64) {
                 i = i + 1;
             }
             if fixed {
-                let b: i64 = open_call(n, e);
+                let mut b: i64 = 0;
+                if ld(na(n) + F_SUB) == 1 {
+                    let sub: i64 = find_sub(e, na(n));
+                    if sub != 0 { b = body(na(n), n); OPENED = ld(sub + 24); }
+                }
+                if b == 0 { b = open_call(n, e); }
                 PART_ENV = OPENED;
                 PART_COUNT = nn(n);
                 run_parts(b, OPENED);
@@ -2207,24 +2980,526 @@ fn part_bounds(n: i64, i: i64, sets: i64, e: i64) {
     }
 }
 
-fn show_params(b: i64, k: i64) {
+fn show_params(b0: i64, k: i64) {
     if k == 0 { return; }
+    let mut b: i64 = b0;
+    while b != 0 && (ld(b + 8) >= H_SUB || ld(b) == 0) { b = ld(b + 32); }
+    if b == 0 { return; }
     show_params(ld(b + 32), k - 1);
     if k > 1 { ch(44); }
+    if ld(b + 8) == H_OPER {
+        let o: i64 = ld(b + 16);
+        if kind(o) == N_LAMBDA { say("LAMBDA"); } else if na(o) == R_PRIM { ch(95); } else { say_name(resolve.own_name(nb(o))); }
+        return;
+    }
+    @unsafe {
+        if ld(b + 8) == H_LATER && TRYING_VALUES {
+            let v: i64 = try_value(b);
+            if v == NONE { ch(95); } else { show(v); }
+            return;
+        }
+    }
     show(value_of(b, 0));
 }
+// For conform.blood, where an argument may have no value: a step can come about without it. The function gives the value of
+// TRIED_BINDING or NONE, and a name then shows _ in its place.
+pub static mut TRYING_VALUES: bool = false;
+pub static mut VALUE_TRIED: fn() -> i64 = no_hook;
+static mut TRIED_BINDING: i64 = 0;
+fn try_value(b: i64) -> i64 { @unsafe { TRIED_BINDING = b; let f: fn() -> i64 = VALUE_TRIED; f() } }
+pub fn tried_value() -> i64 { @unsafe { plain(value_of(TRIED_BINDING, 0)) } }
 
-static mut PRINTS: i64 = 0;        // how often it has
+pub static mut PRINTS: i64 = 0;        // how often it has
 pub static mut PRINTED: i64 = 0;    // 1 when the specification has printed something
 
+// Its name with the parameters.
+pub fn show_name() {
+    @unsafe {
+        if PART_NAME != 0 { say_name(PART_NAME); }
+        if PART_COUNT > 0 { ch(40); show_params(PART_ENV, PART_COUNT); ch(41); }
+    }
+}
+// The same for a message or a graph, where every action needs a name.
+pub fn show_part_name() { @unsafe { if PART_NAME == 0 { say("UnnamedAction"); } show_name(); } }
 pub fn show_part() {
     @unsafe {
         ch(60);
-        if PART_NAME != 0 { say_name(PART_NAME); }
-        if PART_COUNT > 0 { ch(40); show_params(PART_ENV, PART_COUNT); ch(41); }
+        if PART_NAME != 0 { show_name(); } else { say("Action"); }
         ch(32);
         say_place(PART_NODE);
         ch(62);
     }
 }
-pub fn no_part() { @unsafe { PART_NAME = 0; PART_COUNT = 0; STOP = 0; LAST_PART = 0; FILLED = 0; SEARCHING = 0; PRIMED = 0; } }
+pub fn no_part() { @unsafe { QUESTION = 0; PART_NAME = 0; PART_COUNT = 0; STOP = 0; LAST_PART = 0; FILLED = 0; SEARCHING = 0; PRIMED = 0; } }
+
+// ---------- the steps of one action, for conform.blood ----------
+
+// An action is met by going down from Next, as docs/conform.md says. run_by makes only the steps that come about by a use of the
+// action TARGET with fitting arguments. Each part of an expression belongs to one of three kinds, which way tells apart:
+const FOLLOWED: i64 = 0;    // where the expression is true, this part makes the step. step_by goes into it.
+const DENIED: i64 = 1;      // the step comes about when this part is false: below ~ and left of =>
+const LOOSE: i64 = 2;       // a value, such as a condition or a side of =: how it takes part in the step is not known
+fn way(n: i64, i: i64) -> i64 {
+    let k: i64 = kind(n);
+    if k == N_CONJ || k == N_DISJ || k == N_LET || k == N_LAMBDA { return FOLLOWED; }
+    if k == N_EX || k == N_ALL || k == N_SQUARE || k == N_ANGLE { return if i == 0 { FOLLOWED } else { LOOSE }; }
+    if k == N_IF { return if i == 0 { LOOSE } else { FOLLOWED }; }
+    if k == N_CASE { return if i % 2 == 0 && i < 2 * nn(n) { LOOSE } else { FOLLOWED }; }
+    if k == R_PRIM && na(n) == resolve.P_NOT { return DENIED; }
+    if k == R_PRIM && na(n) == resolve.P_IMPLIES { return if i == 0 { DENIED } else { FOLLOWED }; }
+    LOOSE
+}
+
+// What is known about an expression, as bits.
+const MAKES: i64 = 1;       // a use of TARGET in it may be what makes it true
+const DENIES: i64 = 2;      // a use of TARGET in it may be what makes it false
+const MOVES: i64 = 4;       // it is an action where it stands
+fn seen_by(b: i64, w: i64) -> i64 {
+    if w == FOLLOWED || b & 3 == 0 { b } else if w == LOOSE { b | 3 } else { b & MOVES | (b & MAKES) << 1 | (b & DENIES) >> 1 }
+}
+
+// What the parameters around an expression stand for, only those of which something is known: [name, bits, the same list for the
+// place where the argument was written, next]. Expressions are looked at without a state, so this takes the place of the bindings.
+fn entry(up: i64, s: i64) -> i64 { let mut u: i64 = up; while u != 0 && ld(u) != s { u = ld(u + 24); } u }
+fn without(up: i64, s: i64) -> i64 {
+    if entry(up, s) == 0 { return up; }
+    if ld(up) == s { return ld(up + 24); }
+    let u: i64 = take(32);
+    st(u, ld(up)); st(u + 8, ld(up + 8)); st(u + 16, ld(up + 16)); st(u + 24, without(ld(up + 24), s));
+    u
+}
+fn given(up: i64, s: i64, b: i64, written: i64) -> i64 {
+    let rest: i64 = without(up, s);
+    if b == 0 { return rest; }
+    let u: i64 = take(32);
+    st(u, s); st(u + 8, b); st(u + 16, written); st(u + 24, rest);
+    u
+}
+// The list inside a definition or a LAMBDA with these parameters. around is the list where it stands, up the one of the call.
+fn with_arguments(params: i64, args: i64, n: i64, up: i64, around: i64) -> i64 {
+    let mut r: i64 = around;
+    let mut i: i64 = 0;
+    while i < n {
+        let a: i64 = item(args, i);
+        // An operator that is passed on keeps the names from where it was written.
+        let u: i64 = if kind(a) == R_OPER && na(a) == R_PARAM { entry(up, nb(a)) } else { 0 };
+        r = given(r, item(params, 2 * i), if @unsafe { GOING_ROUND } { look(a, up) } else { bits(a, up) }, if u != 0 { ld(u + 16) } else { up });
+        i = i + 1;
+    }
+    r
+}
+fn without_arguments(params: i64, n: i64, up: i64) -> i64 {
+    let mut r: i64 = up;
+    let mut i: i64 = 0;
+    while i < n { r = without(r, item(params, 2 * i)); i = i + 1; }
+    r
+}
+
+// A definition can use itself, so its bits are found by going round until nothing changes: every round begins with what the one
+// before found. What the last round went through is final. KNOWN has [definition, the list inside it as [name, bits]..., bits, the
+// round that saw it last or FINAL].
+static mut KNOWN: i64 = 0;
+const FINAL: i64 = -1;
+static mut SEEN_IN: i64 = 0;        // the round
+static mut GREW: bool = false;
+static mut GOING_ROUND: bool = false;
+fn same_list(l: i64, up: i64) -> bool {
+    let mut u: i64 = up;
+    let mut i: i64 = 0;
+    while u != 0 {
+        if i >= cnt(l) || at(l, i) != ld(u) || at(l, i + 1) != ld(u + 8) { return false; }
+        u = ld(u + 24); i = i + 2;
+    }
+    i == cnt(l)
+}
+fn place_of(list: i64, words: i64, d: i64, up: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < cnt(list) { if at(list, i) == d && same_list(at(list, i + 1), up) { return i; } i = i + words; }
+    let l: i64 = arr(0);
+    let mut u: i64 = up;
+    while u != 0 { add(l, ld(u)); add(l, ld(u + 8)); u = ld(u + 24); }
+    add(list, d); add(list, l);
+    while cnt(list) < i + words { add(list, 0); }
+    i
+}
+fn look_at_body(d: i64, up: i64) -> i64 {
+    @unsafe {
+        if ld(d + F_BODY) == 0 || ld(d + F_CACHED) == 1 { return 0; }
+        let p: i64 = place_of(KNOWN, 4, d, up);
+        if at(KNOWN, p + 3) != FINAL && at(KNOWN, p + 3) != SEEN_IN {
+            put(KNOWN, p + 3, SEEN_IN);
+            let b: i64 = look(ld(d + F_BODY), up) | at(KNOWN, p + 2);
+            if b != at(KNOWN, p + 2) { put(KNOWN, p + 2, b); GREW = true; }
+        }
+        at(KNOWN, p + 2)
+    }
+}
+// The same for a use of the definition, which counts when it is an action there.
+fn look_at_use(d: i64, up: i64) -> i64 {
+    let b: i64 = look_at_body(d, up);
+    if b & MOVES != 0 && resolve.own_name(d) == @unsafe { TARGET } { b | MAKES } else { b }
+}
+fn look(n: i64, up: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(n);
+        if k == R_LOCAL || k == R_OPER && na(n) == R_PARAM {
+            let u: i64 = entry(up, if k == R_LOCAL { na(n) } else { nb(n) });
+            return if u == 0 { 0 } else { ld(u + 8) };
+        }
+        if up == 0 && resolve.level(n) < 2 { return 0; }
+        if k == R_OPER { return if na(n) == R_PRIM { 0 } else { let d: i64 = nb(n); look_at_use(d, if na(n) == R_CALL { 0 } else { without_arguments(ld(d + F_PARAMS), ld(d + F_COUNT), up) }) }; }
+        if k == N_LAMBDA { return look(na(n), without_arguments(nb(n), nn(n), up)); }
+        if k == R_CALL || k == R_LETREF { return look_at_use(na(n), with_arguments(ld(na(n) + F_PARAMS), nb(n), nn(n), up, if k == R_CALL { 0 } else { up })); }
+        if k == N_PRIME || k == R_PRIM && na(n) == resolve.P_UNCHANGED { return MOVES; }
+        if k == R_PRIM && na(n) == resolve.P_ENABLED { return 0; }
+        let mut b: i64 = if k == N_SQUARE || k == N_ANGLE { MOVES } else if k == R_PARAM && entry(up, na(n)) != 0 { ld(entry(up, na(n)) + 8) } else { 0 };
+        let mut i: i64 = 0;
+        while resolve.part(n, i) != -1 {
+            if resolve.part(n, i) != 0 { b = b | seen_by(look(resolve.part(n, i), up), way(n, i)); }
+            i = i + 1;
+        }
+        b
+    }
+}
+
+// What was found for a target stays: [target, KNOWN, a table with the bits of expressions where no parameter counts].
+static mut TARGET: i64 = 0;
+static mut TARGETS: i64 = 0;
+static mut QUICK: i64 = 0;
+const QUICK_PLACES: i64 = 1024;
+fn aim_at(s: i64) {
+    @unsafe {
+        if TARGETS == 0 { TARGETS = arr(0); } else if s == TARGET { return; }
+        TARGET = s;
+        let mut i: i64 = 0;
+        while i < cnt(TARGETS) && at(TARGETS, i) != s { i = i + 3; }
+        if i == cnt(TARGETS) { add(TARGETS, s); add(TARGETS, arr(0)); add(TARGETS, grab(2 * QUICK_PLACES)); }
+        KNOWN = at(TARGETS, i + 1); QUICK = at(TARGETS, i + 2);
+    }
+}
+fn bits(n: i64, up: i64) -> i64 {
+    @unsafe {
+        let quick: i64 = QUICK + ((n >> 3) % QUICK_PLACES) * 16;
+        if up == 0 && ld(quick) == n { return ld(quick + 8); }
+        let m: i64 = FREE;
+        let mut b: i64 = 0;
+        GOING_ROUND = true;
+        loop {
+            SEEN_IN = SEEN_IN + 1;
+            GREW = false;
+            b = look(n, up);
+            area_back(m);
+            if !GREW { break; }
+        }
+        GOING_ROUND = false;
+        let mut i: i64 = 0;
+        while i < cnt(KNOWN) { if at(KNOWN, i + 3) == SEEN_IN { put(KNOWN, i + 3, FINAL); } i = i + 4; }
+        if up == 0 { st(quick, n); st(quick + 8, b); }
+        b
+    }
+}
+fn leads(n: i64, up: i64) -> bool { bits(n, up) & MAKES != 0 }
+// Whether a use of TARGET takes part in n in a way that step_by does not follow.
+fn strays(n: i64, up: i64) -> bool {
+    let mut i: i64 = 0;
+    while resolve.part(n, i) != -1 {
+        let w: i64 = way(n, i);
+        if w != FOLLOWED && resolve.part(n, i) != 0 && seen_by(bits(resolve.part(n, i), up), w) & MAKES != 0 { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// The definitions that are actions where they are used below n, as [definition, a place where it is used]. all: also in parts that
+// are not followed.
+pub fn actions_in(n: i64, all: bool) -> i64 {
+    let found: i64 = arr(0);
+    aim_at(0);
+    collect(n, 0, all, found, arr(0));
+    if all { @unsafe { USES = found; } }
+    found
+}
+static mut USES: i64 = 0;
+fn collect(n: i64, up: i64, all: bool, found: i64, seen: i64) {
+    let k: i64 = kind(n);
+    if bits(n, up) & MOVES == 0 || k == R_LOCAL || k == N_PRIME || k == R_PRIM && na(n) == resolve.P_UNCHANGED { return; }
+    let m: i64 = @unsafe { FREE };
+    let mut i: i64 = 0;
+    while k != R_OPER && resolve.part(n, i) != -1 {
+        if resolve.part(n, i) != 0 && (all || way(n, i) == FOLLOWED || k == R_CALL || k == R_LETREF || k == R_PARAM) { collect(resolve.part(n, i), up, all, found, seen); }
+        i = i + 1;
+    }
+    let d: i64 = defined_by(n);
+    if d != 0 && ld(d + F_BODY) != 0 {
+        let inside: i64 = if k != R_OPER { with_arguments(ld(d + F_PARAMS), nb(n), nn(n), up, if k == R_CALL { 0 } else { up }) }
+            else if na(n) == R_CALL { 0 } else { without_arguments(ld(d + F_PARAMS), ld(d + F_COUNT), up) };
+        let before: i64 = cnt(seen);
+        place_of(seen, 2, d, inside);
+        if cnt(seen) > before {
+            i = 0;
+            while i < cnt(found) && at(found, i) != d { i = i + 2; }
+            if i == cnt(found) { add(found, d); add(found, n); }
+            collect(ld(d + F_BODY), inside, all, found, seen);
+        }
+    }
+    area_back(m);
+}
+fn defined_by(n: i64) -> i64 {
+    let k: i64 = kind(n);
+    if k == R_CALL || k == R_LETREF { na(n) } else if k == R_OPER && (na(n) == R_CALL || na(n) == R_LETREF) { nb(n) } else { 0 }
+}
+
+const BY_NAME: i64 = 3;             // of a continuation: this part has to go through TARGET
+// Asks whether FIT_VALUE can be argument FIT_AT of the definition FIT_DEF: 1 or 0. With the value NONE it asks whether that
+// argument is asked for at all, and with the place -1 whether FIT_VALUE is a good number of arguments.
+pub static mut FITS: fn() -> i64 = no_hook;
+pub static mut FIT_DEF: i64 = 0;
+pub static mut FIT_AT: i64 = 0;
+pub static mut FIT_VALUE: i64 = 0;
+pub fn suits(d: i64, i: i64, v: i64) -> bool { @unsafe { FIT_DEF = d; FIT_AT = i; FIT_VALUE = v; let f: fn() -> i64 = FITS; f() == 1 } }
+
+// What is still open about the step that is being made, or 0: [definition, its bindings, the call]. An argument of that call has no value,
+// and an action may not need it, so its error only counts when the step comes about. With the definition 0 a use of TARGET stands
+// in the call in a way that step_by does not follow. EMIT asks for this once the state fits.
+pub static mut QUESTION: i64 = 0;
+fn with_question(d: i64, env: i64, n: i64, body: i64, e: i64, k: i64) {
+    @unsafe {
+        let old: i64 = QUESTION;
+        QUESTION = take(24);
+        st(QUESTION, d); st(QUESTION + 8, env); st(QUESTION + 16, n);
+        step(body, e, k);
+        QUESTION = old;
+    }
+}
+pub fn question_of() -> i64 { ld(@unsafe { QUESTION }) }
+pub fn question_count() -> i64 { nn(ld(@unsafe { QUESTION } + 16)) }
+// The binding of parameter i. Those of an opened instance and the @ of an EXCEPT may stand between them.
+fn bound_to(d: i64, env: i64, count: i64, i: i64) -> i64 {
+    let mut b: i64 = 0;
+    let mut e: i64 = env;
+    let mut j: i64 = count - 1;
+    while j >= i { b = find(e, item(ld(d + F_PARAMS), 2 * j)); e = ld(b + 32); j = j - 1; }
+    b
+}
+pub fn asked_value(i: i64) -> i64 {
+    @unsafe {
+        let n: i64 = ld(QUESTION + 16);
+        let b: i64 = bound_to(ld(QUESTION), ld(QUESTION + 8), nn(n), i);
+        if ld(b + 8) == H_OPER { return unsupported(n, "params for an argument that is an operator"); }
+        plain(value_of(b, n))
+    }
+}
+// Ends the check: whether TARGET made a step is not known.
+fn not_followed(n: i64) {
+    failing();
+    say("unsupported: whether a step is one of "); say_name(@unsafe { TARGET }); say(", which is used in a way that is not followed\n"); say_place(n);
+    failed(E_UNSUPPORTED);
+}
+pub fn refuse_question() { not_followed(ld(@unsafe { QUESTION } + 16)); }
+
+// The argument of TARGET that the name s always is below n: its place, -1 when that is not clear, -2 when TARGET is not there.
+static mut STANDS_IN: i64 = 0;      // the definition with that argument
+fn stands_at(n: i64, s: i64, up: i64) -> i64 {
+    @unsafe {
+        let k: i64 = kind(n);
+        if !leads(n, up) { return -2; }
+        if (k == N_EX || k == N_SQUARE || k == N_ANGLE) && !strays(n, up) { return stands_at(na(n), s, up); }
+        if k == N_CONJ || k == N_DISJ {
+            let mut place: i64 = -2;
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                let d: i64 = STANDS_IN;
+                let p: i64 = stands_at(item(nb(n), i), s, up);
+                if p == -1 || p >= 0 && place >= 0 && (p != place || STANDS_IN != d) { return -1; }
+                if p >= 0 { place = p; } else { STANDS_IN = d; }
+                i = i + 1;
+            }
+            return place;
+        }
+        if (k != R_CALL && k != R_LETREF) || resolve.own_name(na(n)) != TARGET { return -1; }
+        // Another use may stand in its body or in an argument.
+        let m: i64 = FREE;
+        let more: bool = leads(ld(na(n) + F_BODY), with_arguments(ld(na(n) + F_PARAMS), nb(n), nn(n), up, if k == R_CALL { 0 } else { up }));
+        area_back(m);
+        if more { return -1; }
+        STANDS_IN = na(n);
+        let mut i: i64 = 0;
+        while i < nn(n) { if kind(item(nb(n), i)) == R_LOCAL && na(item(nb(n), i)) == s { return i; } i = i + 1; }
+        -1
+    }
+}
+
+fn bounds_by(n: i64, i: i64, sets: i64, e: i64, k: i64, up: i64) {
+    @unsafe {
+        if i < 0 { step_by(na(n), e, k, up); return; }
+        let s: i64 = ld(sets + i * 8);
+        let b: i64 = item(nb(n), i);
+        let mut place: i64 = if ld(b) == 0 { stands_at(na(n), ld(b + 24), up) } else { -1 };
+        let d: i64 = STANDS_IN;
+        if place >= 0 && !suits(d, place, NONE) { place = -1; }
+        let mut j: i64 = 0;
+        while j < size(s) && STOP == 0 {
+            if place < 0 || suits(d, place, plain(elem(s, j))) {
+                let m: i64 = FREE;
+                bounds_by(n, i - 1, sets, bind_bound(b, elem(s, j), e), k, up);
+                if STOP == 0 { area_back(m); }
+            }
+            j = j + 1;
+        }
+    }
+}
+
+fn never_fails(n: i64) -> bool {
+    let k: i64 = kind(n);
+    k == R_VAR || k == R_PRIM && (na(n) == resolve.P_TRUE || na(n) == resolve.P_FALSE) || k == R_CALL && ld(na(n) + F_CACHED) == 1
+}
+// Whether the arguments fit: 0 no, 1 yes, 2 those that have a value do.
+fn fit_so_far(d: i64, n: i64, env: i64) -> i64 {
+    @unsafe {
+        if !suits(d, -1, nn(n)) { return 0; }
+        let mut r: i64 = 1;
+        let mut i: i64 = nn(n) - 1;
+        let mut e: i64 = env;
+        while i >= 0 {
+            let b: i64 = find(e, item(ld(d + F_PARAMS), 2 * i));
+            e = ld(b + 32);
+            if suits(d, i, NONE) {
+                let v: i64 = if ld(b + 8) == H_OPER { NONE }
+                    else if ld(b + 8) == H_VALUE || never_fails(ld(b + 16)) { plain(value_of(b, n)) } else { try_value(b) };
+                if v == NONE { r = 2; } else if !suits(d, i, v) { return 0; }
+            }
+            i = i - 1;
+        }
+        r
+    }
+}
+
+fn step_by(n: i64, e: i64, k: i64, up: i64) {
+    @unsafe {
+        if !leads(n, up) { return; }
+        let q: i64 = kind(n);
+        if q == R_CALL || q == R_LETREF || q == R_PARAM { use_by(n, e, k, up); return; }
+        if q == R_LOCAL {
+            let b: i64 = find(e, na(n));
+            step_by(ld(b + 16), ld(b + 24), k, ld(entry(up, na(n)) + 16));
+            return;
+        }
+        if strays(n, up) { with_question(0, 0, n, n, e, k); return; }
+        if q == N_CONJ {
+            // The use may stand in any part. The others are worked out in their order, as always.
+            let mut i: i64 = 0;
+            while i < nn(n) && STOP == 0 {
+                if leads(item(nb(n), i), up) {
+                    let m: i64 = FREE;
+                    let mut c: i64 = k;
+                    let mut j: i64 = nn(n) - 1;
+                    while j > 0 { c = after(if j == i { BY_NAME } else { 0 }, item(nb(n), j), e, c); st(c + 40, up); j = j - 1; }
+                    if i == 0 { step_by(item(nb(n), 0), e, c, up); } else { step(item(nb(n), 0), e, c); }
+                    if STOP == 0 { area_back(m); }
+                }
+                i = i + 1;
+            }
+            return;
+        }
+        if q == N_DISJ {
+            let mut i: i64 = 0;
+            while i < nn(n) && STOP == 0 {
+                let m: i64 = FREE;
+                step_by(item(nb(n), i), e, k, up);
+                if STOP == 0 { area_back(m); }
+                i = i + 1;
+            }
+            return;
+        }
+        if q == N_EX {
+            let b: i64 = push_sets(n, e, "quantifier bound");
+            bounds_by(n, nn(n) - 1, b, e, k, up);
+            drop_to(b);
+            return;
+        }
+        if q == N_ALL {
+            // A conjunction with one part for each combination of the bounds.
+            let b: i64 = push_sets(n, e, "quantifier bound");
+            let first: i64 = take(8);
+            st(first, 0);
+            let last: i64 = all_of(n, nn(n) - 1, b, e, first);
+            drop_to(b);
+            st(last, k);
+            let mut c: i64 = ld(first);
+            while c != k && STOP == 0 {
+                let m: i64 = FREE;
+                st(c, BY_NAME); st(c + 40, up);
+                go_on(ld(first));
+                st(c, 0);
+                if STOP == 0 { area_back(m); }
+                c = ld(c + 24);
+            }
+            return;
+        }
+        if q == N_IF { step_by(if truth(eval(na(n), e), na(n)) { nb(n) } else { nc(n) }, e, k, up); return; }
+        if q == N_CASE {
+            let mut i: i64 = 0;
+            while i < nn(n) {
+                if truth(eval(item(nb(n), 2 * i), e), item(nb(n), 2 * i)) { step_by(item(nb(n), 2 * i + 1), e, k, up); return; }
+                i = i + 1;
+            }
+            // Without an arm that is true this is the error that step makes of it.
+            if nc(n) != 0 { step_by(nc(n), e, k, up); } else { holds(n, e); }
+            return;
+        }
+        if q == N_LET { step_by(na(n), let_env(n, e, false), k, up); return; }
+        if q == N_SQUARE { step_by(na(n), e, k, up); return; }
+        if q == N_ANGLE { step_by(na(n), e, after(1, nb(n), e, k), up); return; }
+        // Only => is left. Where its left side is false, no action makes the step.
+        if truth(eval(item(nb(n), 0), e), n) { step_by(item(nb(n), 1), e, k, up); }
+    }
+}
+
+// The steps by a call.
+fn use_by(n: i64, e: i64, k: i64, up: i64) {
+    @unsafe {
+        let q: i64 = kind(n);
+        let u: i64 = if q == R_PARAM { entry(up, na(n)) } else { 0 };
+        let o: i64 = if q == R_PARAM { ld(find(e, na(n)) + 16) } else { 0 };
+        if o != 0 && kind(o) == R_OPER && na(o) == R_PRIM {
+            let c: i64 = item(nb(n), 0);
+            if nb(o) != resolve.P_IMPLIES || bits(c, up) & DENIES != 0 { with_question(0, 0, n, n, e, k); }
+            else if truth(eval(c, e), n) { step_by(item(nb(n), 1), e, k, up); }
+            return;
+        }
+        let d: i64 = if q == R_PARAM { defined_by(o) } else { na(n) };
+        let m: i64 = FREE;
+        let around: i64 = if q == R_LETREF { up } else if u != 0 && (d == 0 || na(o) == R_LETREF) { ld(u + 16) } else { 0 };
+        let inside: i64 = with_arguments(if d == 0 { nb(o) } else { ld(d + F_PARAMS) }, nb(n), nn(n), up, around);
+        // What an instance puts in for a name stands among the bindings of that instance.
+        let sub: i64 = if q != R_PARAM && ld(d + F_SUB) == 1 { find_sub(e, d) } else { 0 };
+        let b: i64 = if sub != 0 { body(d, n) } else { open_call(n, e) };
+        let env: i64 = if sub != 0 { ld(sub + 24) } else { OPENED };
+        DEPTH = DEPTH + 1;
+        if DEPTH > 20000 { too_deep(n); }
+        let fit: i64 = if d != 0 && resolve.own_name(d) == TARGET && bits(b, inside) & MOVES != 0 { fit_so_far(d, n, env) } else { 0 };
+        if fit != 0 {
+            PART_NAME = TARGET; PART_ENV = env; PART_COUNT = nn(n); PART_NODE = b;
+            if fit == 1 { step(b, env, k); } else { with_question(d, env, n, b, env, k); }
+        }
+        // An action can also use itself, or get an action as an argument.
+        if fit != 1 && STOP == 0 { step_by(b, env, k, inside); }
+        DEPTH = DEPTH - 1;
+        if STOP == 0 { area_back(m); }
+    }
+}
+
+// Runs every way to make n true by a use of the action with this name.
+pub fn run_by(n: i64, target: i64) {
+    @unsafe {
+        STOP = 0; SEARCHING = 0; PRIMED = 0; FILLED = 0; QUESTION = 0;
+        aim_at(target);
+        // Where every use is denied, none of them makes a step, but the name is one of the spec all the same.
+        if bits(n, 0) & 3 == DENIES {
+            let mut i: i64 = 0;
+            while i < cnt(USES) && resolve.own_name(at(USES, i)) != target { i = i + 2; }
+            not_followed(if i < cnt(USES) { at(USES, i + 1) } else { n });
+        }
+        step_by(n, 0, 0, 0);
+    }
+}

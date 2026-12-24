@@ -1,0 +1,287 @@
+// The command line. Every option of TLC (handleParameters in its TLC.java) is one of three things here: it does what it does in TLC,
+// it is accepted because it changes nothing in the answer of this program, or it ends with status 75 and its name. What TLC refuses is
+// refused with status 1. The program can also be called as Java is, with arguments of the virtual machine and the name of a class.
+
+mod mem;
+mod conform;
+use mem.{ldb, say, num, ch, keep, quit};
+
+pub static mut MODULE: i64 = 0;         // the module's file, and how long the name is without .tla
+pub static mut MODULE_LEN: i64 = 0;
+pub static mut CONFIG: i64 = 0;         // the config's file without .cfg, or 0
+pub static mut CONFIG_LEN: i64 = 0;
+pub static mut LIBRARY: i64 = 0;        // folders with a : between them
+pub static mut LIBRARY_LEN: i64 = 0;
+pub static mut NO_DEADLOCK: bool = false;
+pub static mut WAYS: i64 = 0;           // what stands after -engine or -compare, see compare.blood
+pub static mut COMPARED: bool = false;
+pub static mut SHAPES: i64 = 0;         // what stands after -shapes, or 0
+pub static mut STATS: bool = false;
+pub static mut CONFORMING: bool = false;    // called as blood-tla conform, see conform.blood
+
+static mut AT: i32 = 1;                 // the argument being read
+static mut WORKERS: i64 = 0;            // what stands after -workers when it is not 1, or 0
+static mut CLASS: bool = false;         // the name of a class has been read
+
+fn usage() {
+    say("usage: blood-tla [-config file.cfg] [-deadlock] [-workers N|auto] [-DTLA-Library=folder[:folder]] module.tla\n");
+    say("       blood-tla conform -trace run.jsonl [-config file.cfg] module.tla   (more with blood-tla conform -help)\n");
+    say("Options of TLC that change nothing here are accepted. Others end with status 75.\n");
+    say("Its own: [-engine=off] [-engine[=WAYS]] [-compare[=WAYS]] [-stats] [-shapes print|find|check]\n");
+    quit(1);
+}
+
+pub fn same(a: &str, b: &str) -> bool { str_len(a) == str_len(b) && starts(a, b) }
+pub fn starts(a: &str, b: &str) -> bool {
+    let n: i64 = str_len(b);
+    if str_len(a) < n { return false; }
+    let p: i64 = keep(a);
+    let q: i64 = keep(b);
+    let mut i: i64 = 0;
+    while i < n {
+        if ldb(p + i) != ldb(q + i) { return false; }
+        i = i + 1;
+    }
+    true
+}
+// One of the words of a list with a space around each.
+fn among(a: &str, list: &str) -> bool {
+    let n: i64 = str_len(a);
+    let p: i64 = keep(a);
+    let q: i64 = keep(list);
+    let mut i: i64 = 0;
+    while i + n + 1 < str_len(list) {
+        let mut j: i64 = 0;
+        while j < n && ldb(p + j) == ldb(q + i + 1 + j) { j = j + 1; }
+        if j == n && ldb(q + i) == 32 && ldb(q + i + 1 + n) == 32 { return n > 0; }
+        i = i + 1;
+    }
+    false
+}
+fn small(c: i64) -> i64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+// Whether they are the same but for capitals. b has none.
+fn alike(a: &str, b: &str) -> bool {
+    if str_len(a) != str_len(b) { return false; }
+    let p: i64 = keep(a);
+    let q: i64 = keep(b);
+    let mut i: i64 = 0;
+    while i < str_len(b) { if small(ldb(p + i)) != ldb(q + i) { return false; } i = i + 1; }
+    true
+}
+
+fn wrong(a: &str, b: &str) {
+    say("Error: "); say(a); say(b); ch(10);
+    usage();
+}
+fn unsupported(a: &str, b: &str) {
+    say("Error: unsupported: the option "); say(a); say(b); ch(10);
+    quit(75);
+}
+
+// The word after an option.
+fn next(what: &str) -> &str {
+    @unsafe {
+        AT = AT + 1;
+        if AT >= args_count() { wrong(what, ""); }
+        args_get(AT)
+    }
+}
+
+// A whole number as Java's parseInt and parseLong take it, or NO_NUMBER. most is the largest one.
+const NO_NUMBER: i64 = -9223372036854775807;
+fn whole(p: i64, n: i64, most: i64) -> i64 {
+    let below: bool = n > 0 && ldb(p) == 45;
+    let mut i: i64 = if below || n > 0 && ldb(p) == 43 { 1 } else { 0 };
+    if i == n { return NO_NUMBER; }
+    let mut v: i64 = 0;
+    while i < n {
+        let d: i64 = ldb(p + i) - 48;
+        if d < 0 || d > 9 || v > (most - d) / 10 && !(below && v == most / 10 && d == most % 10 + 1) { return NO_NUMBER; }
+        // The number below the lowest of 64 bits is not needed, only that Java takes it.
+        v = if below && v * 10 + d < v { most } else { v * 10 + d };
+        i = i + 1;
+    }
+    // The lowest number of 64 bits is only looked at for whether it is one.
+    if below { if v == most && most > INT_MOST { 1 - v } else { 0 - v } } else { v }
+}
+const INT_MOST: i64 = 2147483647;
+fn int_after(what: &str) -> i64 {
+    let a: &str = next(what);
+    let v: i64 = whole(keep(a), str_len(a), INT_MOST);
+    if v == NO_NUMBER { wrong(what, ""); }
+    v
+}
+
+// Whether Java's parseDouble takes the text as a number that is not below 0.
+fn fraction(a: &str) -> bool {
+    let p: i64 = keep(a);
+    let n: i64 = str_len(a);
+    let mut i: i64 = if n > 0 && ldb(p) == 43 { 1 } else { 0 };
+    let mut digits: i64 = 0;
+    while i < n && ldb(p + i) >= 48 && ldb(p + i) <= 57 { i = i + 1; digits = digits + 1; }
+    if i < n && ldb(p + i) == 46 { i = i + 1; }
+    while i < n && ldb(p + i) >= 48 && ldb(p + i) <= 57 { i = i + 1; digits = digits + 1; }
+    if digits == 0 { return false; }
+    if i < n && small(ldb(p + i)) == 101 { return whole(p + i + 1, n - i - 1, 99999) != NO_NUMBER; }
+    i == n
+}
+
+fn workers(a: &str) {
+    let mut p: i64 = keep(a);
+    let mut n: i64 = str_len(a);
+    let all: i64 = whole(p, n, INT_MOST);
+    while n > 0 && ldb(p) <= 32 { p = p + 1; n = n - 1; }
+    while n > 0 && ldb(p + n - 1) <= 32 { n = n - 1; }
+    let auto: bool = n == 4 && small(ldb(p)) == 97 && small(ldb(p + 1)) == 117 && small(ldb(p + 2)) == 116 && small(ldb(p + 3)) == 111;
+    if !auto && all == NO_NUMBER { wrong("worker number or 'auto' required. But encountered ", a); }
+    if !auto && all < 1 { wrong("at least one worker required.", ""); }
+    @unsafe { WORKERS = if all == 1 { 0 } else { keep(a) }; WORKERS_LEN = str_len(a); }
+}
+static mut WORKERS_LEN: i64 = 0;
+
+// Options with a file, a number or a name after them that only say where or how TLC keeps its own data.
+fn accepted(a: &str) -> bool {
+    if among(a, " -cleanup -gzip -modelcheck -noGenerateSpecTE -noGenerateSpecTEBin ") || alike(a, "-note") || alike(a, "-notebin") { return true; }
+    if same(a, "-metadir") { next("need to specify the metadata directory."); return true; }
+    if same(a, "-lncheck") {
+        // The properties of whole behaviours are always checked at the end of the search, which is what final asks for.
+        if alike(next("expect a strategy such as final for -lncheck option."), "off") { unsupported("-lncheck off", ""); }
+        return true;
+    }
+    if same(a, "-fp") {
+        let v: i64 = int_after("a number for -fp is required.");
+        if v < 0 || v > 130 { wrong("The number for -fp must be between 0 and 130 (inclusive).", ""); }
+        return true;
+    }
+    if same(a, "-fpbits") {
+        let v: i64 = int_after("an integer for fpbits required.");
+        if v < 0 || v > 30 { wrong("Value in interval [0, 30] for fpbits required.", ""); }
+        return true;
+    }
+    if same(a, "-fpmem") {
+        if !fraction(next("fpset memory size required.")) { wrong("a positive integer or a fraction for fpset memory size/percentage required.", ""); }
+        return true;
+    }
+    if same(a, "-checkpoint") {
+        // TLC counts in milliseconds of 32 bits.
+        let v: i64 = (int_after("an integer for checkpoint interval is required.") * 60000) & 4294967295;
+        if v > INT_MOST { wrong("expect a nonnegative integer for -checkpoint option.", ""); }
+        return true;
+    }
+    if same(a, "-seed") || same(a, "-aril") {
+        // They only matter to simulation and to the operators that choose at random, which are refused.
+        let v: &str = next("an integer for the seed required.");
+        if whole(keep(v), str_len(v), 9223372036854775807) == NO_NUMBER { wrong("an integer for the seed required.", ""); }
+        return true;
+    }
+    if same(a, "-maxSetSize") {
+        let v: i64 = int_after("an integer for maxSetSize required.");
+        if v < 1 { wrong("Value in interval [0, 2147483647] for maxSetSize required.", ""); }
+        // This program has no such limit. It goes on where TLC stops at 1,000,000, so only a lower one could show.
+        if v < 1000000 { unsupported("-maxSetSize", " with less than 1000000"); }
+        return true;
+    }
+    false
+}
+
+// Arguments of the Java virtual machine. TLC has no option that starts like one of them.
+fn for_java(a: &str) -> bool {
+    if same(a, "-cp") || same(a, "-classpath") || same(a, "--class-path") || same(a, "-jar") { next("a path is missing."); return true; }
+    starts(a, "-X") || starts(a, "-D") || same(a, "-server") || starts(a, "-ea") || starts(a, "--add-")
+}
+
+fn file(a: &str) {
+    @unsafe {
+        if MODULE == 0 && !CLASS {
+            if same(a, "tlc2.TLC") { CLASS = true; return; }
+            if same(a, "tla2sany.SANY") { CLASS = true; mem.CLASS = mem.SANY; return; }
+            if same(a, "tla2sany.xml.XMLExporter") { CLASS = true; mem.CLASS = mem.XML; return; }
+            if starts(a, "tla2sany.") || starts(a, "tlc2.") || starts(a, "pcal.") { say("Error: unsupported: the class "); say(a); ch(10); quit(75); }
+        }
+        if MODULE != 0 { wrong("more than one input files, the second is ", a); }
+        MODULE = keep(a); MODULE_LEN = without(MODULE, str_len(a), ".tla");
+    }
+}
+// The length of the path p without this ending.
+fn without(p: i64, n: i64, end: &str) -> i64 {
+    let k: i64 = str_len(end);
+    let q: i64 = keep(end);
+    let mut i: i64 = 0;
+    while i < k { if n < k || ldb(p + n - k + i) != ldb(q + i) { return n; } i = i + 1; }
+    n - k
+}
+
+// An argument of tla2sany.SANY or tla2sany.xml.XMLExporter.
+fn for_parser(a: &str) {
+    @unsafe {
+        let xml: bool = mem.CLASS == mem.XML;
+        if xml && same(a, "-I") { let d: &str = next("the -I flag must be followed by a directory"); if FOLDERS == 0 { FOLDERS = mem.arr(0); } mem.add(FOLDERS, keep(d)); mem.add(FOLDERS, str_len(d)); }
+        // The XML has neither tabs that could be left out, nor comments, and no other module.
+        else if xml && (same(a, "-o") || same(a, "-t") || same(a, "-u")) { }
+        else if starts(a, "-") { unsupported(a, ""); }
+        else { file(a); }
+    }
+}
+pub static mut FOLDERS: i64 = 0;        // [path, length] of the folders after -I
+
+// -dump dot,actionlabels FILE is the one form that this program writes.
+pub static mut DUMP: i64 = 0; pub static mut DUMP_LEN: i64 = 0;
+fn dump(what: &str) {
+    if !alike(what, "dot,actionlabels") { unsupported("-dump ", what); }
+    let f: &str = next("A file name for dumping states required.");
+    if starts(f, "$") { unsupported("-dump into ", f); }
+    @unsafe { DUMP = keep(f); DUMP_LEN = without(DUMP, str_len(f), ".dot"); }
+}
+
+pub fn read() {
+    @unsafe {
+        let count: i32 = args_count();
+        if count > 1 && same(args_get(1), "conform") { CONFORMING = true; AT = 2; }
+        while AT < count {
+            let a: &str = args_get(AT);
+            let took: i64 = if CONFORMING { conform.option(a, if AT + 1 < count { args_get(AT + 1) } else { "" }) } else { 0 };
+            if took > 0 { AT = AT + took as i32; continue; }
+            if CONFORMING && (same(a, "-tool") || same(a, "-dump")) { unsupported(a, " with conform"); }
+            if mem.CLASS != mem.TLC { for_parser(a); }
+            else if same(a, "-tool") { mem.TOOL = true; }
+            else if same(a, "-dump") { dump(next("A file name for dumping states required.")); }
+            else if same(a, "-deadlock") { NO_DEADLOCK = true; }
+            else if same(a, "-config") { let v: &str = next("expect a file name for -config option."); CONFIG = keep(v); CONFIG_LEN = without(CONFIG, str_len(v), ".cfg"); }
+            else if same(a, "-workers") { workers(next("expect an integer or 'auto' for -workers option.")); }
+            else if same(a, "-nowarning") { mem.QUIET = true; }
+            else if same(a, "-terse") { mem.TERSE = true; }
+            else if same(a, "-shapes") { SHAPES = keep(next("print, find or check is missing after -shapes.")); }
+            else if starts(a, "-engine") || starts(a, "-compare") {
+                // What follows the = is explained in compare.blood.
+                let checked: bool = starts(a, "-compare");
+                let from: i64 = if checked { 8 } else { 7 };
+                if str_len(a) > from && ldb(keep(a) + from) != 61 { usage(); }
+                WAYS = keep(a) + from;
+                COMPARED = checked;
+            }
+            else if same(a, "-stats") { STATS = true; }
+            else if starts(a, "-DTLA-Library=") { LIBRARY = keep(a) + 14; LIBRARY_LEN = str_len(a) - 14; }
+            else if accepted(a) || for_java(a) { }
+            else if same(a, "-h") || same(a, "-help") { usage(); }
+            else if among(a, " -simulate -generate -depth -dfid -recover -continue -generateSpecTE -teSpecOutDir -difftrace -view -debug -debugger -coverage -inv -invlevel -userFile -suppressMessages -messagesAsErrors ")
+                || alike(a, "-loadtrace") || alike(a, "-dumptrace") || alike(a, "-postcondition") { unsupported(a, ""); }
+            else if starts(a, "-") || str_len(a) == 0 { wrong("unrecognized option: ", a); }
+            else { file(a); }
+            AT = AT + 1;
+        }
+        if MODULE == 0 && CONFORMING { conform.usage(1); }
+        if MODULE == 0 { wrong("Missing input TLA+ module.", ""); }
+    }
+}
+
+// Says that one worker searches when another number was asked for.
+pub fn say_workers() {
+    @unsafe {
+        // With -tool the line of TLC says it.
+        if WORKERS == 0 || mem.TOOL { return; }
+        say("blood-tla: one worker does the search, -workers ");
+        let mut i: i64 = 0;
+        while i < WORKERS_LEN { ch(ldb(WORKERS + i)); i = i + 1; }
+        say(" does not add any.\n");
+    }
+}

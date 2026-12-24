@@ -18,6 +18,23 @@ pins itself to the last `--jobs` CPUs it may use, so two checks started together
 
 `--set` is `stage1` (five models), `safety` (no temporal property) or `all` (25 models).
 
+Four more compare parts of the program with TLC directly. The first two:
+
+```sh
+python3 test/options.py   --checker "$C"      # the command line: options, folders and arguments for Java
+python3 test/community.py --checker "$C"      # every operator of the CommunityModules, in both searches
+```
+
+And two compare what other programs read:
+
+```sh
+python3 test/tool.py  --checker "$C"          # the messages of -tool, one spec for each outcome; --models for the 25 models
+python3 test/graph.py --checker "$C"          # the graph of -dump, and the names and levels in SANY's XML
+```
+
+`community/MODULE.txt` holds one expression on each line. `community.py` fails when an operator of a module has no line there.
+With `TLC_ANSWERS=FOLDER` in the environment, TLC's answer to the same files and arguments is kept there and not worked out again.
+
 ## What is compared
 
 The verdict, the exit status and the lines that Print and PrintT write must always be equal. The rest depends on TLC's answer:
@@ -73,6 +90,10 @@ operations, the machine code, calls into Blood, shapes, and the table of visited
 minutes on 4 CPUs. `--faults` plants one fault at a time in a copy of the sources and expects a check to fail. That takes several
 minutes. Run it after a change to these tests.
 
+`python3 test/repeat.py bin/blood-tla` runs each spec of `semantics/` twice, and with `--models` the 25 models. Both runs have to do the
+same work: as many operations, bytes and asks. Tables that hash an address made that differ from run to run, so `mem.blood` places all memory
+at fixed addresses. `engine.py` runs it too.
+
 `engine.py` also builds the checker and runs `driver.py`, which compares the search by the engine with the search by the
 evaluator on every spec of `semantics/`, byte for byte and in 19 ways. `python3 test/driver.py bin/blood-tla --specs OUT/specs`
 does the same for the random specs of an earlier run of `fuzz.py`.
@@ -85,7 +106,8 @@ compares them with TLC.
 definition of the formulas, and the checker by the evaluator, compiled, and in the general way that takes no short cut. It also
 judges every behaviour that the checker prints. Where TLC and the definition disagree it says so.
 
-`engine.py --faults property:` plants the faults in how properties are checked, all in one program. TLC answers the specs in
+`engine.py --faults property:` plants the faults in how properties are checked, all in one program, and `--faults apart:` only those in
+the functions that ask about each step (the way `ica`). TLC answers the specs in
 `engine/apart/` in another way, so only the two searches are compared on them.
 
 `python3 test/recalled.py bin/blood-tla` does the same for operators that use themselves, functions whose domain changes, bags,
@@ -100,6 +122,39 @@ them, and compares that with the distinct states we report. This test uses neith
 
 `python3 test/names.py --checker "bin/blood-tla -DTLA-Library=..."` compares the order of the variables with the one of TLC's parser, on the
 specs, the models and 200 generated modules. The order decides which image is the lowest one under a VIEW.
+
+`python3 test/levels.py bin/blood-tla` compares which modules are refused with TLC's parser itself, on 4,000 random ones in 20 seconds. See section 18 of docs/engine.md.
+`--faults` builds the parser alone, `test/parser/parser.blood`, with mistakes planted in the level check, and shows which specs and how many
+random modules notice each. Every mistake has to be noticed.
+
+`python3 test/instances.py --checker bin/blood-tla` compares random specs with TLC whose instances stand in each other, with `LET`, `LAMBDA`, `@`,
+recursion and `Print` in them, and actions, fairness and properties that go through them. One kind has `EXCEPT` with arguments that do not
+fit. `--kinds` picks some of the kinds. About 6% of the specs of `compiled.py` have a `LET`
+operator in an instance with two parameters or more.
+
+`python3 test/primed.py --checker bin/blood-tla` compares random specs with TLC whose operators put a prime on what they are given.
+
+`python3 test/opened.py` builds the program with its own check of the names in opened instances, see section 19 of docs/engine.md, and runs all specs with an
+`INSTANCE`. `--faults` plants mistakes in it: some have to be noticed, and others, which only forget what is kept, may change no answer.
+
+## Recorded runs
+
+`python3 test/conform.py bin/blood-tla` tests `blood-tla conform`, for which TLC has no command. [docs/conform.md](../docs/conform.md) defines the
+right answer. The test has 159 cases by hand on one spec, more than 900 logs on the small specs of `conform_forms.py`, 1,000 damaged logs, long
+runs with 600 and 5,000 actors, and random small specs with logs of their own behaviours. For those it works out the definition in Python on the whole
+graph of states, and it checks every behaviour that `-json -behavior` prints.
+
+`conform_forms.py` has the cases that the review of 2026-12-23 found, the review's own files as well, and their neighbours. Every second random spec comes from
+`conform_trees.py`: its Next is a random tree of CASE, LET, `[A]_v`, `<<A>>_v`, `\A`, `=>`, tuple patterns, operators that are passed on, actions that use
+themselves, several actions with one name, arguments without a value, uses that are not followed, a VIEW, and invariants that are no booleans.
+An error and a use that is not followed can both end such a run, and then either status counts as right.
+
+- `--everystate PROGRAM --tlc 15` also runs everystate. TLC then checks a trace spec for each case where the two differ and for the first 15.
+  For the first 15 trees it prints every step of the spec, to compare them with those that Python worked out.
+  This needs `$TLABENCH`. About 100 runs of TLC take 80 seconds, so give each of several runs its own `--seed` and `--out`.
+- `--real FOLDER` checks the logs of real programs in that folder.
+- `--only faults` plants 58 mistakes in one program, with the option `-fault`, and expects a case to notice each. It says which case by hand and which random one
+  did. It builds that program first.
 
 ## The shapes of the variables
 

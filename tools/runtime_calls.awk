@@ -1,7 +1,7 @@
 # Prints "caller calls callee" for every function outside an LLVM module that the program can reach
 # from blood_main and that is not in the list "allowed". A function counts as reached when reached
 # code or data names it, so closures, generic copies and function pointers are covered. The start-up
-# code that Blood adds to every program does not count.
+# code that Blood adds to every program does not count, and neither does the text of a string.
 function names(line,   n) {
   while (match(line, /@("[^"]*"|[A-Za-z0-9_.$]+)/)) {
     n = substr(line, RSTART + 1, RLENGTH - 1); gsub(/"/, "", n)
@@ -12,7 +12,7 @@ function names(line,   n) {
 }
 /^define/  { owner = ""; names($0); own[owner] = 1; next }
 /^declare/ { owner = ""; names($0); outside[owner] = 1; owner = ""; next }
-/^@/       { owner = ""; names($0); own[owner] = 1; owner = ""; next }
+/^@/       { gsub(/ c"[^"]*"/, ""); owner = ""; names($0); own[owner] = 1; owner = ""; next }
 /^}/       { owner = ""; next }
 owner != "" { names($0) }
 END {
