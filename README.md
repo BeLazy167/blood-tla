@@ -2,7 +2,7 @@
 
 blood-tla is a model checker for [TLA+](https://lamport.azurewebsites.net/tla/tla.html), written in [Blood](https://github.com/jkindrix/blood). It reads a `.tla` module and a TLC `.cfg` file, and it prints TLC's result lines and exit statuses. It turns the spec into x86-64 machine code inside its own process and then searches breadth first with one thread.
 
-On the 25 models of [tlabench](https://github.com/BeLazy167/tlabench) it gives TLC's answer every time. In its published run version 0.1.0 is 162 times as fast as TLC with one worker, as a geometric mean.
+On the 25 models of [tlabench](https://github.com/BeLazy167/tlabench) it gives TLC's answer every time. In its published run of 25 December 2026, version 0.2.0 is 132 times as fast as TLC with one worker, as a geometric mean. All 30 checkers took turns on the same machines there.
 
 ## Install
 
@@ -56,7 +56,7 @@ The action, its params and any variable may be left out. `-hidden N` allows step
 
 ## Times
 
-These are medians of whole processes on one cloud VM with an AMD Zen 5 processor, taken on 2026-12-24 with version 0.2.0 and tlabench's own harness: 15 runs for blood-tla (3 for PaxosCommit and Philosophers7) and 3 for TLC 1.8.0 with one worker. Over all 25 models the geometric mean is 160 times as fast as TLC. Version 0.1.0 takes the same time on these models. Another session can differ by up to 30% for a single model.
+These are medians of whole processes on one cloud VM with an AMD Zen 5 processor, taken on 2026-12-24 with version 0.2.0 and tlabench's own harness: 15 runs for blood-tla (3 for PaxosCommit and Philosophers7) and 3 for TLC 1.8.0 with one worker. Over all 25 models the geometric mean is 160 times as fast as TLC. This is more than in tlabench's published run, because only blood-tla and TLC took turns here. Version 0.1.0 takes the same time on these models. Another session can differ by up to 30% for a single model.
 
 | Model | blood-tla | TLC | Times as fast |
 |---|---:|---:|---:|
