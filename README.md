@@ -89,16 +89,19 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 - A `Print` in a constant definition of an instance can come in another order, or fewer times, before the search begins.
 - `Print` can write a range as a set: `{0, 1}` where TLC writes `0..1`.
 - `[f EXCEPT ![m] = e]` with a model value `m` outside the domain is refused as unsupported when what the config names can make both a record, a tuple or a function on `a..b`, and another function, because TLC treats the two differently.
-- Many error messages use other words. With `-tool` they have TLC's code, but not its list of nested expressions.
+- Many error messages use other words. With `-tool` they have TLC's code, but not its list of nested expressions. Errors in arithmetic and in bags have the general code 1000 there.
 
 [docs/engine.md](docs/engine.md) lists the known cases.
 
 ## How it is tested
 
-TLC is the reference for all checks. For version 0.3.0:
+TLC is the reference for all checks. For version 0.3.0, with TLC's build of 31 December 2026:
 
 - 3,933 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
 - The 25 models of tlabench and 66 variants of them agree with TLC. Some variants break a property on purpose.
+
+These larger runs are from version 0.2.0:
+
 - In 1,800 random specs of this project's generators, run against TLC, no verdict was wrong. One spec was refused as unsupported.
 - Of 5,898 specs of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening), 5,895 give TLC's answer. The other three give the same error with another exit status, count or printed line.
 - 4,000 random modules are accepted or refused as TLC's own parser does it.
