@@ -82,14 +82,14 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 
 ## Where it differs from TLC
 
-- blood-tla follows TLC's newest build. Since 27 December 2026 TLC refuses `a \div b` for a negative `b`, where older builds give a number, and rounds a negative `a` down also in a spec that extends only `Naturals`. Since 24 December `BagIn(e, B)` is `e \in DOMAIN B`, whatever the count of `e` is.
+- blood-tla follows TLC's newest build. Since 27 December 2026 TLC refuses `a \div b` for a negative `b`, where older builds mostly give a number, and rounds a negative `a` down also in a spec that extends only `Naturals`. Since 24 December `BagIn(e, B)` asks only whether `e` is in the domain of `B`, whatever its count is.
 - TLC stops when it has to list a set of more than 1,000,000 elements. blood-tla goes on.
 - After an evaluation error the exit status or the printed counts can differ, because TLC works out some parts again.
 - The counterexample for a temporal property can be another one than TLC's.
 - A `Print` in a constant definition of an instance can come in another order, or fewer times, before the search begins.
 - `Print` can write a range as a set: `{0, 1}` where TLC writes `0..1`.
 - `[f EXCEPT ![m] = e]` with a model value `m` outside the domain is refused as unsupported when what the config names can make both a record, a tuple or a function on `a..b`, and another function, because TLC treats the two differently.
-- Many error messages use other words. With `-tool` they have TLC's code, but not its list of nested expressions. Errors in arithmetic and in bags have the general code 1000 there.
+- Many error messages use other words. With `-tool` they have TLC's code, but not its list of nested expressions. Some errors in bags have the general code 1000 there.
 
 [docs/engine.md](docs/engine.md) lists the known cases.
 
@@ -97,7 +97,7 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 
 TLC is the reference for all checks. For version 0.3.0, with TLC's build of 31 December 2026:
 
-- 3,933 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
+- 3,938 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
 - The 25 models of tlabench and 66 variants of them agree with TLC. Some variants break a property on purpose.
 
 These larger runs are from version 0.2.0:

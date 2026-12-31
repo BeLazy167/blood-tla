@@ -1322,7 +1322,7 @@ fn error_start() -> i64 {
         FAILING = FAILING + 1;
         if FAILING == 1 { OUT_BEFORE = mem.out_len(); }
         if FAILING > 1 { ch(10); }
-        mem.message(if value.ASSERTING { 2132 } else if WORK == W_ASSUME { 2105 } else if WORK == W_INVARIANT && LEVEL > 0 { 2111 } else if WORK == W_STEP { 2113 } else { 1000 }, 1);
+        mem.message(if value.ASSERTING { 2132 } else if WORK == W_ASSUME { 2105 } else if WORK == W_INVARIANT && LEVEL > 0 { 2111 } else if WORK == W_STEP { 2113 } else if WORK == W_STATE && LEVEL > 0 && value.SAID_CODE != 0 { value.SAID_CODE } else { 1000 }, 1);
         value.ASSERTING = false;
         TEXT_AT = mem.out_len();
         if WORK == W_ASSUME && WHICH != 0 { say("Evaluating assumption "); resolve.say_place(WHICH); say(" failed.\n"); }

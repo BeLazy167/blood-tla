@@ -110,6 +110,10 @@ pub fn within(c: i64) -> i64 {
     }
 }
 
+static mut NEXT_CODE: i64 = 0;
+pub static mut SAID_CODE: i64 = 0;  // TLC's code for the error that is being written, or 0 when it has none of its own
+// Gives the next error this code. An error that TLC catches and wraps has the general one.
+pub fn coded(code: i64) { @unsafe { NEXT_CODE = code; } }
 pub static mut ASSERTING: bool = false;     // the error that is about to be written comes from Assert
 pub static mut FAIL_HOOK: fn() -> i64 = no_hook;
 pub static mut FAIL_CLASS: i64 = 0;
@@ -133,6 +137,8 @@ pub fn end_leaves(leave: fn() -> i64) { @unsafe { FAIL_START = no_hook; FAIL_HOO
 pub fn failing() {
     @unsafe {
         mem.hold();
+        SAID_CODE = if WITHIN == C_VALUE || WITHIN == C_FILTER { 0 } else { NEXT_CODE };
+        NEXT_CODE = 0;
         SAID_AT = mem.out_len();
         let f: fn() -> i64 = FAIL_START;
         f();
@@ -1340,7 +1346,7 @@ pub fn member(v: i64, s: i64) -> bool {
         return force(s) == TRUE;
     }
     if k == RANGE && elem(s, 0) > elem(s, 1) { return false; }
-    if kv == MODEL { return if typed(v) == 0 { false } else { not_in(v, s, "the typed model value", E_SPEC) }; }
+    if kv == MODEL && k != POWER && k != UNIONS { return if typed(v) == 0 { false } else { not_in(v, s, "the typed model value", E_SPEC) }; }
     if k == RANGE {
         if kv != INT { return not_in(v, s, "the value", E_SPEC); }
         return v >= elem(s, 0) && v <= elem(s, 1);
