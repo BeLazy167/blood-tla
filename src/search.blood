@@ -221,7 +221,7 @@ fn read_config() {
         let mut i: i64 = 1;
         while i < cnt(INVARIANTS) {
             if resolve.level(at(INVARIANTS, i)) > 1 {
-                mem.message(2146, 1); say("The invariant "); say_name(at(INVARIANTS, i - 1)); say(" is not a state predicate (one with no primes or temporal operators).\n");
+                mem.message(2146, 1); say("The invariant "); say_name(at(INVARIANTS, i - 1)); say(" is not a state predicate (one with no primes or temporal operators).\nTo check a temporal formula, use PROPERTY "); say_name(at(INVARIANTS, i - 1)); say(" instead.\n");
                 quit(76);
             }
             i = i + 2;

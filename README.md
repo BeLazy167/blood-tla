@@ -9,7 +9,7 @@ On the 25 models of [tlabench](https://github.com/BeLazy167/tlabench) it gives T
 Download the program for Linux on x86-64 from the [releases](https://github.com/BeLazy167/blood-tla/releases). It is one static file and needs no libraries.
 
 ```bash
-curl -fsSLO https://github.com/BeLazy167/blood-tla/releases/download/v0.2.0/blood-tla-linux-x64.tar.gz
+curl -fsSLO https://github.com/BeLazy167/blood-tla/releases/download/v0.3.0/blood-tla-linux-x64.tar.gz
 tar xzf blood-tla-linux-x64.tar.gz
 ./blood-tla -config Spec.cfg Spec.tla
 ```
@@ -82,6 +82,7 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 
 ## Where it differs from TLC
 
+- blood-tla follows TLC's newest build. Since 27 December 2026 TLC refuses `a \div b` for a negative `b`, where older builds give a number, and rounds a negative `a` down also in a spec that extends only `Naturals`. Since 24 December `BagIn(e, B)` is `e \in DOMAIN B`, whatever the count of `e` is.
 - TLC stops when it has to list a set of more than 1,000,000 elements. blood-tla goes on.
 - After an evaluation error the exit status or the printed counts can differ, because TLC works out some parts again.
 - The counterexample for a temporal property can be another one than TLC's.
@@ -94,9 +95,9 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 
 ## How it is tested
 
-TLC is the reference for all checks. For version 0.2.0:
+TLC is the reference for all checks. For version 0.3.0:
 
-- 3,926 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
+- 3,933 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
 - The 25 models of tlabench and 66 variants of them agree with TLC. Some variants break a property on purpose.
 - In 1,800 random specs of this project's generators, run against TLC, no verdict was wrong. One spec was refused as unsupported.
 - Of 5,898 specs of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening), 5,895 give TLC's answer. The other three give the same error with another exit status, count or printed line.

@@ -2197,7 +2197,7 @@ fn arithmetic(p: i64, x: i64, y: i64) -> i64 {
     }
     if p == resolve.P_RANGE { return new(RANGE, a, b, 0, 0); }
     if p == resolve.P_MOD || p == resolve.P_DIV {
-        if bh < 1 && p == resolve.P_MOD { return ask(Q_DIVISOR); }
+        if bh < 1 { return ask(Q_DIVISOR); }
         if bl == bh && bl > 0 { return divided(p, a, bl); }
     }
     // Each by itself first, because two full ranges give 2^64 pairs.

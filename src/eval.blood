@@ -1821,8 +1821,9 @@ fn arithmetic(p: i64, x: i64, y: i64) -> i64 {
     }
     if p == resolve.P_DIV {
         if b == 0 { return fail("The second argument of \\div is 0.", E_VALUE); }
+        if b < 0 { return fail_with("The second argument of \\div should be a positive number, but instead it is:\n", y, "", E_VALUE); }
         let q: i64 = a / b;
-        return fits(if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }, a, s, b);
+        return int(if a < 0 && a % b != 0 { q - 1 } else { q });
     }
     if b < 0 { return fail_with("The second argument of ^ should be a natural number, but instead it is:\n", y, "", E_VALUE); }
     if a == 0 && b == 0 { return fail("0^0 is undefined.", E_VALUE); }
@@ -2140,11 +2141,14 @@ fn bag_operator(p: i64, args: i64, e: i64) -> i64 {
         return function(t);
     }
     let b: i64 = eval(item(args, 1), e);
-    if p == resolve.P_BAGIN || p == resolve.P_COPIESIN {
-        let f: i64 = bag(b, if p == resolve.P_BAGIN { "BagIn" } else { "CopiesIn" });
+    if p == resolve.P_BAGIN {
+        if !is_fcn(b) { return fail_with("The second argument of BagIn should be a function with a finite domain, but instead it is:\n", b, "", E_VALUE); }
+        return bool_of(place_in(whole(b), a) >= 0);
+    }
+    if p == resolve.P_COPIESIN {
+        let f: i64 = bag(b, "CopiesIn");
         let i: i64 = place_in(f, a);
-        let c: i64 = if i < 0 { 0 } else { count_in(f, i, "BagIn or CopiesIn", E_VALUE) };
-        return if p == resolve.P_BAGIN { bool_of(c > 0) } else { int(c) };
+        return int(if i < 0 { 0 } else { count_in(f, i, "CopiesIn", E_VALUE) });
     }
     if p == resolve.P_BAGCUP {
         if !is_bag(a) || !is_bag(b) { return fail_with("An argument of (+) should be a bag, but instead it is:\n", if is_bag(a) { b } else { a }, "", E_VALUE); }
