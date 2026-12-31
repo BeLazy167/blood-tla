@@ -90,7 +90,7 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 - `Print` can write a range as a set: `{0, 1}` where TLC writes `0..1`.
 - `[f EXCEPT ![m] = e]` with a model value `m` outside the domain is refused as unsupported when what the config names can make both a record, a tuple or a function on `a..b`, and another function, because TLC treats the two differently.
 - Many error messages use other words. With `-tool` most have TLC's code, and some have the general code 1000 instead. TLC's list of nested expressions is missing.
-- A variable whose value is `SUBSET S` holds the listed set. `m \in x` for a model value `m` is then FALSE, where TLC ends with an error.
+- A variable whose value is `SUBSET S` holds the listed set. `m \in x` for an untyped model value `m` is then FALSE, where TLC ends with an error.
 
 [docs/engine.md](docs/engine.md) lists the known cases.
 
@@ -100,12 +100,13 @@ TLC is the reference for all checks. For version 0.3.0, with TLC's build of 31 D
 
 - 3,938 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
 - The 25 models of tlabench and 66 variants of them agree with TLC. Some variants break a property on purpose.
+- Of 1,968 specs of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening) and 1,600 random specs of this project's generators, two give the same error with another exit status, and one is refused as unsupported. The others agree with TLC.
+- Of 4,000 random modules, 3,998 are accepted or refused as TLC's own parser does it. The other two are invalid, and only TLC's parser accepts them.
 
 These larger runs are from version 0.2.0:
 
 - In 1,800 random specs of this project's generators, run against TLC, no verdict was wrong. One spec was refused as unsupported.
 - Of 5,898 specs of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening), 5,895 give TLC's answer. The other three give the same error with another exit status, count or printed line.
-- 4,000 random modules are accepted or refused as TLC's own parser does it.
 - The tests notice all 642 mistakes that were planted in the compiler on purpose.
 
 This does not prove the checker correct. Reviews found wrong answers in earlier versions that thousands of passing specs had not shown. If a result matters, run TLC as well. If the two disagree, please open an issue with the spec.
