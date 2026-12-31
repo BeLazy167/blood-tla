@@ -2068,7 +2068,9 @@ fn count_in(f: i64, i: i64, what: &str, class: i64) -> i64 {
     if kind_of(result(f, i)) == INT { return load(result(f, i)); }
     if class == E_VALUE { value.coded(2169); }
     failing();
-    say("Attempted to apply "); say(what); say(" to a value that is not a bag:\n"); show_wide(f);
+    if class == E_VALUE { say("The second argument of "); say(what); say(" should be a bag, but instead it is:\n"); }
+    else { say("Attempted to apply "); say(what); say(" to a value that is not a bag:\n"); }
+    show_wide(f);
     failed(class)
 }
 
@@ -2127,7 +2129,7 @@ fn bag_operator(p: i64, args: i64, e: i64) -> i64 {
     }
     if p == resolve.P_BAGCARD {
         let f: i64 = bag(a, "BagCardinality");
-        if !is_bag(f) { value.coded(2176); return fail_with("Attempted to apply BagCardinality to a value that is not a bag:\n", f, "", E_VALUE); }
+        if !is_bag(f) { value.coded(2176); return fail_with("Applying BagCardinality to the following value,\nwhich is not a bag:\n", f, "", E_VALUE); }
         let mut c: i64 = 0;
         let mut i: i64 = 0;
         while i < length(f) { c = load(fits(c + load(result(f, i)), c, "+", load(result(f, i)))); i = i + 1; }

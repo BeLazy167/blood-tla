@@ -1357,7 +1357,7 @@ pub fn member(v: i64, s: i64) -> bool {
         return load(s) == 1 || v >= 0;
     }
     if k == UNIONS {
-        let t: i64 = elements(elem(s, 0), "set of UNION");
+        let t: i64 = if size(s) == 2 { elem(s, 1) } else { elements(elem(s, 0), "set of UNION") };
         let mut i: i64 = 0;
         while i < size(t) {
             if member(v, elem(t, i)) { return true; }
