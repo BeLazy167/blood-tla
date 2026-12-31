@@ -89,7 +89,8 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 - A `Print` in a constant definition of an instance can come in another order, or fewer times, before the search begins.
 - `Print` can write a range as a set: `{0, 1}` where TLC writes `0..1`.
 - `[f EXCEPT ![m] = e]` with a model value `m` outside the domain is refused as unsupported when what the config names can make both a record, a tuple or a function on `a..b`, and another function, because TLC treats the two differently.
-- Many error messages use other words. With `-tool` they have TLC's code, but not its list of nested expressions. Some errors in bags have the general code 1000 there.
+- Many error messages use other words. With `-tool` most have TLC's code, and some have the general code 1000 instead. TLC's list of nested expressions is missing.
+- A variable whose value is `SUBSET S` holds the listed set. `m \in x` for a model value `m` is then FALSE, where TLC ends with an error.
 
 [docs/engine.md](docs/engine.md) lists the known cases.
 
