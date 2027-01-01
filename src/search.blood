@@ -1386,7 +1386,8 @@ fn error_end() -> i64 {
             mem.out_cut(OUT_BEFORE);
             FAILING = 0;
             eval.abandon(STACK_BEFORE);
-            CODE = if class == value.E_ASSERT { 14 } else { 255 };
+            mem.hold_again(HOLDS_BEFORE);
+            CODE = if class == value.E_ASSERT { 14 } else if class == value.E_VALUE || class == value.E_DEEP { 255 } else { 75 };
             WITH_DEGREES = 0;
             end_of_trace();
         }
