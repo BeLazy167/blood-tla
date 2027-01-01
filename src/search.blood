@@ -67,7 +67,6 @@ pub const W_STEP: i64 = 11;     // a property of the step
 pub const W_LIVE: i64 = 12;     // a part of a property of whole behaviours
 const W_SECOND: i64 = 13;   // the same after another error in the same state
 const W_SHOWN: i64 = 14;    // whether the last state of a trace has a key
-const W_AGAIN: i64 = 15;    // the last step is run once more after an error in an invariant
 const W_CONSTANT: i64 = 7;  // a definition, to see whether it has a value without any state
 pub static mut WORK: i64 = 0;
 static mut WHICH: i64 = 0;  // the assumption or the name of the invariant
@@ -1045,8 +1044,13 @@ fn uses(n: i64, what: i64, operator: i64, met: i64) -> bool {
     while resolve.part(n, i) != -1 { if uses(resolve.part(n, i), what, operator, met) { return true; } i = i + 1; }
     false
 }
-// Before the search starts again although a report had begun.
-pub fn no_report() { @unsafe { LOOPING = false; FAILED = 0; FAILING = 0; ERROR_MORE = false; ERROR_CODE = 0; AGAIN = 0; } }
+// Before the search starts again although a report had begun. A later successor can have it start again while the trace is written.
+pub fn no_report() {
+    @unsafe {
+        LOOPING = false; FAILED = 0; FAILING = 0; ERROR_MORE = false; ERROR_CODE = 0; AGAIN = 0;
+        PATH = 0; EXTRA = 0; AFTER = 0; SHOWN = 0; AHEAD = 0; FINDING = false; NO_KEY = false;
+    }
+}
 
 // The trace being printed: its states, last first, one further state or 0, how many of them are done.
 static mut PATH: i64 = 0;
@@ -1130,6 +1134,8 @@ static mut FINDING: bool = false;       // the states of the trace are found by 
 fn run_step(i: i64) {
     @unsafe {
         copy(on_path(i), GOAL);
+        // An error before this one may have left its place here, and the class of the next one depends on it.
+        value.WITHIN = 0;
         eval.no_part();
         MATCHED = 0;
         BY_KEY = FINDING && i < cnt(PATH);
@@ -1174,8 +1180,11 @@ fn show_found(i: i64, after: i64) {
     }
 }
 // An error after the last state was found, in a later successor by the same action: TLC keeps the state and says nothing of the error.
-fn found_all_the_same() {
+fn found_all_the_same(class: i64) {
     @unsafe {
+        // After an error in an invariant TLC runs the step once more to say where it was. This action fails there before its successors
+        // are looked at, and that error gives the status.
+        if CODE == 76 { CODE = if class == value.E_ASSERT { 14 } else if class == value.E_VALUE { 255 } else { 75 }; WITH_DEGREES = 0; }
         mem.out_cut(OUT_BEFORE);
         mem.hold_again(HOLDS_BEFORE);
         FAILING = 0;
@@ -1214,32 +1223,11 @@ fn show_steps() {
             show_steps();
         }
         if LOOPING { show_loop(); say_live_end(); }
-        if CODE == 76 { run_again(); }
-    }
-    end_of_trace();
-}
-fn end_of_trace() {
-    @unsafe {
         show_counts();
         if WITH_DEGREES == 1 { count_degree(); show_degrees(); }
         quit(CODE);
     }
 }
-// After an error in an invariant TLC runs the whole next-state formula once more, to say where the error was. That prints again, and
-// another error there gives the exit status.
-fn run_again() {
-    @unsafe {
-        WORK = W_AGAIN;
-        LEVEL = 1;
-        eval.EMIT = nothing_to_do;
-        eval.no_part();
-        copy(working_row(HEAD), ROW);
-        clear(NEXT);
-        eval.look_at(ROW, NEXT, 0);
-        eval.run(ACTION, 0);
-    }
-}
-fn nothing_to_do() -> i64 { 0 }
 
 static mut AGAIN: i64 = 0;      // 1 while the steps, 2 while the ALIAS of every state is worked out once more
 
@@ -1382,15 +1370,6 @@ fn error_end() -> i64 {
         // TLC does not get over a set that it cannot put in order here.
         if work == W_ALIAS && (FAILED == W_ARRIVE || value.UNORDERED == 1) { ch(10); show_counts(); quit(CODE); }
         if work == W_ALIAS { alias_failed(); }
-        if work == W_AGAIN {
-            mem.out_cut(OUT_BEFORE);
-            FAILING = 0;
-            eval.abandon(STACK_BEFORE);
-            mem.hold_again(HOLDS_BEFORE);
-            CODE = if class == value.E_ASSERT { 14 } else if class == value.E_VALUE || class == value.E_DEEP { 255 } else { 75 };
-            WITH_DEGREES = 0;
-            end_of_trace();
-        }
         if work == W_SECOND { mem.out_cut(OUT_BEFORE); FAILING = 0; end_with_trace(ERROR_MORE, if made_here { ERROR_CODE } else if FAILED == W_STEP { 13 } else if FAILED == W_INVARIANT { 76 } else { 255 }, false); }
         if work == W_SHOWN { mem.out_cut(OUT_BEFORE); FAILING = 0; eval.abandon(STACK_BEFORE); end_with_trace(false, CODE, WITH_DEGREES == 1); }
         if work == W_ARRIVE && VIEW != 0 && !sym.ON && value.UNORDERED == 0 {
@@ -1410,7 +1389,7 @@ fn error_end() -> i64 {
             no_value(at(resolve.CONSTANTS, TRIED - 1));
             go_through_constants();
         }
-        if work == W_TRACE && MATCHED == 1 && LEVEL > 0 && SHOWN > cnt(PATH) && class != value.E_DEEP && class != value.E_UNSUPPORTED { found_all_the_same(); }
+        if work == W_TRACE && MATCHED == 1 && LEVEL > 0 && SHOWN > cnt(PATH) && class != value.E_DEEP && class != value.E_UNSUPPORTED { found_all_the_same(class); }
         ch(10);
         // An error while an error is printed ends the output there.
         if FAILING > 1 { quit(75); }

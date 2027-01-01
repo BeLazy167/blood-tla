@@ -98,7 +98,7 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 
 TLC is the reference for all checks. For version 0.3.0, with TLC's build of 31 December 2026:
 
-- 3,964 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
+- 3,959 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
 - The 25 models of tlabench and 66 variants of them agree with TLC. Some variants break a property on purpose.
 - Of 1,968 specs of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening) and 1,600 random specs of this project's generators, two give the same error with another exit status, and one is refused as unsupported. The others agree with TLC.
 - 4,000 random modules are accepted or refused as TLC's own parser does it.
