@@ -67,6 +67,7 @@ pub const W_STEP: i64 = 11;     // a property of the step
 pub const W_LIVE: i64 = 12;     // a part of a property of whole behaviours
 const W_SECOND: i64 = 13;   // the same after another error in the same state
 const W_SHOWN: i64 = 14;    // whether the last state of a trace has a key
+const W_AGAIN: i64 = 15;    // the last step is run once more after an error in an invariant
 const W_CONSTANT: i64 = 7;  // a definition, to see whether it has a value without any state
 pub static mut WORK: i64 = 0;
 static mut WHICH: i64 = 0;  // the assumption or the name of the invariant
@@ -976,8 +977,8 @@ fn lost_state(which: i64) {
     quit(1);
 }
 
-// While a trace is printed: finds the state in GOAL. TLC works out all successors of its action first, so a
-// later one can still fail.
+// While a trace is printed: finds the state in GOAL. TLC works out all successors of its action all the same, so a
+// later one can still print something or fail.
 fn matches() -> i64 {
     @unsafe {
         if MATCHED == 1 { return 0; }
@@ -1156,8 +1157,33 @@ fn run_step(i: i64) {
             eval.look_at(ROW, NEXT, 0);
             eval.run_parts(ACTION, 0);
         }
-        if MATCHED == 1 && cnt(WRITTEN) == i { let w: i64 = grab(VARS + 1); copy(PLAIN, w); add(WRITTEN, w); }
+        written(i);
     }
+}
+fn written(i: i64) { @unsafe { if MATCHED == 1 && cnt(WRITTEN) == i { let w: i64 = grab(VARS + 1); copy(PLAIN, w); add(WRITTEN, w); } } }
+
+// Shows the i-th state after run_step. after is the state that follows it, for an ALIAS.
+fn show_found(i: i64, after: i64) {
+    @unsafe {
+        if MATCHED == 0 && BY_KEY { lost_state(4); }
+        if MATCHED == 0 { copy(GOAL, PLAIN); }
+        copy(PLAIN, NEXT);
+        if AGAIN == 1 { return; }
+        show_state(NEXT, after);
+        ch(10);
+    }
+}
+// An error after the last state was found, in a later successor by the same action: TLC keeps the state and says nothing of the error.
+fn found_all_the_same() {
+    @unsafe {
+        mem.out_cut(OUT_BEFORE);
+        mem.hold_again(HOLDS_BEFORE);
+        FAILING = 0;
+        eval.abandon(STACK_BEFORE);
+        written(SHOWN - 1);
+        show_found(SHOWN - 1, if AFTER != 0 { AFTER } else { NEXT });
+    }
+    show_steps();
 }
 
 // Each step runs again, which finds its action and the values as the spec writes them.
@@ -1179,12 +1205,7 @@ fn show_steps() {
                 if MATCHED == 1 { after = at(WRITTEN, i + 1); }
             }
             run_step(i);
-            if MATCHED == 0 && BY_KEY { lost_state(4); }
-            if MATCHED == 0 { copy(GOAL, PLAIN); }
-            copy(PLAIN, NEXT);
-            if AGAIN == 1 { continue; }
-            show_state(NEXT, after);
-            ch(10);
+            show_found(i, after);
         }
         // TLC makes the trace a second time for its counterexample, which shows only what the specification prints.
         if AGAIN < (if ALIAS == 0 { 1 } else { 2 }) && eval.PRINTED == 1 && (CODE == 11 || CODE == 12 || CODE == 13 && !LOOPING && FAILED == 0) {
@@ -1193,11 +1214,32 @@ fn show_steps() {
             show_steps();
         }
         if LOOPING { show_loop(); say_live_end(); }
+        if CODE == 76 { run_again(); }
+    }
+    end_of_trace();
+}
+fn end_of_trace() {
+    @unsafe {
         show_counts();
         if WITH_DEGREES == 1 { count_degree(); show_degrees(); }
         quit(CODE);
     }
 }
+// After an error in an invariant TLC runs the whole next-state formula once more, to say where the error was. That prints again, and
+// another error there gives the exit status.
+fn run_again() {
+    @unsafe {
+        WORK = W_AGAIN;
+        LEVEL = 1;
+        eval.EMIT = nothing_to_do;
+        eval.no_part();
+        copy(working_row(HEAD), ROW);
+        clear(NEXT);
+        eval.look_at(ROW, NEXT, 0);
+        eval.run(ACTION, 0);
+    }
+}
+fn nothing_to_do() -> i64 { 0 }
 
 static mut AGAIN: i64 = 0;      // 1 while the steps, 2 while the ALIAS of every state is worked out once more
 
@@ -1340,6 +1382,14 @@ fn error_end() -> i64 {
         // TLC does not get over a set that it cannot put in order here.
         if work == W_ALIAS && (FAILED == W_ARRIVE || value.UNORDERED == 1) { ch(10); show_counts(); quit(CODE); }
         if work == W_ALIAS { alias_failed(); }
+        if work == W_AGAIN {
+            mem.out_cut(OUT_BEFORE);
+            FAILING = 0;
+            eval.abandon(STACK_BEFORE);
+            CODE = if class == value.E_ASSERT { 14 } else { 255 };
+            WITH_DEGREES = 0;
+            end_of_trace();
+        }
         if work == W_SECOND { mem.out_cut(OUT_BEFORE); FAILING = 0; end_with_trace(ERROR_MORE, if made_here { ERROR_CODE } else if FAILED == W_STEP { 13 } else if FAILED == W_INVARIANT { 76 } else { 255 }, false); }
         if work == W_SHOWN { mem.out_cut(OUT_BEFORE); FAILING = 0; eval.abandon(STACK_BEFORE); end_with_trace(false, CODE, WITH_DEGREES == 1); }
         if work == W_ARRIVE && VIEW != 0 && !sym.ON && value.UNORDERED == 0 {
@@ -1359,6 +1409,7 @@ fn error_end() -> i64 {
             no_value(at(resolve.CONSTANTS, TRIED - 1));
             go_through_constants();
         }
+        if work == W_TRACE && MATCHED == 1 && LEVEL > 0 && SHOWN > cnt(PATH) && class != value.E_DEEP && class != value.E_UNSUPPORTED { found_all_the_same(); }
         ch(10);
         // An error while an error is printed ends the output there.
         if FAILING > 1 { quit(75); }
