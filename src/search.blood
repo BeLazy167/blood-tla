@@ -1182,9 +1182,9 @@ fn show_found(i: i64, after: i64) {
 // An error after the last state was found, in a later successor by the same action: TLC keeps the state and says nothing of the error.
 fn found_all_the_same(class: i64) {
     @unsafe {
-        // After an error in an invariant TLC runs the step once more to say where it was. This action fails there before its successors
-        // are looked at, and that error gives the status.
-        if CODE == 76 { CODE = if class == value.E_ASSERT { 14 } else if class == value.E_VALUE { 255 } else { 75 }; WITH_DEGREES = 0; }
+        // After an error in an invariant, a constraint or a property TLC runs the step once more to say where it was. This action fails
+        // there before its successors are looked at, and that error gives the status.
+        if FAILED != 0 { CODE = if class == value.E_ASSERT { 14 } else if class == value.E_VALUE { 255 } else { 75 }; WITH_DEGREES = 0; }
         mem.out_cut(OUT_BEFORE);
         mem.hold_again(HOLDS_BEFORE);
         FAILING = 0;
