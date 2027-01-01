@@ -9,7 +9,7 @@ On the 25 models of [tlabench](https://github.com/BeLazy167/tlabench) it gives T
 Download the program for Linux on x86-64 from the [releases](https://github.com/BeLazy167/blood-tla/releases). It is one static file and needs no libraries.
 
 ```bash
-curl -fsSLO https://github.com/BeLazy167/blood-tla/releases/download/v0.2.0/blood-tla-linux-x64.tar.gz
+curl -fsSLO https://github.com/BeLazy167/blood-tla/releases/download/v0.3.0/blood-tla-linux-x64.tar.gz
 tar xzf blood-tla-linux-x64.tar.gz
 ./blood-tla -config Spec.cfg Spec.tla
 ```
@@ -82,25 +82,31 @@ MultiPaxosSmall is the slowest of the 25 compared with TLC.
 
 ## Where it differs from TLC
 
+- blood-tla follows TLC's newest build. Since 27 December 2026 TLC refuses `a \div b` for a negative `b`, where older builds mostly give a number, and rounds a negative `a` down also in a spec that extends only `Naturals`. Since 24 December `BagIn(e, B)` asks only whether `e` is in the domain of `B`, whatever its count is.
 - TLC stops when it has to list a set of more than 1,000,000 elements. blood-tla goes on.
 - After an evaluation error the exit status or the printed counts can differ, because TLC works out some parts again.
 - The counterexample for a temporal property can be another one than TLC's.
 - A `Print` in a constant definition of an instance can come in another order, or fewer times, before the search begins.
 - `Print` can write a range as a set: `{0, 1}` where TLC writes `0..1`.
 - `[f EXCEPT ![m] = e]` with a model value `m` outside the domain is refused as unsupported when what the config names can make both a record, a tuple or a function on `a..b`, and another function, because TLC treats the two differently.
-- Many error messages use other words. With `-tool` they have TLC's code, but not its list of nested expressions.
+- Many error messages use other words. With `-tool` most have TLC's code, and some have the general code 1000 instead. TLC's list of nested expressions is missing.
+- A variable whose value is `SUBSET S` holds the listed set. `m \in x` for an untyped model value `m` is then FALSE, where TLC ends with an error.
 
 [docs/engine.md](docs/engine.md) lists the known cases.
 
 ## How it is tested
 
-TLC is the reference for all checks. For version 0.2.0:
+TLC is the reference for all checks. For version 0.3.0, with TLC's build of 31 December 2026:
 
-- 3,926 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
+- 3,995 small specs, each for one rule of TLC, give TLC's verdict, exit status and counts.
 - The 25 models of tlabench and 66 variants of them agree with TLC. Some variants break a property on purpose.
+- Of 1,968 specs of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening) and 1,600 random specs of this project's generators, two give the same error with another exit status, and one is refused as unsupported. The others agree with TLC.
+- 4,000 random modules are accepted or refused as TLC's own parser does it.
+
+These larger runs are from version 0.2.0:
+
 - In 1,800 random specs of this project's generators, run against TLC, no verdict was wrong. One spec was refused as unsupported.
 - Of 5,898 specs of [FuzzTLA](https://github.com/tlaplus/model-checker-hardening), 5,895 give TLC's answer. The other three give the same error with another exit status, count or printed line.
-- 4,000 random modules are accepted or refused as TLC's own parser does it.
 - The tests notice all 642 mistakes that were planted in the compiler on purpose.
 
 This does not prove the checker correct. Reviews found wrong answers in earlier versions that thousands of passing specs had not shown. If a result matters, run TLC as well. If the two disagree, please open an issue with the spec.

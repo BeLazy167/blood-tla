@@ -221,7 +221,7 @@ fn read_config() {
         let mut i: i64 = 1;
         while i < cnt(INVARIANTS) {
             if resolve.level(at(INVARIANTS, i)) > 1 {
-                mem.message(2146, 1); say("The invariant "); say_name(at(INVARIANTS, i - 1)); say(" is not a state predicate (one with no primes or temporal operators).\n");
+                mem.message(2146, 1); say("The invariant "); say_name(at(INVARIANTS, i - 1)); say(" is not a state predicate (one with no primes or temporal operators).\nTo check a temporal formula, use PROPERTY "); say_name(at(INVARIANTS, i - 1)); say(" instead.\n");
                 quit(76);
             }
             i = i + 2;
@@ -976,8 +976,8 @@ fn lost_state(which: i64) {
     quit(1);
 }
 
-// While a trace is printed: finds the state in GOAL. TLC works out all successors of its action first, so a
-// later one can still fail.
+// While a trace is printed: finds the state in GOAL. TLC works out all successors of its action all the same, so a
+// later one can still print something or fail.
 fn matches() -> i64 {
     @unsafe {
         if MATCHED == 1 { return 0; }
@@ -1044,8 +1044,13 @@ fn uses(n: i64, what: i64, operator: i64, met: i64) -> bool {
     while resolve.part(n, i) != -1 { if uses(resolve.part(n, i), what, operator, met) { return true; } i = i + 1; }
     false
 }
-// Before the search starts again although a report had begun.
-pub fn no_report() { @unsafe { LOOPING = false; FAILED = 0; FAILING = 0; ERROR_MORE = false; ERROR_CODE = 0; AGAIN = 0; } }
+// Before the search starts again although a report had begun. A later successor can have it start again while the trace is written.
+pub fn no_report() {
+    @unsafe {
+        LOOPING = false; FAILED = 0; FAILING = 0; ERROR_MORE = false; ERROR_CODE = 0; AGAIN = 0;
+        PATH = 0; EXTRA = 0; AFTER = 0; SHOWN = 0; AHEAD = 0; FINDING = false; NO_KEY = false;
+    }
+}
 
 // The trace being printed: its states, last first, one further state or 0, how many of them are done.
 static mut PATH: i64 = 0;
@@ -1129,6 +1134,8 @@ static mut FINDING: bool = false;       // the states of the trace are found by 
 fn run_step(i: i64) {
     @unsafe {
         copy(on_path(i), GOAL);
+        // An error before this one may have left its place here, and the class of the next one depends on it.
+        value.WITHIN = 0;
         eval.no_part();
         MATCHED = 0;
         BY_KEY = FINDING && i < cnt(PATH);
@@ -1156,8 +1163,36 @@ fn run_step(i: i64) {
             eval.look_at(ROW, NEXT, 0);
             eval.run_parts(ACTION, 0);
         }
-        if MATCHED == 1 && cnt(WRITTEN) == i { let w: i64 = grab(VARS + 1); copy(PLAIN, w); add(WRITTEN, w); }
+        written(i);
     }
+}
+fn written(i: i64) { @unsafe { if MATCHED == 1 && cnt(WRITTEN) == i { let w: i64 = grab(VARS + 1); copy(PLAIN, w); add(WRITTEN, w); } } }
+
+// Shows the i-th state after run_step. after is the state that follows it, for an ALIAS.
+fn show_found(i: i64, after: i64) {
+    @unsafe {
+        if MATCHED == 0 && BY_KEY { lost_state(4); }
+        if MATCHED == 0 { copy(GOAL, PLAIN); }
+        copy(PLAIN, NEXT);
+        if AGAIN == 1 { return; }
+        show_state(NEXT, after);
+        ch(10);
+    }
+}
+// An error after the last state was found, in a later successor by the same action: TLC keeps the state and says nothing of the error.
+fn found_all_the_same(class: i64) {
+    @unsafe {
+        // After an error in an invariant, a constraint or a property TLC runs the step once more to say where it was. This action fails
+        // there before its successors are looked at, and that error gives the status.
+        if FAILED != 0 { CODE = if class == value.E_ASSERT { 14 } else if class == value.E_VALUE { 255 } else { 75 }; WITH_DEGREES = 0; }
+        mem.out_cut(OUT_BEFORE);
+        mem.hold_again(HOLDS_BEFORE);
+        FAILING = 0;
+        eval.abandon(STACK_BEFORE);
+        written(SHOWN - 1);
+        show_found(SHOWN - 1, if AFTER != 0 { AFTER } else { NEXT });
+    }
+    show_steps();
 }
 
 // Each step runs again, which finds its action and the values as the spec writes them.
@@ -1179,12 +1214,7 @@ fn show_steps() {
                 if MATCHED == 1 { after = at(WRITTEN, i + 1); }
             }
             run_step(i);
-            if MATCHED == 0 && BY_KEY { lost_state(4); }
-            if MATCHED == 0 { copy(GOAL, PLAIN); }
-            copy(PLAIN, NEXT);
-            if AGAIN == 1 { continue; }
-            show_state(NEXT, after);
-            ch(10);
+            show_found(i, after);
         }
         // TLC makes the trace a second time for its counterexample, which shows only what the specification prints.
         if AGAIN < (if ALIAS == 0 { 1 } else { 2 }) && eval.PRINTED == 1 && (CODE == 11 || CODE == 12 || CODE == 13 && !LOOPING && FAILED == 0) {
@@ -1322,7 +1352,7 @@ fn error_start() -> i64 {
         FAILING = FAILING + 1;
         if FAILING == 1 { OUT_BEFORE = mem.out_len(); }
         if FAILING > 1 { ch(10); }
-        mem.message(if value.ASSERTING { 2132 } else if WORK == W_ASSUME { 2105 } else if WORK == W_INVARIANT && LEVEL > 0 { 2111 } else if WORK == W_STEP { 2113 } else { 1000 }, 1);
+        mem.message(if value.ASSERTING { 2132 } else if WORK == W_ASSUME { 2105 } else if WORK == W_INVARIANT && LEVEL > 0 { 2111 } else if WORK == W_STEP { 2113 } else if WORK == W_STATE && LEVEL > 0 && value.SAID_CODE != 0 { value.SAID_CODE } else { 1000 }, 1);
         value.ASSERTING = false;
         TEXT_AT = mem.out_len();
         if WORK == W_ASSUME && WHICH != 0 { say("Evaluating assumption "); resolve.say_place(WHICH); say(" failed.\n"); }
@@ -1359,6 +1389,7 @@ fn error_end() -> i64 {
             no_value(at(resolve.CONSTANTS, TRIED - 1));
             go_through_constants();
         }
+        if work == W_TRACE && MATCHED == 1 && LEVEL > 0 && SHOWN > cnt(PATH) && class != value.E_DEEP && class != value.E_UNSUPPORTED { found_all_the_same(class); }
         ch(10);
         // An error while an error is printed ends the output there.
         if FAILING > 1 { quit(75); }

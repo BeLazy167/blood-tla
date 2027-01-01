@@ -1720,6 +1720,7 @@ fn in_bits(y: i64, set: i64) -> i64 {
 
 // The sets that a known UNION is made of. They may be too large to list, and stay as they are. 0 when they are unknown.
 fn sets_of_union(s: i64) -> i64 {
+    if size(s) == 2 { return elem(s, 1); }      // as TLC has them
     let t: i64 = elem(s, 0);
     if kind_of(t) == value.SET { return t; }
     let p: i64 = worked_out(t);
@@ -2197,7 +2198,7 @@ fn arithmetic(p: i64, x: i64, y: i64) -> i64 {
     }
     if p == resolve.P_RANGE { return new(RANGE, a, b, 0, 0); }
     if p == resolve.P_MOD || p == resolve.P_DIV {
-        if bh < 1 && p == resolve.P_MOD { return ask(Q_DIVISOR); }
+        if bh < 1 { return ask(Q_DIVISOR); }
         if bl == bh && bl > 0 { return divided(p, a, bl); }
     }
     // Each by itself first, because two full ranges give 2^64 pairs.

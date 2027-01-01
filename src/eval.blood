@@ -1792,6 +1792,7 @@ fn number_or(v: i64, which: &str, s: &str, class: i64) -> i64 {
 
 fn fits(x: i64, a: i64, s: &str, b: i64) -> i64 {
     if x >= -2147483648 && x <= 2147483647 { return int(x); }
+    value.coded(2178);
     failing();
     say("Overflow when computing "); num(a); say(s); num(b);
     failed(E_VALUE)
@@ -1815,17 +1816,18 @@ fn arithmetic(p: i64, x: i64, y: i64) -> i64 {
     if p == resolve.P_RANGE { return make2(RANGE, x, y); }
     if p == resolve.P_MUL { return fits(a * b, a, s, b); }
     if p == resolve.P_MOD {
-        if b <= 0 { return fail_with("The second argument of % should be a positive number, but instead it is:\n", y, "", E_VALUE); }
+        if b <= 0 { value.coded(2169); return fail_with("The second argument of % should be a positive number, but instead it is:\n", y, "", E_VALUE); }
         let r: i64 = a % b;
         return int(if r < 0 { r + b } else { r });
     }
     if p == resolve.P_DIV {
-        if b == 0 { return fail("The second argument of \\div is 0.", E_VALUE); }
+        if b == 0 { value.coded(2179); return fail("The second argument of \\div is 0.", E_VALUE); }
+        if b < 0 { value.coded(2169); return fail_with("The second argument of \\div should be a positive number, but instead it is:\n", y, "", E_VALUE); }
         let q: i64 = a / b;
-        return fits(if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }, a, s, b);
+        return int(if a < 0 && a % b != 0 { q - 1 } else { q });
     }
-    if b < 0 { return fail_with("The second argument of ^ should be a natural number, but instead it is:\n", y, "", E_VALUE); }
-    if a == 0 && b == 0 { return fail("0^0 is undefined.", E_VALUE); }
+    if b < 0 { value.coded(2169); return fail_with("The second argument of ^ should be a natural number, but instead it is:\n", y, "", E_VALUE); }
+    if a == 0 && b == 0 { value.coded(2180); return fail("0^0 is undefined.", E_VALUE); }
     if a == 0 || a == 1 { return int(if b == 0 { 1 } else { a }); }
     if a == -1 { return int(if b % 2 == 0 { 1 } else { -1 }); }
     let mut r: i64 = 1;
@@ -2064,8 +2066,11 @@ fn is_bag(v: i64) -> bool {
 
 fn count_in(f: i64, i: i64, what: &str, class: i64) -> i64 {
     if kind_of(result(f, i)) == INT { return load(result(f, i)); }
+    if class == E_VALUE { value.coded(2169); }
     failing();
-    say("Attempted to apply "); say(what); say(" to a value that is not a bag:\n"); show_wide(f);
+    if class == E_VALUE { say("The second argument of "); say(what); say(" should be a bag, but instead it is:\n"); }
+    else { say("Attempted to apply "); say(what); say(" to a value that is not a bag:\n"); }
+    show_wide(f);
     failed(class)
 }
 
@@ -2124,10 +2129,14 @@ fn bag_operator(p: i64, args: i64, e: i64) -> i64 {
     }
     if p == resolve.P_BAGCARD {
         let f: i64 = bag(a, "BagCardinality");
-        if !is_bag(f) { return fail_with("Attempted to apply BagCardinality to a value that is not a bag:\n", f, "", E_VALUE); }
         let mut c: i64 = 0;
         let mut i: i64 = 0;
-        while i < length(f) { c = load(fits(c + load(result(f, i)), c, "+", load(result(f, i)))); i = i + 1; }
+        while i < length(f) {
+            let n: i64 = result(f, i);
+            if kind_of(n) != INT || load(n) <= 0 { value.coded(2176); return fail_with("Applying BagCardinality to the following value,\nwhich is not a bag:\n", f, "", E_VALUE); }
+            c = load(fits(c + load(n), c, "+", load(n)));
+            i = i + 1;
+        }
         return int(c);
     }
     if p == resolve.P_BAGUNION {
@@ -2140,11 +2149,14 @@ fn bag_operator(p: i64, args: i64, e: i64) -> i64 {
         return function(t);
     }
     let b: i64 = eval(item(args, 1), e);
-    if p == resolve.P_BAGIN || p == resolve.P_COPIESIN {
-        let f: i64 = bag(b, if p == resolve.P_BAGIN { "BagIn" } else { "CopiesIn" });
+    if p == resolve.P_BAGIN {
+        if !is_fcn(b) { value.coded(2169); return fail_with("The second argument of BagIn should be a function with a finite domain, but instead it is:\n", b, "", E_VALUE); }
+        return bool_of(place_in(whole(b), a) >= 0);
+    }
+    if p == resolve.P_COPIESIN {
+        let f: i64 = bag(b, "CopiesIn");
         let i: i64 = place_in(f, a);
-        let c: i64 = if i < 0 { 0 } else { count_in(f, i, "BagIn or CopiesIn", E_VALUE) };
-        return if p == resolve.P_BAGIN { bool_of(c > 0) } else { int(c) };
+        return int(if i < 0 { 0 } else { count_in(f, i, "CopiesIn", E_VALUE) });
     }
     if p == resolve.P_BAGCUP {
         if !is_bag(a) || !is_bag(b) { return fail_with("An argument of (+) should be a bag, but instead it is:\n", if is_bag(a) { b } else { a }, "", E_VALUE); }

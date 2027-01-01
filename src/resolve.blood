@@ -1327,7 +1327,11 @@ fn as_meaning(s: i64, given: i64, outer: i64) -> i64 {
     st(d + F_BODY, if kind(x) == N_LAMBDA { na(x) } else { x });
     if n + own == 0 && @unsafe { HOLDER } == 0 { @unsafe { add(CONSTANTS, d); } }
     st(d + F_FRESH, fresh);
-    defined(d)
+    let e: i64 = defined(d);
+    // An operator of an instance with parameters comes as a LAMBDA. When it takes operators itself, it gets values all the same.
+    i = 0;
+    while i < own { if item(nb(x), 2 * i + 1) > 0 { st(e + 24, 2); } i = i + 1; }
+    e
 }
 
 fn named_instance(src: i64, exported: bool) -> i64 {

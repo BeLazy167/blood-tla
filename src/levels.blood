@@ -192,9 +192,13 @@ fn given(x: i64, o: i64, k: i64) -> i64 { let g: i64 = grab(3); let d: i64 = if 
 fn one_name(level: i64, k: i64) -> i64 { let d: i64 = data(level); st(d + PARAMS, also(0, k)); st(d + ALL, ld(d + PARAMS)); d }
 fn as_given(x: i64, e: i64) -> i64 {
     if kind(x) == N_LAMBDA {
-        let r: i64 = operator(nn(x), formals_of(nb(x), 0, nn(x)));
-        defined(r, of(na(x), e));
-        return given(ld(r + HAS), r, 0);
+        // SANY never marks a LAMBDA as part of a RECURSIVE section, so the second look at the section keeps what the first one found.
+        if nc(x) == 0 {
+            let r: i64 = operator(nn(x), formals_of(nb(x), 0, nn(x)));
+            defined(r, of(na(x), e));
+            st(x + 24, r);
+        }
+        return given(ld(nc(x) + HAS), nc(x), 0);
     }
     if kind(x) != R_OPER { return given(of(x, e), 0, 0); }
     if na(x) == R_PARAM { return given(one_name(0, formal(nb(x))), 0, formal(nb(x))); }

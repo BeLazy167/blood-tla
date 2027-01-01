@@ -1040,6 +1040,7 @@ TLC refuses a spec whose levels do not fit: 0 constant, 1 state, 2 action, 3 tem
 - **An instance translates these through its WITH** (`put_in`, SANY's `Subst`). `K!S` has the data of `S`. A limit on a name of the module goes to everything that the expression in the WITH depends on, whatever that expression looks like. In a module with a level of its own, a `CONSTANT` that is an argument of anything may be a constant only, and a `VARIABLE` a state.
 - **Only what is an argument of something is limited.** `S == c` limits nothing, `S == c + 1` does.
 - **Operators of one RECURSIVE section** share the highest level among them, also with those between them that do not use themselves.
+- **A `LAMBDA` is looked at once.** SANY never marks it as part of a RECURSIVE section, so the second look at the section keeps the level that the first one found, which may be too low (`level_recursive_lambda_temporal`).
 - **A module has what its context has.** `LOCAL` definitions of a module that it extends are looked at, but they are no part of it. An instance has no `LOCAL` definition either. A module inside another one is found from where it can be seen, because two modules may each have one with the same name.
 - **The RECURSIVE sections of an inner module are looked at twice**, once for the module around it. The second time SANY knows the levels of the `RECURSIVE` operators in a `LET`, so it refuses more there than in a module of its own.
 - **SANY forgets in places which names stand below a prime or `ENABLED`:** in a `LET`, after a label, and for an operator that is an argument. That matters where an operator is put in for a constant one.
@@ -1047,7 +1048,7 @@ TLC refuses a spec whose levels do not fit: 0 constant, 1 state, 2 action, 3 tem
 
 `K!S` and `S` are matched by their place in the source, and by the places of the instances between them. `resolve.level` is another function: it says what an expression is with everything put in, and the search uses it.
 
-An operator that takes an operator may not be an argument, but a WITH may put one in for `F(_)`. Then its parameter gets a value, and TLC takes that value for every call of the parameter, so `resolve.as_operator` makes a `LAMBDA` of it.
+An operator that takes an operator may not be an argument, but a WITH may put one in for `F(_)`. Then its parameter gets a value, and TLC takes that value for every call of the parameter, so `resolve.as_operator` makes a `LAMBDA` of it. An instance with parameters passes the operator on as a `LAMBDA` itself, and `as_meaning` marks that one in the same way.
 
 **Not the same as in SANY:** it accepts a second instance of the same name when both have the same definitions, as in `Z == INSTANCE M WITH c <- 1` and `LET Z == INSTANCE M WITH c <- 2 IN Z!Op`, with a warning. This program refuses that as a name that is defined twice.
 
